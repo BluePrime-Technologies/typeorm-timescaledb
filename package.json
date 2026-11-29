@@ -18,7 +18,8 @@
     "format": "prettier --write .",
     "check:version-claims": "node scripts/check-version-claims.mjs",
     "format:check": "prettier --check .",
-    "test:node-support": "node scripts/node-support-check.mjs"
+    "test:node-support": "node scripts/node-support-check.mjs",
+    "ci:local": "node scripts/ci-local.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.4.1",
