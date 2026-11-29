@@ -1,6 +1,6 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
-import { CliError, CONFIG_FILENAME, FLAG_ALIASES, BOOLEAN_FLAGS } from './args.js';
+import { CliError, CONFIG_FILENAME, FLAG_ALIASES, BOOLEAN_FLAGS, isOptionLike } from './args.js';
 
 // CONFIG_FILENAME is declared in args.ts and re-exported here so `config.ts` is the one import
 // site for config concerns. See the note on its declaration for why it lives there.
@@ -267,22 +267,37 @@ export function extractConfigPath(argv: readonly string[]): string | undefined {
     const eq = token.indexOf('=');
     const flag = eq === -1 ? token : token.slice(0, eq);
     if (flag !== '--config' && FLAG_ALIASES[flag] !== undefined && eq === -1) {
-      i++; // consume its value
+      // Share the ARITY RULE, not just the tables. `parseArgs` refuses to read an option-like
+      // token as a flag's value; consuming it here anyway made the two parsers disagree about what
+      // a token IS — the exact bug the comment above was written about, reintroduced from the
+      // other side when #263 tightened `parseArgs` alone (#266).
+      //
+      // Not consuming is the conservative half: this pre-scan deliberately does not validate, so
+      // it must not swallow a `--config` that the real parser would go on to reject. `parseArgs`
+      // still produces the authoritative error a moment later; the only thing that changes here is
+      // that the pre-scan stops silently losing the config file first.
+      if (!isOptionLike(argv[i + 1])) {
+        i++; // consume its value
+      }
       continue;
     }
     if (BOOLEAN_FLAGS[flag] !== undefined) continue;
 
+    // A malformed `--config` is REPORTED BY `parseArgs`, not here. This pre-scan used to throw,
+    // which pre-empted the real parser with a worse message: once the arity rule above stopped
+    // swallowing option-like tokens, `generate -d --config` reached this branch and reported
+    // "Option --config requires a value" when the actual mistake was `-d` having no value.
+    // `parseArgs` names the offending flag correctly in every one of these cases, so returning
+    // `undefined` and letting it speak is both simpler and more accurate — and it restores what
+    // this function's own contract says: it "deliberately does not validate".
     if (token === '--config') {
       const value = argv[i + 1];
-      if (value === undefined || value.length === 0 || value.startsWith('-')) {
-        throw new CliError('Option --config requires a value.');
-      }
+      if (value === undefined || value.length === 0 || isOptionLike(value)) return undefined;
       return value;
     }
     if (token.startsWith('--config=')) {
       const value = token.slice('--config='.length);
-      if (value.length === 0) throw new CliError('Option --config requires a value.');
-      return value;
+      return value.length === 0 ? undefined : value;
     }
   }
   return undefined;
