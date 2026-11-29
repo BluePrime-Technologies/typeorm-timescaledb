@@ -3,10 +3,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
-  CliError,
   CONFIG_FILENAME,
+  CliError,
   extractConfigPath,
   findConfigFile,
+  isOptionLike,
   loadConfigFile,
   parseArgs,
   resolveConfig,
@@ -196,21 +197,36 @@ describe('resolveConfig', () => {
 });
 
 describe('extractConfigPath', () => {
-  it('rejects --config with no value, and does not swallow the next flag as one', () => {
-    expect(() => extractConfigPath(['check', '--config'])).toThrow(/requires a value/);
-    expect(() => extractConfigPath(['check', '--config', '-d', 'ds.ts'])).toThrow(
-      /requires a value/,
+  it('defers a malformed --config to parseArgs instead of reporting it itself', () => {
+    expect(extractConfigPath(['check', '--config'])).toBeUndefined();
+    expect(() => parseArgs(['check', '--config'])).toThrow(/--config requires a value/);
+    // The PRE-SCAN no longer throws on a malformed --config: it returns undefined and lets
+    // `parseArgs` report it, which names the offending token instead of saying only "requires a
+    // value". Throwing here used to pre-empt that better message (#266).
+    expect(extractConfigPath(['check', '--config', '-d', 'ds.ts'])).toBeUndefined();
+    expect(extractConfigPath(['check', '--config='])).toBeUndefined();
+    expect(() => parseArgs(['check', '--config', '-d', 'ds.ts'])).toThrow(
+      /--config requires a value, but the next token is another option \(-d\)/,
     );
-    expect(() => extractConfigPath(['check', '--config='])).toThrow(/requires a value/);
+    expect(() => parseArgs(['check', '--config='])).toThrow(/--config requires a value/);
   });
 
   it('does not mistake a --config that is another flag VALUE for a real one', () => {
     // Found by review. The pre-scan and the real parser are two readers of one grammar; without
-    // arity awareness they disagree about what a token IS. `-n --config` names a migration
-    // "--config" — the parser reads it as -n's value, and the pre-scan used to grab the NEXT token
-    // as a config path. Both now consult the same flag tables, so they cannot drift.
-    expect(extractConfigPath(['generate', '-n', '--config', '-d', 'ds.ts'])).toBeUndefined();
-    expect(extractConfigPath(['generate', '-d', '--config'])).toBeUndefined();
+    // arity awareness they disagree about what a token IS.
+    //
+    // UPDATED for #266. This used to assert the SPACE form — `-n --config` naming a migration
+    // "--config". That reading died when #263 made `parseArgs` reject an option-like token as a
+    // flag's value: `generate -n --config` is now an error, so it cannot name anything. The test
+    // kept passing only because it exercised the pre-scan alone, never the parser it is supposed
+    // to agree with. `-n=--config` is how that intent is expressed now, and the pre-scan must
+    // still not read the embedded `--config` as a config flag.
+    expect(extractConfigPath(['generate', '-n=--config', '-d', 'ds.ts'])).toBeUndefined();
+    expect(parseArgs(['generate', '-n=--config', '-d', 'ds.ts']).name).toBe('--config');
+    // And the space form is now rejected by the parser rather than silently renaming anything.
+    expect(() => parseArgs(['generate', '-n', '--config', '-d', 'ds.ts'])).toThrow(
+      /-n requires a value, but the next token is another option/,
+    );
     // ...while a genuine one is still found, before AND after another flag+value pair.
     expect(extractConfigPath(['check', '-d', 'ds.ts', '--config', 'c.json'])).toBe('c.json');
     expect(extractConfigPath(['check', '--config', 'c.json', '-d', 'ds.ts'])).toBe('c.json');
@@ -376,5 +392,46 @@ describe('resolveConfig — path values are anchored to the config file and cont
     writeFileSync(join(proj, 'package.json'), '{}');
     writeFileSync(join(proj, 'timescaledb.config.json'), JSON.stringify({ outDir: 'migrations' }));
     expect(resolveConfig([], proj).outDir).toBe(join(proj, 'migrations'));
+  });
+});
+
+describe('the pre-scan shares the ARITY RULE with parseArgs, not just the tables (#266)', () => {
+  // Regression. `extractConfigPath` runs BEFORE `parseArgs` because the config supplies defaults
+  // to that parse. It already shared FLAG_ALIASES/BOOLEAN_FLAGS, so both agreed on WHICH flags
+  // take a value — but #263 tightened only `parseArgs` on what COUNTS as a value, and the two
+  // drifted. The pre-scan went on blindly consuming the token after a value-flag, so a `--config`
+  // sitting in that position was swallowed and the config file silently never loaded.
+  //
+  // Masked today, which is why it needs a test rather than a bug report: in every divergent case
+  // `parseArgs` throws a moment later with a correct message, so nothing is visibly wrong. The
+  // defect is that the invariant the file documents stopped being true.
+  it('finds --config after a flag whose value is missing', () => {
+    expect(extractConfigPath(['generate', '-n', '--config', 'cfg.json'])).toBe('cfg.json');
+    expect(extractConfigPath(['generate', '-o', '--config', 'cfg.json', '-d', 'ds.ts'])).toBe(
+      'cfg.json',
+    );
+  });
+
+  it('finds --config=<path> in that position too', () => {
+    expect(extractConfigPath(['generate', '-n', '--config=cfg.json'])).toBe('cfg.json');
+  });
+
+  it('still consumes a genuine value, so a later --config is not mistaken for one', () => {
+    expect(extractConfigPath(['generate', '-o', 'out', '--config', 'cfg.json'])).toBe('cfg.json');
+    // `-n --config` would be the bug; `-n name` must still swallow `name`.
+    expect(extractConfigPath(['generate', '-n', 'name', '--config', 'cfg.json'])).toBe('cfg.json');
+  });
+
+  it('treats a lone "-" as a value, not an option — it is a conventional stdin argument', () => {
+    expect(extractConfigPath(['generate', '-d', '-', '--config', 'cfg.json'])).toBe('cfg.json');
+  });
+
+  it('agrees with parseArgs about what an option-like token is', () => {
+    // The point of exporting the predicate: one definition, two callers.
+    expect(isOptionLike('--config')).toBe(true);
+    expect(isOptionLike('-d')).toBe(true);
+    expect(isOptionLike('-')).toBe(false);
+    expect(isOptionLike('name')).toBe(false);
+    expect(isOptionLike(undefined)).toBe(false);
   });
 });
