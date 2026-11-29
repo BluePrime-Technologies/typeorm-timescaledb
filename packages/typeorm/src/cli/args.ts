@@ -116,6 +116,21 @@ export const FLAG_ALIASES: Record<
   '--cagg-recreate': 'continuousAggregateRecreate',
 };
 
+/**
+ * Is `token` an option rather than a value?
+ *
+ * THE ARITY RULE, exported because two parsers depend on it. `extractConfigPath` in `config.ts`
+ * pre-scans argv before this parser runs, and it already shares `FLAG_ALIASES`/`BOOLEAN_FLAGS` so
+ * the two agree on WHICH flags take a value. Sharing the tables is not enough: they must also
+ * agree on what counts as a value, or one can consume a token the other refuses (#266). Sharing
+ * the predicate is what makes "they cannot drift apart" true rather than merely true today.
+ *
+ * A lone `-` is NOT option-like — it is a conventional value (stdin) and is accepted as one.
+ */
+export function isOptionLike(token: string | undefined): boolean {
+  return token !== undefined && token.length > 1 && token.startsWith('-');
+}
+
 /** Flags that take NO value. Listing them explicitly stops the value-flag loop from consuming the
  * following token (`--apply -d ds.ts` must not read `-d` as the value of `--apply`). */
 export const BOOLEAN_FLAGS: Record<string, 'apply' | 'allowDrops' | 'allowRefused'> = {
@@ -189,7 +204,7 @@ export function parseArgs(argv: readonly string[], config: TimescaleConfig = {})
       // second safety gate from the command line. A value that genuinely begins with `-` is still
       // expressible as `--flag=-value`.
       const next = rest[i + 1];
-      if (next !== undefined && next.length > 1 && next.startsWith('-')) {
+      if (isOptionLike(next)) {
         throw new CliError(
           `Option ${flag} requires a value, but the next token is another option (${next}). ` +
             `If the value really starts with "-", write ${flag}=<value>.\n\n${USAGE}`,
