@@ -23,7 +23,7 @@ export type {
   PullFileOptions,
 } from './commands.js';
 export { formatPlanPreview } from './format-plan.js';
-export { parseArgs, COMMANDS, CliError, USAGE } from './args.js';
+export { COMMANDS, CliError, USAGE, isOptionLike, parseArgs } from './args.js';
 export type { Command, ParsedArgs } from './args.js';
 export {
   loadDataSource,
