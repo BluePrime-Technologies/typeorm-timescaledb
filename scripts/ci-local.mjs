@@ -64,95 +64,109 @@ const matrixOf = (job) => wf.jobs?.[job]?.strategy?.matrix ?? {};
 const dockerUp = () => spawnSync('docker', ['info'], { stdio: 'ignore' }).status === 0;
 
 /**
- * One recipe per workflow job. `needsDocker` jobs are skipped (reported, not silently passed)
- * when Docker is unavailable. `scheduled` jobs are excluded from --all, matching the workflow:
- * `integration-latest` only runs on the weekly cron.
+ * Jobs are EXECUTED FROM THE WORKFLOW'S OWN `run:` STEPS — not from recipes written here.
+ *
+ * The first version of this script hand-wrote one command per job, and that was wrong in exactly
+ * the way it warned about. The `integration` job has TEN steps; the recipe had one. It omitted
+ * `prisma generate`, so `prisma.integration.test.ts` failed with "Cannot find module
+ * '.prisma/client/default'" — a defect in this script reported as a defect in the code. It also
+ * omitted the TypeORM version override, which is the entire POINT of that job's matrix, so a
+ * "pass" would have meant far less than it appeared to.
+ *
+ * Job-level drift was guarded; step-level drift was not. Deriving the steps closes it: a step
+ * added to the workflow runs here too, with no edit to this file.
+ *
+ * `uses:` steps are skipped deliberately — checkout, pnpm/action-setup and setup-node provision a
+ * runner we already are. The one exception is a setup-node that switches the RUNTIME mid-job
+ * (`node-version: ${{ matrix.node }}`): everything after it must run on that Node, so those steps
+ * go into a container when the version is not the one we are on.
  */
-const RECIPES = {
-  'lint-unit': {
-    fast: true,
-    steps: () => [
-      ['pnpm', ['install', '--frozen-lockfile']],
-      ['pnpm', ['format:check']],
-      ['pnpm', ['check:version-claims']],
-      ['pnpm', ['lint']],
-      ['pnpm', ['typecheck']],
-      ['pnpm', ['test:unit']],
-    ],
-  },
-  'package-smoke': {
-    fast: true,
-    steps: () => [
-      ['pnpm', ['install', '--frozen-lockfile']],
-      ['pnpm', ['build']],
-      ['pnpm', ['test:package-smoke']],
-    ],
-  },
-  'node-support': {
-    fast: true,
-    needsDocker: true,
-    // The workflow builds on Node 22 then switches the RUNTIME per matrix cell. Locally the only
-    // honest way to be on another Node is a container, so the non-current legs run in one.
-    steps: () => {
-      const versions = matrixOf('node-support').node ?? [];
-      const out = [
-        ['pnpm', ['install', '--frozen-lockfile']],
-        ['pnpm', ['build']],
-      ];
-      for (const v of versions) {
-        if (String(v) === String(process.versions.node.split('.')[0])) {
-          out.push(['pnpm', ['test:node-support']]);
-        } else {
-          out.push([
-            'docker',
-            [
-              'run',
-              '--rm',
-              '-v',
-              `${process.cwd()}:/repo`,
-              '-w',
-              '/repo',
-              `node:${v}-slim`,
-              'bash',
-              '-lc',
-              'npm i -g pnpm@10 --silent >/dev/null 2>&1 && node scripts/node-support-check.mjs',
-            ],
-          ]);
-        }
-      }
-      return out;
-    },
-  },
-  integration: {
-    fast: false,
-    needsDocker: true,
-    steps: (opts) => {
-      const m = matrixOf('integration');
-      const images = m.timescaledb ?? [];
-      const picked = opts.fullMatrix ? images : images.slice(0, 1);
-      return picked.map((img) => [
-        'pnpm',
-        ['test'],
-        { TIMESCALE_IMAGE: `timescale/timescaledb:${img}` },
-      ]);
-    },
-  },
-  'integration-toolkit': {
-    fast: false,
-    needsDocker: true,
-    steps: () => [
-      ['pnpm', ['test'], { TIMESCALE_TOOLKIT_IMAGE: 'timescale/timescaledb-ha:pg17.10-ts2.29.1' }],
-    ],
-  },
-  'integration-latest': { scheduled: true },
-};
+const ENV_RE = /\$\{\{\s*matrix\.([A-Za-z0-9_]+)\s*\}\}/g;
+const subst = (text, cell) => text.replace(ENV_RE, (_, k) => String(cell[k] ?? ''));
 
-// THE ANTI-DRIFT ASSERTION. Every job the workflow defines must be accounted for here.
-const unknown = workflowJobs.filter((j) => RECIPES[j] === undefined);
-if (unknown.length > 0) {
-  console.error(`\nci-local: ${WORKFLOW} has job(s) this script cannot run: ${unknown.join(', ')}`);
-  console.error('Add a recipe (or mark it scheduled). Refusing to report a pass that covers less');
-  console.error('than the real pipeline — that is the failure mode this assertion exists for.\n');
+/** Every matrix cell for a job: the cartesian product, plus any `include:` entries. */
+function cellsFor(job) {
+  const m = matrixOf(job);
+  const keys = Object.keys(m).filter((k) => k !== 'include' && k !== 'exclude');
+  let cells = [{}];
+  for (const k of keys) {
+    cells = cells.flatMap((c) => (m[k] ?? []).map((v) => ({ ...c, [k]: v })));
+  }
+  for (const inc of m.include ?? []) cells.push({ ...inc });
+  return cells.length > 0 ? cells : [{}];
+}
+
+const isSetupNode = (step) =>
+  typeof step.uses === 'string' && step.uses.startsWith('actions/setup-node');
+const currentMajor = process.versions.node.split('.')[0];
+
+/** Build the command list for one job + one matrix cell. */
+function stepsFor(job, cell) {
+  const steps = wf.jobs[job].steps ?? [];
+  const out = [];
+  let runtime = currentMajor; // which Node the following steps must run on
+  for (const step of steps) {
+    if (step.uses) {
+      if (isSetupNode(step)) {
+        const want = subst(String(step.with?.['node-version'] ?? ''), cell);
+        if (want) runtime = want;
+      }
+      continue; // other `uses:` steps provision the runner; we already are one
+    }
+    if (typeof step.run !== 'string') continue;
+    const script = subst(step.run, cell);
+    const env = Object.fromEntries(
+      Object.entries(step.env ?? {}).map(([k, v]) => [k, subst(String(v), cell)]),
+    );
+    out.push({ name: step.name ?? script.split('\n')[0].slice(0, 60), script, env, runtime });
+  }
+  return out;
+}
+
+const RECIPES = Object.fromEntries(
+  workflowJobs.map((j) => {
+    const json = JSON.stringify(wf.jobs[j]);
+    // Needs a container either to reach a database or to be on another Node.
+    const needsDocker =
+      json.includes('TIMESCALE') ||
+      json.includes('docker') ||
+      (matrixOf(j).node ?? []).some((v) => String(v) !== currentMajor);
+    const scheduled = j === 'integration-latest';
+    // "Fast" is about COST, not Docker. `node-support` runs a container and still finishes in
+    // ~20s; classifying it as slow silently dropped it from the default run, which is the kind
+    // of quiet coverage loss this script exists to prevent.
+    const slow = json.includes('TIMESCALE');
+    return [j, { needsDocker, scheduled, fast: !slow && !scheduled }];
+  }),
+);
+
+// THE ANTI-DRIFT ASSERTION, step level.
+//
+// The previous version asserted that every workflow job had a hand-written recipe. Deriving the
+// steps made that check VACUOUS — every job now gets a recipe automatically, so it could never
+// fail. It was left in, claiming a protection it no longer provided, which is worse than not
+// having it. This replaces it with the check that is still real.
+//
+// Derivation covers `run:` steps. It CANNOT reproduce work that lives in a third-party action, a
+// `services:` block, or a job `container:`. If a job's substance is in one of those, running its
+// `run:` steps locally would cover less than the pipeline while reporting a pass.
+const ENV_USES = /^(actions\/checkout|actions\/setup-node|pnpm\/action-setup|actions\/cache)/;
+const uncoverable = [];
+for (const j of workflowJobs) {
+  const job = wf.jobs[j];
+  if (job.services) uncoverable.push(`${j}: has a services: block`);
+  if (job.container) uncoverable.push(`${j}: runs in a job container:`);
+  for (const st of job.steps ?? []) {
+    if (typeof st.uses === 'string' && !ENV_USES.test(st.uses)) {
+      uncoverable.push(`${j}: step uses ${st.uses.split('@')[0]}`);
+    }
+  }
+}
+if (uncoverable.length > 0) {
+  console.error(`\nci-local: ${WORKFLOW} contains work this script cannot reproduce locally:\n`);
+  for (const u of uncoverable) console.error(`  ${u}`);
+  console.error('\nRunning anyway would report a pass covering less than the real pipeline.');
+  console.error('Add handling for it, or allow it explicitly in ENV_USES.\n');
   process.exit(2);
 }
 
@@ -193,21 +207,61 @@ for (const job of selected) {
     results.push({ job, status: 'SKIPPED', note: 'Docker not running', ms: 0 });
     continue;
   }
+  const cells = cellsFor(job);
+  // Only cells whose Node matches this machine, unless a container can carry them.
+  const runnable = cells.filter(
+    (c) => c.node === undefined || String(c.node) === currentMajor || haveDocker,
+  );
+  const notRun = cells.length - runnable.length;
+  const chosen = fullMatrix ? runnable : runnable.slice(0, 1);
+  const unchosen = runnable.length - chosen.length + notRun;
+
   console.log(`\n\u001b[1m━━ ${job} ━━\u001b[0m`);
   let ok = true;
   let ms = 0;
-  for (const [cmd, args, env] of recipe.steps({ fullMatrix })) {
-    console.log(
-      `\u001b[2m$ ${cmd} ${args.join(' ')}${env ? ` (${Object.keys(env)[0]})` : ''}\u001b[0m`,
-    );
-    const r = run(cmd, args, env);
-    ms += r.ms;
-    if (!r.ok) {
-      ok = false;
-      break;
+  for (const cell of chosen) {
+    const label =
+      Object.keys(cell).length > 0
+        ? ` [${Object.entries(cell)
+            .map(([k, v]) => `${k}=${v}`)
+            .join(' ')}]`
+        : '';
+    if (label) console.log(`\u001b[2m  cell${label}\u001b[0m`);
+    for (const st of stepsFor(job, cell)) {
+      const inContainer = st.runtime !== currentMajor;
+      console.log(`\u001b[2m  $ ${st.name}${inContainer ? ` (node:${st.runtime})` : ''}\u001b[0m`);
+      const r = inContainer
+        ? run(
+            'docker',
+            [
+              'run',
+              '--rm',
+              '-v',
+              `${process.cwd()}:/repo`,
+              '-w',
+              '/repo',
+              `node:${st.runtime}-slim`,
+              'bash',
+              '-lc',
+              `npm i -g pnpm@10 --silent >/dev/null 2>&1; ${st.script}`,
+            ],
+            st.env,
+          )
+        : run('bash', ['-lc', st.script], st.env);
+      ms += r.ms;
+      if (!r.ok) {
+        ok = false;
+        break;
+      }
     }
+    if (!ok) break;
   }
-  results.push({ job, status: ok ? 'PASS' : 'FAIL', ms });
+  results.push({
+    job,
+    status: ok ? 'PASS' : 'FAIL',
+    ms,
+    note: unchosen > 0 ? `${unchosen} matrix cell(s) NOT run` : undefined,
+  });
 }
 
 console.log('\n\u001b[1mci-local summary\u001b[0m');
