@@ -265,14 +265,17 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
     expect(exitCode, output).toBe(0);
   };
 
-  /** Non-primary indexes on a table, by name, from the catalog. */
+  /**
+   * Non-primary indexes on a table, by name, from the catalog. The OID is part of the value so that
+   * dropping and recreating an identical index does not read as keeping it.
+   */
   const indexes = async (
     ds: DataSource,
     table = 'readings',
     schema = 'public',
   ): Promise<Map<string, string>> => {
     const rows: Array<{ name: string; def: string }> = await ds.query(
-      `SELECT c.relname AS name, pg_get_indexdef(i.indexrelid) AS def
+      `SELECT c.relname AS name, i.indexrelid || ' ' || pg_get_indexdef(i.indexrelid) AS def
          FROM pg_index i
          JOIN pg_class c ON c.oid = i.indexrelid
          JOIN pg_class t ON t.oid = i.indrelid
@@ -288,7 +291,7 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
   const chunkTimeIndexes = async (ds: DataSource): Promise<Map<string, string | null>> => {
     const rows: Array<{ chunk: string; def: string | null }> = await ds.query(
       `SELECT c.chunk_name AS chunk, (
-         SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i
+         SELECT i.indexrelid || ' ' || pg_get_indexdef(i.indexrelid) FROM pg_index i
           WHERE i.indrelid = format('%I.%I', c.chunk_schema, c.chunk_name)::regclass
             AND i.indisvalid AND NOT i.indisprimary
             AND pg_get_indexdef(i.indexrelid) LIKE '%USING btree ("time" DESC)') AS def
@@ -391,6 +394,9 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
     const settled = await composeNext(migrated, [cagg2]);
     expect(settled.up).toEqual([]);
     expect(settled.down).toEqual([]);
+    // An unresolved difference can surface as an advisory with no step, which composing discards.
+    const { plan } = await pushSchema(migrated, { continuousAggregates: [cagg2] });
+    expect((plan.advisories ?? []).filter((a) => a.kind !== 'not-compared')).toEqual([]);
     expect(settled.filtered.some((f) => DROPS_TIME_INDEX.test(f.statement.sql))).toBe(true);
 
     // ── and back down ─────────────────────────────────────────────────────────────────────────
@@ -432,10 +438,12 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
     await psql(db, renderComposedMigrationSql(next));
     expect((await indexes(ds)).get('readings_time_idx')).toBe(timeIndex);
     expect(await columns(ds)).toContain('note');
+    expect((await indexes(ds)).has('readings_note_user_idx')).toBe(true);
 
     await psql(db, renderComposedMigrationSql(next, { section: 'down' }));
     expect((await indexes(ds)).get('readings_time_idx')).toBe(timeIndex);
     expect(await columns(ds)).not.toContain('note');
+    expect((await indexes(ds)).has('readings_note_user_idx')).toBe(false);
 
     await psql(db, renderComposedMigrationSql(initial, { section: 'down' }));
     expect(await relationExists(ds, 'public.readings')).toBe(false);
