@@ -1,7 +1,8 @@
 import 'reflect-metadata';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -171,9 +172,16 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
   });
 
   afterAll(async () => {
-    await admin?.destroy();
-    await container?.stop();
-    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+    // Independent: a failed disconnect must not leave the container or the temp files behind.
+    try {
+      await admin?.destroy();
+    } finally {
+      try {
+        await container?.stop();
+      } finally {
+        if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+      }
+    }
   });
 
   /** First deploy: the database has none of this yet, so the TimescaleDB half is desired state. */
@@ -225,6 +233,26 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
     return loaded[migration.name]!;
   };
 
+  /** `transpileModule` erases types unchecked, so check the artifact against the installed TypeORM. */
+  const typeErrors = (migration: ComposedMigration): string[] => {
+    const file = join(mkdtempSync(join(dir, 't-')), `${migration.name}.ts`);
+    writeFileSync(file, renderComposedMigration(migration));
+    const typeorm = join(dirname(createRequire(import.meta.url).resolve('typeorm')), 'index.d.ts');
+    const program = ts.createProgram([file], {
+      noEmit: true,
+      strict: true,
+      skipLibCheck: true,
+      types: [],
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+      moduleResolution: ts.ModuleResolutionKind.Bundler,
+      paths: { typeorm: [typeorm] },
+    });
+    return ts
+      .getPreEmitDiagnostics(program, program.getSourceFile(file))
+      .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+  };
+
   const psql = async (database: string, sql: string): Promise<void> => {
     const target = `/tmp/${database}.sql`;
     await container.copyContentToContainer([{ content: sql, target, mode: 0o644 }]);
@@ -256,6 +284,27 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
     return new Map(rows.map((r) => [r.name, r.def]));
   };
 
+  /** The time index on every chunk, by chunk. A chunk without a valid one maps to `null`. */
+  const chunkTimeIndexes = async (ds: DataSource): Promise<Map<string, string | null>> => {
+    const rows: Array<{ chunk: string; def: string | null }> = await ds.query(
+      `SELECT c.chunk_name AS chunk, (
+         SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i
+          WHERE i.indrelid = format('%I.%I', c.chunk_schema, c.chunk_name)::regclass
+            AND i.indisvalid AND NOT i.indisprimary
+            AND pg_get_indexdef(i.indexrelid) LIKE '%USING btree ("time" DESC)') AS def
+         FROM timescaledb_information.chunks c WHERE c.hypertable_name = 'readings' ORDER BY 1`,
+    );
+    return new Map(rows.map((r) => [r.chunk, r.def]));
+  };
+
+  const relationExists = async (ds: DataSource, name: string): Promise<boolean> => {
+    const rows: Array<{ found: boolean }> = await ds.query(
+      'SELECT to_regclass($1) IS NOT NULL AS found',
+      [name],
+    );
+    return rows[0]!.found;
+  };
+
   const columns = async (ds: DataSource): Promise<string[]> => {
     const rows: Array<{ name: string }> = await ds.query(
       `SELECT column_name AS name FROM information_schema.columns
@@ -280,6 +329,9 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
     return rows[0]!.n;
   };
 
+  /** Matches the drop by verb and target, not by how a given TypeORM version formats it. */
+  const DROPS_TIME_INDEX = /^\s*DROP\s+INDEX\b.*\breadings_time_idx\b/i;
+
   const sqlOf = (statements: readonly { readonly sql: string }[]): string[] =>
     statements.map((s) => s.sql);
 
@@ -290,6 +342,7 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
 
     // ── first deploy ──────────────────────────────────────────────────────────────────────────
     const initial = await composeInitial(await connect(db, [v1]), [cagg1]);
+    expect(typeErrors(initial)).toEqual([]);
     const Initial = await loadRendered(initial);
     const first = await connect(db, [v1], [Initial]);
     // No transaction option: this is TypeORM's default ('all'), which is what a user gets.
@@ -303,6 +356,9 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
     expect(timeIndex).toContain('("time" DESC)');
 
     await insertRows(first);
+    const chunkIndexes = await chunkTimeIndexes(first);
+    expect(chunkIndexes.size).toBeGreaterThan(1);
+    expect([...chunkIndexes.values()]).not.toContain(null);
 
     // ── second deploy ─────────────────────────────────────────────────────────────────────────
     const v2 = readingEntity({ evolved: true });
@@ -312,12 +368,11 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
     // The hazard, read from the real engine. If a TypeORM release stops proposing this, the
     // survival assertion below would pass for free — so pin the premise as well as the outcome.
     const proposed = sqlOf((await readTypeormDiff(second)).up);
-    expect(proposed.filter((s) => /^DROP INDEX/i.test(s))).toEqual([
-      'DROP INDEX "public"."readings_time_idx"',
-    ]);
+    expect(proposed.filter((s) => DROPS_TIME_INDEX.test(s))).toHaveLength(1);
 
     const next = await composeNext(second, [cagg2]);
     expect(next.filtered.map((f) => f.side).sort()).toEqual(['down', 'up']);
+    expect(typeErrors(next)).toEqual([]);
     const Next = await loadRendered(next);
     const migrated = await connect(db, [v2], [Initial, Next]);
     expect((await migrated.runMigrations()).map((m) => m.name)).toEqual([`Next${TS_SECOND}`]);
@@ -328,42 +383,30 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
     expect(await columns(migrated)).toContain('note');
     expect(await rowCount(migrated)).toBe(48);
 
-    // Every chunk still carries its copy: the root index can exist while chunks lost theirs.
-    const chunks: Array<{ chunk: string; indexed: boolean }> = await migrated.query(
-      `SELECT c.chunk_name AS chunk, EXISTS (
-         SELECT 1 FROM pg_indexes i
-          WHERE i.schemaname = c.chunk_schema AND i.tablename = c.chunk_name
-            AND i.indexname LIKE '%readings_time_idx') AS indexed
-         FROM timescaledb_information.chunks c WHERE c.hypertable_name = 'readings'`,
-    );
-    expect(chunks.length).toBeGreaterThan(1);
-    expect(chunks.filter((c) => !c.indexed)).toEqual([]);
+    // The root index can exist while chunks lost their copies, and the chunks are what queries use.
+    expect(await chunkTimeIndexes(migrated)).toEqual(chunkIndexes);
 
     // ── fixed point ───────────────────────────────────────────────────────────────────────────
     // Nothing is left to do, and the drop is proposed — and removed — all over again.
     const settled = await composeNext(migrated, [cagg2]);
     expect(settled.up).toEqual([]);
     expect(settled.down).toEqual([]);
-    expect(sqlOf(settled.filtered.map((f) => f.statement))).toContain(
-      'DROP INDEX "public"."readings_time_idx"',
-    );
+    expect(settled.filtered.some((f) => DROPS_TIME_INDEX.test(f.statement.sql))).toBe(true);
 
     // ── and back down ─────────────────────────────────────────────────────────────────────────
     await migrated.undoLastMigration();
     expect((await indexes(migrated)).get('readings_time_idx')).toBe(timeIndex);
+    expect(await chunkTimeIndexes(migrated)).toEqual(chunkIndexes);
     expect((await indexes(migrated)).has('readings_note_user_idx')).toBe(false);
     expect(await columns(migrated)).not.toContain('note');
     expect(await rowCount(migrated)).toBe(48);
 
     await migrated.undoLastMigration();
-    const left: Array<{ rel: string | null }> = await migrated.query(
-      `SELECT to_regclass('public.readings') AS rel
-       UNION ALL SELECT to_regclass('public.readings_hourly')`,
-    );
-    expect(left.map((r) => r.rel)).toEqual([null, null]);
+    expect(await relationExists(migrated, 'public.readings')).toBe(false);
+    expect(await relationExists(migrated, 'public.readings_hourly')).toBe(false);
   }, 180_000);
 
-  it('CONTROL: the same diff, unfiltered, does destroy the time index', async () => {
+  it('CONTROL: an unfiltered TypeORM diff does destroy the time index', async () => {
     const db = await freshDatabase();
     const entity = readingEntity();
     const Initial = await loadRendered(await composeInitial(await connect(db, [entity])));
@@ -395,7 +438,7 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
     expect(await columns(ds)).not.toContain('note');
 
     await psql(db, renderComposedMigrationSql(initial, { section: 'down' }));
-    expect(await hypertables(ds)).toEqual([]);
+    expect(await relationExists(ds, 'public.readings')).toBe(false);
   }, 120_000);
 
   /**
@@ -446,31 +489,37 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
     await expect(composeInitial(ds)).rejects.toThrow(/has the name create_hypertable\(\) would/);
   }, 120_000);
 
-  // `knownAutoIndexes` is load-bearing here. Reconstruction yields `readings_time_idx`, which is the
-  // USER's index; the real auto index is `readings_time_idx1`, so without catalog names its drop
-  // matches nothing, survives the filter and destroys it. Whatever surfaces composition (slice 4)
-  // has to read these names from the catalog.
-  it('keeps both indexes apart when a collision renamed the auto index, given catalog names', async () => {
+  /**
+   * `knownAutoIndexes` is load-bearing here. Reconstruction yields `readings_time_idx`, which is the
+   * USER's index; the real auto index is `readings_time_idx1`, so without catalog names its drop
+   * matches nothing, survives the filter and destroys it.
+   *
+   * This proves the filter acts correctly on the right names. It does NOT prove anything finds them:
+   * the test knows which index is whose only because it made both. Nothing in the package reads the
+   * names from the catalog yet. Slice 4 has to, and needs its own regression through the public API.
+   */
+  it('given catalog names, keeps a renamed auto index and lets the user drop theirs', async () => {
     const db = await freshDatabase();
     // Brownfield: the user's index already held the name when the table was converted.
-    const entity = readingEntity({ valueIndex: 'readings_time_idx' });
-    const ds = await connect(db, [entity]);
+    const ds = await connect(db, [readingEntity({ valueIndex: 'readings_time_idx' })]);
     for (const { sql } of (await readTypeormDiff(ds)).up) await ds.query(sql);
-    const userIndex = (await indexes(ds)).get('readings_time_idx');
     for (const sql of generateTimescaleMigration(ds).up) await ds.query(sql);
     const before = await indexes(ds);
     const auto = [...before.keys()].filter((name) => name !== 'readings_time_idx');
     expect(auto).toHaveLength(1);
 
-    const evolved = await connect(db, [
-      readingEntity({ valueIndex: 'readings_time_idx', evolved: true }),
-    ]);
+    // The user stops declaring their index, so TypeORM proposes dropping BOTH. Only one is theirs.
+    const evolved = await connect(db, [readingEntity({ evolved: true })]);
+    const drops = sqlOf((await readTypeormDiff(evolved)).up).filter((s) => /^DROP INDEX/i.test(s));
+    expect(drops).toHaveLength(2);
+
     const next = await composeNext(evolved, [], [`public.${auto[0]!}`]);
     const migrated = await connect(db, [], [await loadRendered(next)]);
     await migrated.runMigrations();
 
     const after = await indexes(migrated);
     expect(after.get(auto[0]!)).toBe(before.get(auto[0]!));
-    expect(after.get('readings_time_idx')).toBe(userIndex);
+    expect(after.has('readings_time_idx')).toBe(false);
+    expect(await columns(migrated)).toContain('note');
   }, 120_000);
 });
