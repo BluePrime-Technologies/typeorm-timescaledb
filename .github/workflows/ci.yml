@@ -29,6 +29,10 @@ jobs:
       # surfaces were found stale in one week, each by accident; docs/feature-status.md drifted
       # three releases while containing its own "Review rule" section telling maintainers not to.
       - run: pnpm check:version-claims
+      # Fails when a test reads an env var turbo will not pass to the `test` task. Strict env mode
+      # drops it silently and the suite self-skips; the toolkit job ran zero tests that way (#285).
+      - run: pnpm check:turbo-env
+      - run: pnpm test:scripts
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test:unit
