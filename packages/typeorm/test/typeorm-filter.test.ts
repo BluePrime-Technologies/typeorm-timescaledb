@@ -58,7 +58,7 @@ describe('timescaleOwnedObjects', () => {
   it('reconstructs ONLY the time index, even with a space dimension', () => {
     // A space partition does NOT imply a composite index — it depends on how the hypertable was
     // made, which this IR does not record. See the R5 test below for the measurements. Anything
-    // beyond the time index must come from the catalog via `knownAutoIndexes`.
+    // beyond the time index must come from the catalog via `catalogAutoIndexes`.
     expect([...owned.autoIndexes]).toEqual(['public.readings_time_idx']);
     expect(owned.autoIndexColumns.get('public.readings_time_idx')).toEqual(['time']);
   });
@@ -301,7 +301,7 @@ describe('review findings (#240)', () => {
           },
         ],
       },
-      { knownAutoIndexes: ['public.readings_time_idx1'] },
+      { catalogAutoIndexes: new Map([['public.readings', ['public.readings_time_idx1']]]) },
     );
     // Postgres appends a suffix when the truncated name is taken; reconstruction cannot guess it,
     // so the caller supplies it rather than this module inventing one and over-filtering.
@@ -352,7 +352,7 @@ describe('review findings (#240)', () => {
           },
         ],
       },
-      { knownAutoIndexes: ['public.readings_time_idx1'] },
+      { catalogAutoIndexes: new Map([['public.readings', ['public.readings_time_idx1']]]) },
     );
 
     expect([...withCatalog.autoIndexes]).toEqual(['public.readings_time_idx1']);
@@ -363,6 +363,69 @@ describe('review findings (#240)', () => {
     expect(
       classifyTypeormStatement('DROP INDEX "public"."readings_time_idx"', withCatalog).verdict,
     ).toBe('keep');
+  });
+
+  it('#286 — catalog names replace reconstruction PER HYPERTABLE, never for the whole set', () => {
+    // A composed migration has both kinds at once: hypertables that exist (catalog truth) and ones
+    // this migration creates (nothing to read yet). Replacing the whole set as soon as ONE was read
+    // left every new hypertable unprotected.
+    const state = {
+      hypertables: [
+        {
+          table: 'public.readings',
+          dimensions: [{ column: 'time', kind: 'time' as const, chunkInterval: '1 day' }],
+        },
+        {
+          table: 'public.metrics',
+          dimensions: [{ column: 'ts', kind: 'time' as const, chunkInterval: '1 day' }],
+        },
+        {
+          table: 'public.events',
+          dimensions: [{ column: 'at', kind: 'time' as const, chunkInterval: '1 day' }],
+        },
+      ],
+      continuousAggregates: [],
+    };
+    const mixed = timescaleOwnedObjects(state, {
+      catalogAutoIndexes: new Map<string, readonly string[]>([
+        ['public.readings', ['public.readings_time_idx1']], // existing, collided
+        ['public.events', []], // existing, created with create_default_indexes => false
+      ]),
+    });
+
+    expect([...mixed.autoIndexes].sort()).toEqual([
+      'public.metrics_ts_idx', // new: reconstructed
+      'public.readings_time_idx1', // existing: catalog
+    ]);
+    // Reconstructed names keep their definition check; catalog names do not need one.
+    expect(mixed.autoIndexColumns.get('public.metrics_ts_idx')).toEqual(['ts']);
+    expect(mixed.autoIndexColumns.has('public.readings_time_idx1')).toBe(false);
+
+    // The user's index that took the reconstructed name survives; the real auto index does not.
+    expect(classifyTypeormStatement('DROP INDEX "public"."readings_time_idx"', mixed).verdict).toBe(
+      'keep',
+    );
+    expect(
+      classifyTypeormStatement('DROP INDEX "public"."readings_time_idx1"', mixed).verdict,
+    ).toBe('filtered');
+    // An EMPTY catalog entry means "asked, none exists" — not "fall back to reconstruction".
+    expect(classifyTypeormStatement('DROP INDEX "public"."events_at_idx"', mixed).verdict).toBe(
+      'keep',
+    );
+  });
+
+  it("a reconstructed name on ANOTHER table is the user's index, not the auto index", () => {
+    // Index names are unique per schema, so `readings_time_idx` declared on `audit` matched the
+    // reconstructed name AND its columns, and was filtered — the user's index silently vanished.
+    const d = classifyTypeormStatement(
+      'CREATE INDEX "readings_time_idx" ON "audit" ("time")',
+      owned,
+    );
+    expect(d.verdict).toBe('unclassified');
+    if (d.verdict !== 'unclassified') return;
+    expect(d.reason).toMatch(/is on public\.audit, not on the hypertable public\.readings/);
+    // A schema-qualified ON clause naming the hypertable is still the auto index.
+    filtered('CREATE INDEX "readings_time_idx" ON "public"."readings" ("time")');
   });
 
   it('R2 P2 — internal NAMES only confer ownership inside an internal SCHEMA', () => {
@@ -520,7 +583,9 @@ describe('review findings (#240)', () => {
 
     // A caller who DID create the hypertable the other way supplies the real names instead.
     const fromCatalog = timescaleOwnedObjects(state, {
-      knownAutoIndexes: ['public.readings_time_idx', 'public.readings_sensor_id_time_idx'],
+      catalogAutoIndexes: new Map([
+        ['public.readings', ['public.readings_time_idx', 'public.readings_sensor_id_time_idx']],
+      ]),
     });
     expect(
       classifyTypeormStatement('DROP INDEX "public"."readings_sensor_id_time_idx"', fromCatalog)
@@ -571,7 +636,7 @@ describe('review findings (#240)', () => {
     filtered('DROP INDEX "public"."readings_time_idx"');
     // Catalog-supplied names are authoritative: no definition second-guessing.
     const fromCatalog = timescaleOwnedObjects(state, {
-      knownAutoIndexes: ['public.readings_time_idx'],
+      catalogAutoIndexes: new Map([['public.readings', ['public.readings_time_idx']]]),
     });
     expect(
       classifyTypeormStatement(

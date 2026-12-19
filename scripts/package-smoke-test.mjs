@@ -283,6 +283,11 @@ try {
     'SchemaStateIR',
     'Operation',
     'OperationKind',
+    // M4.5 (#288) — the composed-migration surface.
+    'ComposeOptions',
+    'ComposedMigration',
+    'ComposedStatement',
+    'FilteredStatement',
   ];
   // BOTH declarations: package.json routes `require` types to dist/cjs/index.d.ts, which this gate
   // previously never inspected — so a drift between the ESM and CJS declarations would have gone
@@ -340,7 +345,10 @@ try {
         SchemaStateIR, Plan, PlanStep, PlanAdvisory, DiffOptions, CompiledPlan,
         Operation, OperationKind, OperationSafety, SafetyClass,
         LintFinding, LintSeverity, Analyzer,
+        ComposeOptions, ComposedMigration, ComposedStatement, FilteredStatement,
       } from 'typeorm-timescaledb';
+      import { generateComposedMigration, renderComposedMigration, renderComposedMigrationSql } from 'typeorm-timescaledb';
+      import type { DataSource } from 'typeorm';
       import { diffSchemaState, isEmptyPlan, classifyOperation, compilePlan, lintPlan, ANALYZERS } from 'typeorm-timescaledb';
 
       // The documented introspect -> diff -> classify -> compile -> lint workflow, fully annotated.
@@ -368,6 +376,18 @@ try {
       const rules: readonly Analyzer[] = ANALYZERS;
 
       void empty; void kind; void cls; void blocking; void compiled; void sev; void rules;
+
+      // M4.5 (#288): the composed migration, annotated end to end from the facade alone.
+      async function composed(ds: DataSource): Promise<string> {
+        const opts: ComposeOptions = { name: 'Init', mode: 'filter', continuousAggregates: [] };
+        const m: ComposedMigration = await generateComposedMigration(ds, opts);
+        const first: ComposedStatement | undefined = m.up[0];
+        const removed: readonly FilteredStatement[] = m.filtered;
+        const notes: readonly PlanAdvisory[] = m.advisories ?? [];
+        void first; void removed; void notes;
+        return renderComposedMigration(m) + renderComposedMigrationSql(m);
+      }
+      void composed;
     `,
   );
 

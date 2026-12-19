@@ -637,6 +637,105 @@ interface PlanMigrationOptions {
 }
 ```
 
+### One migration for TypeORM's tables and the TimescaleDB layer (Unreleased)
+
+- `generateComposedMigration(dataSource, options?)` — **async**. Returns ONE
+  migration whose `up` creates TypeORM's tables first and then converts them
+  (hypertables, policies, continuous aggregates). `down` runs in reverse order:
+  the TimescaleDB inverses first, then TypeORM's own `down`. The TimescaleDB
+  side is non-destructive, so a hypertable conversion is not undone — rolling
+  back a migration that converted an EXISTING table leaves it a hypertable.
+  Both halves are diffs against the live database: on a fresh database that is
+  the whole schema, on a later run only the change. TypeORM statements that
+  target objects TimescaleDB owns — above all the time index
+  `create_hypertable()` makes, which TypeORM proposes dropping on every run —
+  are removed and listed in `filtered`, never silently. For a hypertable that
+  already exists, that index's real name is read from the catalog, so a
+  collision-suffixed `readings_time_idx1` is protected (#286).
+
+  Converting an EXISTING ordinary table: the table must be empty, both where
+  the migration is generated and where it is applied — hypertables are created
+  with `migrate_data => FALSE`, which fails on a table that holds rows. Its
+  indexes are the user's, so
+  TypeORM's drops go through. The generator predicts whether
+  `create_hypertable()` will create a time index (it skips its own when an
+  index whose only key is the time column survives TypeORM's `up`) and under
+  which name (`<table>_<time>_idx`, else `_idx1`, ...). A `down` statement that
+  would recreate an ordinary index under that name, and so fail on rollback, is
+  removed and listed in `filtered`.
+
+  It refuses (throws `TimescaleError`, nothing generated) rather than return a
+  migration that would mislead: drift this engine cannot express (a blocking
+  `not-expressible` advisory); a step classified `refuse-by-default` (apply it
+  deliberately with `push --apply --allow-refused`); an existing hypertable
+  with two indexes of the auto-index shape that no entity declares; an index
+  or `@Unique` constraint declared under an auto index's name when TypeORM's
+  diff would change or collide with it; a schema-less hypertable entity on a
+  connection whose search schema is not `public` (#289); the auto indexes
+  changing while it runs; a hypertable whose table neither exists nor is
+  created by TypeORM's diff (typically `@Entity({ synchronize: false })`); an
+  ordinary table to convert that already holds rows, or that is declaratively
+  partitioned, `UNLOGGED` or temporary (`create_hypertable()` cannot convert
+  those); a unique index,
+  `UNIQUE` or `EXCLUDE` constraint (`@Exclusion`) TypeORM adds to an existing
+  hypertable without every partitioning column; enabling the columnstore on a table
+  that has an exclusion constraint (TimescaleDB does not support the two
+  together); TypeORM dropping a
+  hypertable's partitioning column or its `NOT NULL` in either direction (a
+  type change of the time column is a drop and re-add: change it by hand); a table to convert, or create, whose unique indexes or `UNIQUE` / `PRIMARY KEY` constraints (those
+  that exist after TypeORM's `up`) lack a partitioning column, which
+  `create_hypertable()` rejects (a unique index keeps its original column
+  names, so a key column renamed to the time column in the same migration does
+  not count); a `renamedFrom` rename whose destination table already exists,
+  or whose source name another entity still uses; a `renamedFrom` rename
+  composed with any TypeORM change (TypeORM's statements run before the rename,
+  so generate the rename on its own first); a table conversion whose `down` (which leaves the table a hypertable) would
+  restore a `UNIQUE` index or a `UNIQUE` / `PRIMARY KEY` / `EXCLUDE` constraint
+  under the name the new time index takes, or without every partitioning
+  column, or would drop a partitioning column or its `NOT NULL` — TimescaleDB
+  rejects each on a hypertable (make that change in a migration of its own
+  first); and, in `mode: 'strict'`, any TypeORM statement that targets a
+  TimescaleDB-owned object, or that it would remove from `down`. Reads the database; never writes to it.
+
+- `renderComposedMigration(migration)` — renders it as TypeORM migration
+  TypeScript, preserving bound parameters.
+- `renderComposedMigrationSql(migration, { section? })` — renders one direction
+  (`section: 'up' | 'down'`, default `'up'`) as a `.sql` file wrapped in
+  `BEGIN`/`COMMIT`. Refuses if the SELECTED section has bound parameters (for
+  example a TypeORM view), which a plain-SQL file cannot carry, or a statement
+  that cannot run inside a transaction (`CREATE`/`DROP INDEX CONCURRENTLY`,
+  `REINDEX ... CONCURRENTLY`, `VACUUM`, `CREATE`/`DROP DATABASE`); the other
+  section is not checked. The TypeScript renderer does not fix the second
+  case on its own: TypeORM wraps migrations in a transaction by default, so
+  run such a statement outside the migration or set
+  `migrationsTransactionMode: 'none'` on the DataSource.
+
+```ts
+interface ComposeOptions {
+  readonly name?: string; // class-name prefix, default 'Timescale'
+  readonly timestamp?: number; // 13-digit ms, default Date.now()
+  readonly mode?: 'filter' | 'strict'; // default 'filter'
+  readonly continuousAggregates?: ReadonlyArray<abstract new (...args: never[]) => unknown>;
+  // default: the connection's search schema (current_schema()), then the
+  // DataSource's `schema` option, then 'public'
+  readonly defaultSchema?: string;
+}
+
+interface ComposedMigration {
+  readonly name: string;
+  readonly timestamp: number;
+  readonly up: readonly ComposedStatement[];
+  readonly down: readonly ComposedStatement[];
+  readonly filtered: readonly FilteredStatement[]; // what was removed, and why
+  readonly advisories?: readonly PlanAdvisory[]; // non-blocking notes only
+}
+
+interface ComposedStatement {
+  readonly sql: string;
+  readonly parameters?: readonly unknown[];
+}
+```
+
 ## CLI commands
 
 The CLI is exposed through the package binary. It supports:
