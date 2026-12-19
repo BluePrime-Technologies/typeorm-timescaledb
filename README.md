@@ -79,6 +79,9 @@ npx typeorm-timescaledb run -d src/data-source.ts
 # emit raw SQL instead of a TypeORM migration class:
 npx typeorm-timescaledb generate -d src/data-source.ts -o src/migrations --output sql
 
+# or skip step 1: ONE migration that creates TypeORM's tables and then converts them
+npx typeorm-timescaledb generate --with-typeorm -d src/data-source.ts -o src/migrations
+
 # CI drift gate: prints what would change and exits non-zero if the DB has drifted
 npx typeorm-timescaledb check -d src/data-source.ts
 

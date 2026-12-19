@@ -25,7 +25,16 @@ and released in lockstep.
   is predicted, and a rollback that would collide with it, or that TimescaleDB would reject on the
   hypertable the table stays, is refused or (outside `mode: 'strict'`) has the colliding inverse
   removed and reported. Converting a table that already holds rows is not supported yet (#290).
-  The `generate --with-typeorm` CLI flag follows. (#288)
+  (#288)
+- **`generate --with-typeorm` and `--strict`** — the composed migration from the CLI (#292). Writes
+  one `.ts` file, or with `--output sql` the forward `.sql` file plus a `.sql.down` rollback — named
+  so that no `*.sql` deploy loop can pick the rollback up as a forward migration. Never overwrites an
+  existing migration. Prints every TypeORM statement it removed with the reason (also on a no-change
+  run), reports statements that cannot run in a transaction and the `migrationsTransactionMode:
+'none'` setting they need, and writes nothing when neither half has a change. `--strict` refuses
+  instead of removing. The composed `down()` keeps TypeORM's own inverses, so rolling back a
+  migration that created a table drops it. Also `"withTypeorm": true` in
+  `timescaledb.config.json`. `pull`'s base-DDL caveat now points here.
 
 ### Fixed
 

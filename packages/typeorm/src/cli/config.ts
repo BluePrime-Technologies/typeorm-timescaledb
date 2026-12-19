@@ -29,9 +29,20 @@ export interface TimescaleConfig {
    * `'apply'` is deliberately NOT settable here — see {@link FILE_SETTABLE_CAGG_RECREATE}.
    */
   readonly continuousAggregateRecreate?: string;
+  /** `generate` composes TypeORM's schema diff with the TimescaleDB layer (`--with-typeorm`). */
+  readonly withTypeorm?: boolean;
 }
 
-const CONFIG_KEYS = ['dataSource', 'outDir', 'output', 'continuousAggregateRecreate'] as const;
+const CONFIG_KEYS = [
+  'dataSource',
+  'outDir',
+  'output',
+  'continuousAggregateRecreate',
+  'withTypeorm',
+] as const;
+
+/** Keys whose value is a boolean; every other key takes a string. */
+const BOOLEAN_KEYS: readonly string[] = ['withTypeorm'];
 
 /**
  * Values of `continuousAggregateRecreate` a FILE may set.
@@ -133,7 +144,7 @@ export function loadConfigFile(path: string): TimescaleConfig {
   }
 
   const entries = Object.entries(parsed as Record<string, unknown>);
-  const config: Record<string, string> = {};
+  const config: Record<string, string | boolean> = {};
 
   for (const [key, value] of entries) {
     if ((SAFETY_KEYS as readonly string[]).includes(key)) {
@@ -151,6 +162,15 @@ export function loadConfigFile(path: string): TimescaleConfig {
       throw new CliError(
         `Unknown key "${key}" in ${path} (expected one of: ${CONFIG_KEYS.join(', ')}).`,
       );
+    }
+    if (BOOLEAN_KEYS.includes(key)) {
+      if (typeof value !== 'boolean') {
+        throw new CliError(
+          `Config key "${key}" in ${path} must be true or false, got ${JSON.stringify(value)}.`,
+        );
+      }
+      config[key] = value;
+      continue;
     }
     if (typeof value !== 'string') {
       throw new CliError(`Config key "${key}" in ${path} must be a string, got ${typeof value}.`);

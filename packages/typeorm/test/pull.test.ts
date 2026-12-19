@@ -143,6 +143,9 @@ describe('formatPullCoverage', () => {
     const report = formatPullCoverage(coverage);
     // A coverage report that only listed detected omissions would imply the rest is a full copy.
     expect(report).toContain(PULL_BASE_DDL_CAVEAT);
+    // #292: the caveat points at the composed path rather than leaving the gap a dead end.
+    expect(PULL_BASE_DDL_CAVEAT).toMatch(/generate --with-typeorm/);
+    expect(PULL_BASE_DDL_CAVEAT).toMatch(/generateComposedMigration/);
     expect(report).toContain('not reproduced:             none');
   });
 

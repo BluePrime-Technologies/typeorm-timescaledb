@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseArgs, CliError } from '../src/cli/index.js';
+import { parseArgs, CliError, USAGE } from '../src/cli/index.js';
 
 describe('parseArgs', () => {
   it('parses a command with the required -d option and defaults outDir', () => {
@@ -168,5 +168,61 @@ describe('a value-taking flag never swallows the following option', () => {
 
   it('leaves a bare "-" usable as a value, since it is not an option', () => {
     expect(parseArgs(['generate', '-d', '-']).dataSource).toBe('-');
+  });
+});
+
+describe('parseArgs — --with-typeorm / --strict (#292)', () => {
+  it('defaults both off', () => {
+    const a = parseArgs(['generate', '-d', 'ds.ts']);
+    expect(a.withTypeorm).toBe(false);
+    expect(a.strict).toBe(false);
+  });
+
+  it('turns on --with-typeorm for generate, and --strict with it', () => {
+    expect(parseArgs(['generate', '-d', 'ds.ts', '--with-typeorm']).withTypeorm).toBe(true);
+    const a = parseArgs(['generate', '--with-typeorm', '--strict', '-d', 'ds.ts']);
+    expect([a.withTypeorm, a.strict]).toEqual([true, true]);
+  });
+
+  it('does not let a boolean flag swallow the next option', () => {
+    const a = parseArgs(['generate', '--with-typeorm', '-d', 'ds.ts', '--output', 'sql']);
+    expect([a.dataSource, a.output, a.withTypeorm]).toEqual(['ds.ts', 'sql', true]);
+  });
+
+  it('rejects --with-typeorm=<value>', () => {
+    expect(() => parseArgs(['generate', '-d', 'ds.ts', '--with-typeorm=true'])).toThrow(
+      /--with-typeorm does not take a value/,
+    );
+  });
+
+  it.each(['run', 'revert', 'status', 'check', 'push', 'pull', 'mix'])(
+    'rejects --with-typeorm on %s',
+    (verb) => {
+      expect(() => parseArgs([verb, '-d', 'ds.ts', '--with-typeorm'])).toThrow(
+        /--with-typeorm is only valid for 'generate'/,
+      );
+    },
+  );
+
+  it('rejects --strict without --with-typeorm, and on other verbs', () => {
+    expect(() => parseArgs(['generate', '-d', 'ds.ts', '--strict'])).toThrow(
+      /--strict is only valid for 'generate --with-typeorm'/,
+    );
+    expect(() => parseArgs(['push', '-d', 'ds.ts', '--strict'])).toThrow(
+      /--strict is only valid for 'generate --with-typeorm'/,
+    );
+  });
+
+  it('takes withTypeorm from the config file for generate only, without rejecting other verbs', () => {
+    const config = { dataSource: 'ds.ts', withTypeorm: true };
+    expect(parseArgs(['generate'], config).withTypeorm).toBe(true);
+    expect(parseArgs(['generate', '--strict'], config).strict).toBe(true);
+    expect(parseArgs(['status'], config).withTypeorm).toBe(false);
+    expect(() => parseArgs(['status', '--strict'], config)).toThrow(/--strict is only valid/);
+  });
+
+  it('lists both flags in the usage text', () => {
+    expect(USAGE).toMatch(/--with-typeorm/);
+    expect(USAGE).toMatch(/--strict/);
   });
 });

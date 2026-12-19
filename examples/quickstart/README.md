@@ -108,6 +108,11 @@ Expected result: a timestamped TypeScript migration appears under
 1700000000000-Timescale.ts
 ```
 
+This example keeps the two steps separate so each is visible. In your own
+project, `typeorm-timescaledb generate --with-typeorm` replaces
+`table:create` + `migration:generate` with one migration that creates the table
+and then converts it.
+
 Run the generated migration:
 
 ```sh
