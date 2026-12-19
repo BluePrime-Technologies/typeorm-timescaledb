@@ -1,4 +1,4 @@
-import { TimescaleError, TimescaleErrorCode } from '@blueprime/timescaledb-core';
+import { TimescaleError, TimescaleErrorCode, type PlanAdvisory } from '@blueprime/timescaledb-core';
 import type { GeneratedMigration } from './generate.js';
 import { resolveMigrationName } from './generate.js';
 import type { TypeormDiff } from './typeorm-diff.js';
@@ -47,6 +47,12 @@ export interface ComposedMigration {
    * `migration:generate` is the failure this milestone must not ship.
    */
   readonly filtered: readonly FilteredStatement[];
+  /**
+   * Non-blocking notes from the TimescaleDB diff — for example `not-compared` when no
+   * `continuousAggregates` list was passed. Absent when there are none. Blocking advisories never
+   * appear here: `generateComposedMigration` refuses instead.
+   */
+  readonly advisories?: readonly PlanAdvisory[];
 }
 
 /** Options for {@link composeMigration}. */

@@ -9,6 +9,32 @@ and released in lockstep.
 
 ## [Unreleased]
 
+### Added
+
+- **`generateComposedMigration(dataSource, options?)` — one migration for TypeORM's tables AND the
+  TimescaleDB layer** (M4.5, #235). Until now a new hypertable needed two generators run by hand
+  and merged: TypeORM's `migration:generate` for the table, this package for the conversion, and the
+  conversion only works once the table exists. The composed migration creates the tables first and
+  converts them after, and removes the statements TypeORM should never run against a hypertable —
+  above all the `DROP INDEX` of the time index `create_hypertable()` makes, which TypeORM proposes
+  on every run. Removed statements are returned in `filtered`, never dropped silently. Both halves
+  diff the live database, so a later run contains only the change. It refuses rather than return a
+  migration that would mislead: inexpressible drift, a `refuse-by-default` step, or an ambiguous
+  index. Rendered with `renderComposedMigration` (`.ts`) or `renderComposedMigrationSql` (`.sql`).
+  An existing ordinary table can be converted when it is empty; TimescaleDB's new time index name
+  is predicted, and a rollback that would collide with it, or that TimescaleDB would reject on the
+  hypertable the table stays, is refused or (outside `mode: 'strict'`) has the colliding inverse
+  removed and reported. Converting a table that already holds rows is not supported yet (#290).
+  The `generate --with-typeorm` CLI flag follows. (#288)
+
+### Fixed
+
+- **A collision-suffixed auto index (`readings_time_idx1`) is protected, and the user's index that
+  took the plain name is not.** When a user's index already held `<table>_<time>_idx` at conversion
+  time, Postgres named TimescaleDB's index `..._idx1`; the composer protected the reconstructed name
+  instead, so TypeORM's `DROP` of the real time index survived. For hypertables that already exist,
+  the name is now read from the catalog. (#286)
+
 ## [0.8.0] - 2026-11-18
 
 ### Added

@@ -210,7 +210,9 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
       await readTypeormDiff(ds),
       planToMigration(plan, { name: 'Next', timestamp: TS_SECOND }),
       timescaleOwnedObjects(await introspect(ds), {
-        ...(knownAutoIndexes !== undefined && { knownAutoIndexes }),
+        ...(knownAutoIndexes !== undefined && {
+          catalogAutoIndexes: new Map([['public.readings', knownAutoIndexes]]),
+        }),
       }),
     );
   };
@@ -498,13 +500,14 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
   }, 120_000);
 
   /**
-   * `knownAutoIndexes` is load-bearing here. Reconstruction yields `readings_time_idx`, which is the
+   * The catalog names are load-bearing here. Reconstruction yields `readings_time_idx`, which is the
    * USER's index; the real auto index is `readings_time_idx1`, so without catalog names its drop
    * matches nothing, survives the filter and destroys it.
    *
    * This proves the filter acts correctly on the right names. It does NOT prove anything finds them:
-   * the test knows which index is whose only because it made both. Nothing in the package reads the
-   * names from the catalog yet. Slice 4 has to, and needs its own regression through the public API.
+   * the test knows which index is whose only because it made both. Finding them is
+   * `readCatalogAutoIndexes`, whose regression runs through the public API in
+   * `generate-composed.integration.test.ts` (#286).
    */
   it('given catalog names, keeps a renamed auto index and lets the user drop theirs', async () => {
     const db = await freshDatabase();
