@@ -17,6 +17,8 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "check:version-claims": "node scripts/check-version-claims.mjs",
+    "check:turbo-env": "node scripts/check-turbo-env.mjs",
+    "test:scripts": "vitest run --dir scripts",
     "format:check": "prettier --check .",
     "test:node-support": "node scripts/node-support-check.mjs",
     "ci:local": "node scripts/ci-local.mjs"
