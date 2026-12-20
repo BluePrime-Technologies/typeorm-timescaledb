@@ -9,7 +9,7 @@ import {
   TimeColumn,
   TimescaleError,
 } from '../src/index.js';
-import { defaultSchemaOf } from '../src/runtime/default-schema.js';
+import { connectionSearchSchema, defaultSchemaOf } from '../src/runtime/default-schema.js';
 import { propertyToColumn } from '../src/runtime/column-map.js';
 import { collectRenames } from '../src/runtime/renames.js';
 
@@ -22,6 +22,19 @@ describe('defaultSchemaOf (#289)', () => {
   });
   it('falls back to the connection search schema', () => {
     expect(defaultSchemaOf(ds({}, { searchSchema: 'analytics' }))).toBe('analytics');
+  });
+  it('refuses a connected session whose search schema is NULL instead of targeting "null"', () => {
+    const connected = (options: object, driver: object): DataSource =>
+      ({ options, driver, isInitialized: true }) as unknown as DataSource;
+    expect(() => defaultSchemaOf(connected({}, { searchSchema: null }))).toThrow(
+      /no usable search schema[\s\S]*current_schema\(\) returned NULL/,
+    );
+    expect(() => connectionSearchSchema(connected({}, { searchSchema: null }))).toThrow(
+      TimescaleError,
+    );
+    // an explicit DataSource schema still wins; an unconnected stub still falls back
+    expect(defaultSchemaOf(connected({ schema: 'tenant' }, { searchSchema: null }))).toBe('tenant');
+    expect(defaultSchemaOf(ds({}, { searchSchema: null }))).toBe('public');
   });
   it('falls back to public before connecting / for a stub without a driver', () => {
     expect(defaultSchemaOf(ds({}))).toBe('public');
@@ -55,6 +68,52 @@ describe('propertyToColumn — embedded columns (#299)', () => {
   it('passes an unknown name through (a DB column given directly)', () => {
     expect(toDb('recorded_at')).toBe('recorded_at');
     expect(propertyToColumn(undefined, 'x')('anything')).toBe('anything');
+  });
+  it("refuses a name that is one column's property and another column's physical name", () => {
+    // top-level `aMax` is stored as other_max; embedded `a.max` is stored as aMax
+    const clash = propertyToColumn(
+      [
+        { propertyName: 'aMax', propertyPath: 'aMax', databaseName: 'other_max' },
+        { propertyName: 'max', propertyPath: 'a.max', databaseName: 'aMax' },
+        { propertyName: 'max', propertyPath: 'b.max', databaseName: 'bMax' },
+      ],
+      'readings',
+    );
+    expect(() => clash('aMax')).toThrow(/"aMax" is ambiguous[\s\S]*other_max, aMax/);
+    // the leaf error must not recommend aMax (it would not round-trip); bMax does
+    let err: unknown;
+    try {
+      clash('max');
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(TimescaleError);
+    expect((err as Error).message).toMatch(/e\.g\. "bMax"/);
+    expect((err as TimescaleError).context).toMatchObject({ usable: ['bMax'] });
+    expect(clash('bMax')).toBe('bMax');
+    expect(clash('other_max')).toBe('other_max');
+    expect(clash('a.max')).toBe('aMax');
+  });
+  it('says so when no suggested physical name would round-trip', () => {
+    const stuck = propertyToColumn(
+      [
+        { propertyName: 'aMax', propertyPath: 'aMax', databaseName: 'x1' },
+        { propertyName: 'bMax', propertyPath: 'bMax', databaseName: 'x2' },
+        { propertyName: 'max', propertyPath: 'a.max', databaseName: 'aMax' },
+        { propertyName: 'max', propertyPath: 'b.max', databaseName: 'bMax' },
+      ],
+      'readings',
+    );
+    expect(() => stuck('max')).toThrow(
+      /None of these database column names can be referenced unambiguously/,
+    );
+  });
+  it('a property whose physical name is itself is not a clash', () => {
+    const same = propertyToColumn(
+      [{ propertyName: 'time', propertyPath: 'time', databaseName: 'time' }],
+      'x',
+    );
+    expect(same('time')).toBe('time');
   });
   it('works for metadata without propertyPath (stubs / older shapes)', () => {
     expect(propertyToColumn([{ propertyName: 'ts', databaseName: 'ts_col' }], 'x')('ts')).toBe(

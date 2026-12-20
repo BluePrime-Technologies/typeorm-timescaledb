@@ -76,7 +76,10 @@ and released in lockstep.
   table. Output for a `public` search schema is byte-identical. `generate --with-typeorm` no longer
   needs to refuse this case: a composed migration generated under a non-`public` search schema
   starts `up` and `down` with a guard that refuses to run under any other `current_schema()`,
-  because TypeORM's statements in it use unqualified names. (#289, #299)
+  because TypeORM's statements in it use unqualified names. A `defaultSchema` option that
+  disagrees with the connection's search schema is refused rather than guarded, and a connection
+  whose `search_path` names no existing schema (`current_schema()` is NULL) is refused instead of
+  targeting a schema literally named `null`. (#289, #299)
 
 ### Fixed
 
@@ -121,7 +124,8 @@ and released in lockstep.
 - **Toolkit helpers no longer take a second pooled connection inside a transaction.** The
   toolkit-presence check ran through `dataSource.query()`, so the first toolkit helper called in a
   transaction waited for another connection and, on a small pool, timed out. It now runs on the
-  calling repository's manager. (#299)
+  calling repository's manager. A probe that succeeds inside a transaction is not cached for the
+  DataSource, since that transaction may have created the extension and then roll back. (#299)
 - **The primary-key check compares physical columns**, so an embedded primary column that shares a
   property name with the time column no longer satisfies it by name alone. (#299)
 - **NestJS: `forFeature` crashed the boot over a no-op context** (`forRootAsync` factory returning
@@ -134,7 +138,9 @@ and released in lockstep.
 - **An embedded column could hijack a hypertable column.** Property→column maps were keyed by the
   leaf property name, so an embedded `audit.time` overwrote the top-level `time` and the hypertable
   was partitioned on `auditTime`. Resolution is now by full property path; a leaf name shared by
-  several embedded columns is refused as ambiguous. (#299)
+  several embedded columns is refused as ambiguous, as is a name that is one column's property and
+  another column's physical name. The error only suggests names that resolve back to themselves.
+  (#299)
 - `DesiredStateOptions` (the `compileDesiredState` options type) is exported. (#299)
 - **A collision-suffixed auto index (`readings_time_idx1`) is protected, and the user's index that
   took the plain name is not.** When a user's index already held `<table>_<time>_idx` at conversion

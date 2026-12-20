@@ -106,7 +106,8 @@ interface Queryable {
  * matters inside a transaction: `dataSource.query()` checks out a SECOND pooled connection while the
  * transaction already holds one, so on a small pool the first helper call in a transaction waited
  * for a connection that could never be released (#299). A probe running in a caller's transaction is
- * not shared with other callers (its fate is tied to that transaction); only its success is cached.
+ * not shared with other callers (its fate is tied to that transaction), and neither its success
+ * nor its failure is cached: only a probe on the DataSource's own pool is.
  */
 export function assertToolkit(dataSource: DataSource, via?: Queryable): Promise<void> {
   if (toolkitPresent.has(dataSource)) return Promise.resolve();
@@ -127,7 +128,12 @@ export function assertToolkit(dataSource: DataSource, via?: Queryable): Promise<
           {},
         );
       }
-      toolkitPresent.add(dataSource);
+      // Only a probe OUTSIDE a transaction proves a DataSource-wide fact. Inside one, the
+      // extension may have been created by that same uncommitted transaction: caching its success
+      // would outlive a rollback (and is visible to concurrent callers before commit), after which
+      // every helper skipped the check and failed with a raw "function does not exist" instead of
+      // TSDB_TOOLKIT_MISSING. A transactional probe therefore re-checks on every call (#299).
+      if (!transactional) toolkitPresent.add(dataSource);
     });
   if (!transactional) {
     toolkitChecking.set(dataSource, probe);

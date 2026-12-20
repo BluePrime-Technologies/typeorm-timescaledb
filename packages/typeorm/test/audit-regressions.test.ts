@@ -238,10 +238,27 @@ describe('runtime + query guards without prior coverage (audit)', () => {
     };
     await assertToolkit(ds, txManager);
     expect([pooled, onTx]).toEqual([0, 1]);
-    // success is cached for the DataSource, whichever connection proved it
+    // a transactional success is NOT a DataSource-wide fact: the next call re-checks
+    await assertToolkit(ds, txManager);
+    expect([pooled, onTx]).toEqual([0, 2]);
+    // a pooled success IS, and then serves every caller, transactional or not
+    await assertToolkit(ds);
     await assertToolkit(ds);
     await assertToolkit(ds, txManager);
-    expect([pooled, onTx]).toEqual([0, 1]);
+    expect([pooled, onTx]).toEqual([1, 2]);
+  });
+
+  it('a toolkit found only inside a rolled-back transaction does not poison the cache (#299)', async () => {
+    const { assertToolkit } = await import('../src/query/toolkit.js');
+    // The transaction ran CREATE EXTENSION timescaledb_toolkit, so its probe sees the extension;
+    // then it rolls back and the pool (correctly) does not.
+    const ds = { query: async () => [] } as unknown as DataSource;
+    const txManager = {
+      queryRunner: { isTransactionActive: true },
+      query: async () => [{ '?column?': 1 }],
+    };
+    await expect(assertToolkit(ds, txManager)).resolves.toBeUndefined();
+    await expect(assertToolkit(ds)).rejects.toMatchObject({ code: 'TSDB_TOOLKIT_MISSING' });
   });
 
   it('does not share an in-transaction probe with other callers, nor cache its failure', async () => {

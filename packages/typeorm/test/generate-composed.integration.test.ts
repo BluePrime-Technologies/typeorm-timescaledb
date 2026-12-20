@@ -523,6 +523,36 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     expect([...m.up, ...m.down].some((s) => s.sql.includes('tsdb_schema_guard'))).toBe(false);
   }, 180_000);
 
+  it('refuses a defaultSchema override that disagrees with the connection search schema', async () => {
+    // TypeORM's half is unqualified relative to the REAL search schema (analytics); honouring an
+    // override of `public` would guard `public` and convert `public.readings` while TypeORM's
+    // ALTERs touched `analytics.readings`.
+    const db = await freshDatabase();
+    const setup = await connect(db);
+    await setup.query('CREATE SCHEMA analytics');
+    await setup.query(`ALTER DATABASE ${db} SET search_path = analytics, public`);
+    const ds = await connect(db, [readingEntity()]);
+    await expect(
+      generate(ds, { continuousAggregates: [], defaultSchema: 'public' }),
+    ).rejects.toThrow(
+      /defaultSchema "public" disagrees with the connection's search schema "analytics"/,
+    );
+    // agreeing with it is fine (and still guarded)
+    const m = await generate(ds, { continuousAggregates: [], defaultSchema: 'analytics' });
+    expect(m.up[0]?.sql).toMatch(/^DO \$tsdb_schema_guard\$[\s\S]*'analytics'/);
+  }, 180_000);
+
+  it('refuses a connection whose search_path names no existing schema (NULL current_schema)', async () => {
+    const db = await freshDatabase();
+    const setup = await connect(db);
+    await setup.query(`ALTER DATABASE ${db} SET search_path = nowhere_at_all`);
+    const ds = await connect(db, [readingEntity()]);
+    expect((ds.driver as unknown as { searchSchema: unknown }).searchSchema).toBeNull();
+    await expect(generate(ds, { continuousAggregates: [] })).rejects.toThrow(
+      /no usable search schema/,
+    );
+  }, 180_000);
+
   it("refuses when the auto index changes between the catalog read and TypeORM's diff", async () => {
     const db = await freshDatabase();
     await deploy(db, [readingEntity()]);

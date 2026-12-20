@@ -23,7 +23,14 @@ interface ColumnLike {
  *    embedded column is referenced when its leaf name is not unique: decorator options are
  *    validated as plain SQL identifiers, so a dotted path cannot be written there.
  *
- * A leaf name shared by several columns with no exact path match is refused rather than guessed.
+ * Refused rather than guessed:
+ * - a leaf name shared by several columns with no exact path match;
+ * - a name that resolves through 1 or 2 to one column while being the PHYSICAL name of a different
+ *   column (top-level `aMax` stored as `other_max`, next to embedded `a.max` stored as `aMax`):
+ *   either reading is plausible, and picking one silently partitions or aggregates the wrong data.
+ *
+ * The ambiguity error only suggests physical names that resolve back to themselves, so following
+ * its advice can never land on yet another column.
  */
 export function propertyToColumn(
   columns: readonly ColumnLike[] | undefined,
@@ -31,24 +38,51 @@ export function propertyToColumn(
 ): (property: string) => string {
   const byPath = new Map<string, string>();
   const byLeaf = new Map<string, string[]>();
+  const physical = new Set<string>();
   for (const c of columns ?? []) {
     byPath.set(c.propertyPath ?? c.propertyName, c.databaseName);
+    physical.add(c.databaseName);
     const list = byLeaf.get(c.propertyName);
     if (list === undefined) byLeaf.set(c.propertyName, [c.databaseName]);
     else list.push(c.databaseName);
   }
-  return (property: string): string => {
-    const exact = byPath.get(property);
-    if (exact !== undefined) return exact;
+
+  type Resolution =
+    | { readonly kind: 'column'; readonly name: string }
+    | { readonly kind: 'ambiguous'; readonly columns: readonly string[] };
+
+  const resolveRaw = (property: string): Resolution => {
+    const viaProperty =
+      byPath.get(property) ??
+      (byLeaf.get(property)?.length === 1 ? byLeaf.get(property)![0] : undefined);
+    if (viaProperty !== undefined) {
+      if (physical.has(property) && property !== viaProperty) {
+        return { kind: 'ambiguous', columns: [viaProperty, property] };
+      }
+      return { kind: 'column', name: viaProperty };
+    }
     const leaf = byLeaf.get(property);
-    if (leaf === undefined) return property;
-    if (leaf.length === 1) return leaf[0]!;
+    if (leaf !== undefined && leaf.length > 1) return { kind: 'ambiguous', columns: leaf };
+    return { kind: 'column', name: property };
+  };
+
+  return (property: string): string => {
+    const r = resolveRaw(property);
+    if (r.kind === 'column') return r.name;
+    const usable = r.columns.filter((n) => {
+      const back = resolveRaw(n);
+      return back.kind === 'column' && back.name === n;
+    });
+    const advice =
+      usable.length > 0
+        ? `Name the column you mean by its database column name instead, e.g. "${usable[0]!}".`
+        : 'None of these database column names can be referenced unambiguously either; give the ' +
+          'columns distinct names (e.g. `@Column({ name })`) so each one has a unique reference.';
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
-      `${owner}: property "${property}" is ambiguous — ${String(leaf.length)} columns share that ` +
-        `name (${leaf.join(', ')}). Name the column you mean by its database column name instead, ` +
-        `e.g. "${leaf[0]!}".`,
-      { entity: owner, property, columns: leaf },
+      `${owner}: property "${property}" is ambiguous — it can mean ${String(r.columns.length)} ` +
+        `columns (${r.columns.join(', ')}). ${advice}`,
+      { entity: owner, property, columns: [...r.columns], usable },
     );
   };
 }

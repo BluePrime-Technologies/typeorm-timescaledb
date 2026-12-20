@@ -748,7 +748,8 @@ interface ComposeOptions {
   readonly mode?: 'filter' | 'strict'; // default 'filter'
   readonly continuousAggregates?: ReadonlyArray<abstract new (...args: never[]) => unknown>;
   // default: the connection's search schema (current_schema()), then the
-  // DataSource's `schema` option, then 'public'
+  // DataSource's `schema` option, then 'public'. When the driver exposes a
+  // search schema, an override that disagrees with it is refused.
   readonly defaultSchema?: string;
 }
 

@@ -8,6 +8,7 @@ import {
   type SchemaStateIR,
 } from '@blueprime/timescaledb-core';
 import { describeOperation } from '../cli/format-plan.js';
+import { connectionSearchSchema } from '../runtime/default-schema.js';
 import { previewPushPlan } from '../runtime/push.js';
 import { readCatalogAutoIndexes } from './auto-indexes.js';
 import { composeMigration, type ComposedMigration } from './compose.js';
@@ -48,7 +49,10 @@ export interface ComposeOptions {
    * The schema an unqualified TypeORM statement resolves to. Default: the connection's search
    * schema (`current_schema()`, which is what Postgres itself resolves an unqualified name against
    * and what TypeORM omits from the SQL it writes), else the DataSource's `schema` option, else
-   * `public`.
+   * `public`. Only meaningful for a driver that does not expose its search schema: when it does,
+   * TypeORM's SQL and the TimescaleDB half are both derived from the real one, so an override that
+   * disagrees with it is refused (it would guard and target a different schema than the statements
+   * actually touch).
    */
   readonly defaultSchema?: string;
 }
@@ -103,11 +107,7 @@ export async function generateComposedMigration(
     options.continuousAggregates !== undefined
       ? { continuousAggregates: options.continuousAggregates }
       : {};
-  const defaultSchema =
-    options.defaultSchema ??
-    (dataSource.driver as { readonly searchSchema?: string }).searchSchema ??
-    (dataSource.options as { readonly schema?: string }).schema ??
-    'public';
+  const defaultSchema = resolveComposeSchema(dataSource, options.defaultSchema);
 
   // TimescaleDB's half: the same plan `check` shows, so the two can never disagree. Ownership below
   // is derived from the SAME current/desired states the plan came from — one view of the database.
@@ -293,6 +293,34 @@ export async function generateComposedMigration(
   await assertNoExclusionUnderColumnstore(dataSource, composed.up, qualifySql);
   const guarded = withSearchSchemaGuard(composed, defaultSchema);
   return advisories.length > 0 ? { ...guarded, advisories } : guarded;
+}
+
+/**
+ * The schema unqualified names in this migration resolve to. TypeORM omits the schema from its SQL
+ * exactly when it equals `driver.searchSchema` (`PostgresQueryRunner.escapePath`), and desired state
+ * is compiled from the same connection — so when the driver exposes a search schema, that is the
+ * only correct answer. An explicit `defaultSchema` that disagrees would make the search-schema guard
+ * and the schema-qualified TimescaleDB statements point at a schema the TypeORM half does not
+ * touch; it is refused rather than honoured.
+ */
+function resolveComposeSchema(dataSource: DataSource, override: string | undefined): string {
+  const search = connectionSearchSchema(dataSource);
+  if (search !== undefined) {
+    if (override !== undefined && override !== search) {
+      throw new TimescaleError(
+        TimescaleErrorCode.INVALID_ARGUMENT,
+        `defaultSchema "${override}" disagrees with the connection's search schema "${search}". ` +
+          'TypeORM writes unqualified SQL relative to the search schema, so the migration would ' +
+          'alter tables in one schema and convert them in another. Connect with the intended ' +
+          'search_path (or drop the defaultSchema option).',
+        { defaultSchema: override, searchSchema: search },
+      );
+    }
+    return search;
+  }
+  if (override !== undefined && override !== '') return override;
+  const configured = (dataSource.options as { readonly schema?: string }).schema;
+  return configured !== undefined && configured !== '' ? configured : 'public';
 }
 
 /**
