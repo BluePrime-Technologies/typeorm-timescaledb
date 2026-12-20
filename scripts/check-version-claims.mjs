@@ -157,16 +157,19 @@ const claim = (source, required = false) => ({
  * `<!-- ## What's in 0.9.x -->` or shown inside a Markdown code example is not a claim the page
  * makes, and it must not satisfy (or fail) the gate.
  *
- * HTML is handled CONSERVATIVELY, on purpose: only comments are hidden, and every other piece of
- * text inside HTML counts as visible — including the contents of `<pre>`, `<code>`, `<script>` and
- * `<style>`. Tracking which HTML element hides what (custom elements like `<code-sample>`, nesting
- * across Markdown containers, `<pre>` split by blank lines into separate HTML blocks) kept producing
- * edge cases in both directions. For a release gate the two directions are not equal: a false FAIL
- * costs the author a rewording or a switch to a Markdown code fence; a false PASS ships a stale
- * claim. So a stale version inside HTML code fails the gate, by design — put code examples in
- * Markdown fences or code spans, which ARE hidden. Tags are stripped with a quote-aware pattern, so
- * attribute values (`title="a > b"`) never leak into the visible text. (The same rule lets a current
- * claim inside HTML `<pre>` satisfy the gate; a browser displays that text, so the page does make it.)
+ * HTML is handled CONSERVATIVELY, on purpose. Hidden: comments, and the contents of `<script>` and
+ * `<style>` (exact element names, case-insensitive) — a browser never displays either, so a current
+ * claim inside one must not PASS. Everything else inside HTML counts as visible, including the
+ * contents of `<pre>` and `<code>`. Tracking which other elements hide what (custom elements like
+ * `<code-sample>`, nesting across Markdown containers, `<pre>` split by blank lines into separate
+ * HTML blocks) kept producing edge cases in both directions, and for a release gate the directions
+ * are not equal: a false FAIL costs the author a rewording or a switch to a Markdown code fence; a
+ * false PASS ships a stale claim. So a stale version inside HTML `<pre>`/`<code>` fails the gate, by
+ * design — put code examples in Markdown fences or code spans, which ARE hidden. (A current claim
+ * inside HTML `<pre>` does satisfy the gate: a browser displays that text.) Script/style hiding works
+ * per HTML block: one split by a blank line inside a `<div>` hides only up to that line, so keep
+ * such blocks contiguous. Tags are stripped with a quote-aware pattern, so attribute values
+ * (`title="a > b"`) never leak into the visible text.
  *
  * Block and inline structure come from a real CommonMark parser (`marked`). A hand-rolled scanner
  * kept leaking edge cases — code spans across list items, indented code on a list marker line,
@@ -221,9 +224,13 @@ function renderBlocks(tokens) {
 
 const prefixed = (prefix, lines) => lines.map((l) => prefix + l);
 
-/** Inline tokens back to their source text, minus code spans; inline HTML reduced to its text. */
+/**
+ * Inline tokens back to their source text, minus code spans; inline HTML reduced to its text.
+ * `<script>`/`<style>` tags arrive as separate inline tokens around their contents, so they are kept
+ * raw by {@link inlineVisible} and their contents dropped here, over the joined inline text.
+ */
 function renderInline(tokens) {
-  return tokens.map(inlineVisible).join('');
+  return dropScriptStyle(tokens.map(inlineVisible).join('')).replace(SCRIPT_STYLE_CLOSER, '');
 }
 
 /**
@@ -238,12 +245,25 @@ const HTML_TAG =
  * of the fragment), tags stripped, EVERYTHING else kept — see {@link visibleMarkdown}.
  */
 export function htmlVisible(html) {
-  return html.replace(/<!--[\s\S]*?(?:-->|$)/g, '').replace(HTML_TAG, '');
+  return dropScriptStyle(html.replace(/<!--[\s\S]*?(?:-->|$)/g, '')).replace(HTML_TAG, '');
 }
+
+/**
+ * `<script>`/`<style>` elements, contents included — never displayed, so never a claim. Exact
+ * element name (`<scripts>`, `<style-x>` are other elements), case-insensitive, quote-aware opening
+ * tag; an unclosed one runs to the end of the fragment.
+ */
+const SCRIPT_STYLE =
+  /<(script|style)(?=[\s\/>])(?:"[^"]*"|'[^']*'|[^'">])*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+const SCRIPT_STYLE_CLOSER = /<\/(?:script|style)\s*>/gi;
+const dropScriptStyle = (html) => html.replace(SCRIPT_STYLE, '');
 
 function inlineVisible(t) {
   if (t.type === 'codespan') return '';
-  if (t.type === 'html') return htmlVisible(t.raw);
+  if (t.type === 'html') {
+    // Keep script/style tags raw: renderInline drops them with the contents between them.
+    return /^<\/?(?:script|style)(?=[\s\/>])/i.test(t.raw) ? t.raw : htmlVisible(t.raw);
+  }
   if (!Array.isArray(t.tokens) || t.tokens.length === 0) return t.raw;
   // A container (strong, em, link, del): keep its own delimiters from `raw`, replace each child's
   // span of `raw` by that child's visible text.

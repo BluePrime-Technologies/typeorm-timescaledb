@@ -362,14 +362,40 @@ describe('checkVersionClaims', () => {
       `<div>\n<pre>\n\n${X}\n\n</pre>\n</div>`,
       `<pre>\n${X}\n</pre>`,
       `Text <code>${X}</code> end`,
-      `<script>var s = "${X}";</script>`,
-      `<style>/* ${X} */</style>`,
     ]) {
       expect(has(overview(`${shown}\n\n${ok}`), stale), shown).toBe(true);
     }
     // The Markdown equivalents ARE hidden — the documented way to show an old version as code.
     expect(overview(`Text \`${X}\` end\n\n${ok}`)).toEqual([]);
     expect(overview(`\`\`\`\n${X}\n\`\`\`\n\n${ok}`)).toEqual([]);
+  });
+
+  it('<script> and <style> contents are never displayed, so never a claim', () => {
+    const overview = (body) => run('0.9.0', pages('0.9.0', { 'docs/overview.md': body }));
+    const missing = 'docs/overview.md: makes no current-line claim for 0.9.x';
+    const stale = 'docs/overview.md: presents another line as current';
+    const ok = 'current release line (0.9.x)\n';
+    const C = 'current release line (0.9.x)';
+    const X = 'current release line (0.8.x)';
+    // Fourth round: a current claim only inside script/style must not satisfy the gate.
+    for (const hidden of [
+      `<script>var s = "${C}";</script>`,
+      `<style>/* ${C} */</style>`,
+      `<SCRIPT type="a>b">${C}</SCRIPT>`,
+      `Text <script>${C}</script> end`,
+      `**a <style>${C}</style> b**`,
+      `<div>\n<script>\n${C}\n</script>\n</div>`,
+      `<div><style>${C}`, // unclosed: hidden to the end of its HTML block
+    ]) {
+      expect(has(overview(`${hidden}\n`), missing), hidden).toBe(true);
+    }
+    // …and a stale claim inside them is not one either.
+    expect(overview(`<script>var s = "${X}";</script>\n\n${ok}`)).toEqual([]);
+    expect(overview(`<style>/* ${X} */</style>\n\n${ok}`)).toEqual([]);
+    // Exact element names: <scripts> and <style-x> are other elements, their text is visible.
+    expect(overview(`<scripts>${C}</scripts>\n`)).toEqual([]);
+    expect(overview(`<style-x>${C}</style-x>\n`)).toEqual([]);
+    expect(has(overview(`<scripts>${X}</scripts>\n\n${ok}`), stale)).toBe(true);
   });
 
   it('keeps Markdown syntax the claim patterns match: strong markers and linked headings', () => {
