@@ -195,6 +195,7 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
         name: 'Initial',
         timestamp: TS_FIRST,
         continuousAggregates,
+        existing: await introspect(ds),
       }),
       timescaleOwnedObjects(compileDesiredState(ds, { continuousAggregates })),
     );

@@ -7,7 +7,11 @@ import {
   lintPlan,
   type Plan,
   type PlanAdvisory,
+  TimescaleError,
+  TimescaleErrorCode,
+  type SchemaStateIR,
 } from '@blueprime/timescaledb-core';
+import { introspect } from '../runtime/introspect.js';
 import {
   generateComposedMigration,
   generateTimescaleMigration,
@@ -17,6 +21,7 @@ import {
   renderTimescaleMigrationSql,
   type ComposedMigration,
   type ComposeOptions,
+  type GeneratedMigration,
 } from '../migrations/index.js';
 import { nonTransactionalStatements } from '../migrations/compose.js';
 import { CliError, type OutputFormat } from './args.js';
@@ -30,28 +35,28 @@ export interface Logger {
   error(message: string): void;
 }
 
-/** Side-effecting file operations, injectable for tests. */
+/**
+ * Side-effecting file operations, injectable for tests.
+ *
+ * There is deliberately no overwriting `write`: every migration the CLI emits goes through
+ * {@link writeMigrationFiles}, which must never replace an existing file (#298). All four
+ * operations are required — the optional variants once had silent fallbacks (`write` for `create`,
+ * a skipped existence check, a cleanup that did nothing) that no caller could ever reach correctly.
+ */
 export interface FileWriter {
   mkdirp(dir: string): void;
-  write(path: string, content: string): void;
-  /**
-   * Create `path`, failing if it already exists. Optional so existing writers keep working; when
-   * absent, {@link generateComposedMigrationFile} falls back to `exists` + `write`.
-   */
-  create?(path: string, content: string): void;
+  /** Create `path`, failing if it already exists (`O_CREAT | O_EXCL`). */
+  create(path: string, content: string): void;
   /** Whether `path` exists. */
-  exists?(path: string): boolean;
+  exists(path: string): boolean;
   /** Remove a file this invocation created (rollback of a half-written pair). */
-  remove?(path: string): void;
+  remove(path: string): void;
 }
 
 /** The default {@link FileWriter}, backed by `node:fs`. */
 export const nodeFileWriter: FileWriter = {
   mkdirp(dir: string): void {
     mkdirSync(dir, { recursive: true });
-  },
-  write(path: string, content: string): void {
-    writeFileSync(path, content, 'utf8');
   },
   create(path: string, content: string): void {
     // 'wx': O_CREAT | O_EXCL — atomic, so two concurrent generations cannot both win a name. An
@@ -94,6 +99,92 @@ export const nodeFileWriter: FileWriter = {
   },
 };
 
+/**
+ * Write a migration's files — one `.ts`, or a `.sql` / `.sql.down` pair — exclusively.
+ *
+ * Every path is checked first, so an existing migration with the same name is refused before
+ * anything is written; each file is then created with `O_EXCL`, so a concurrent run cannot win the
+ * name in between. If a later file of a pair cannot be created, the earlier ones are removed: an up
+ * file must never survive without its rollback (or the reverse). A cleanup failure never replaces
+ * the original error, and any surviving file is named.
+ */
+export function writeMigrationFiles(
+  outDir: string,
+  files: readonly (readonly [path: string, content: string])[],
+  writer: FileWriter,
+): void {
+  for (const [path] of files) {
+    if (writer.exists(path)) {
+      throw new CliError(
+        `Refusing to overwrite an existing migration: ${path}. Pass a different -n/--name, or ` +
+          `remove the file if it is a leftover.`,
+      );
+    }
+  }
+  writer.mkdirp(outDir);
+  const created: string[] = [];
+  try {
+    for (const [path, content] of files) {
+      writer.create(path, content);
+      created.push(path);
+    }
+  } catch (error) {
+    const cleanupErrors: unknown[] = [];
+    const survivors: string[] = [];
+    for (const path of created) {
+      try {
+        writer.remove(path);
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError);
+        survivors.push(path);
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(
+        [error, ...cleanupErrors],
+        `Could not write the migration, and could not remove ${survivors.join(', ')} — delete ` +
+          `it by hand before deploying.`,
+      );
+    }
+    throw error;
+  }
+}
+
+/**
+ * The files for a desired-state or pulled migration: `{stem}.ts`, or for `sql` the up artifact
+ * `{stem}.sql` and its rollback `{stem}.sql.down` — one direction per file (#298), the same
+ * convention as {@link generateComposedMigrationFile}.
+ */
+function timescaleMigrationFiles(
+  migration: GeneratedMigration,
+  stem: string,
+  output: OutputFormat,
+): [string, string][] {
+  return output === 'sql'
+    ? [
+        [`${stem}.sql`, renderTimescaleMigrationSql(migration, { section: 'up' })],
+        [`${stem}.sql.down`, renderTimescaleMigrationSql(migration, { section: 'down' })],
+      ]
+    : [[`${stem}.ts`, renderTimescaleMigration(migration)]];
+}
+
+/**
+ * The live database's TimescaleDB layer, for {@link GenerateFileOptions.existing}. A database
+ * without the extension has no TimescaleDB objects, so everything `up` creates is its own — the
+ * empty state, rather than a failed `generate` on a database whose `CREATE EXTENSION` is still in
+ * an unapplied migration.
+ */
+export async function readExistingTimescaleLayer(dataSource: DataSource): Promise<SchemaStateIR> {
+  try {
+    return await introspect(dataSource);
+  } catch (error) {
+    if (error instanceof TimescaleError && error.code === TimescaleErrorCode.TIMESCALEDB_MISSING) {
+      return { hypertables: [], continuousAggregates: [] };
+    }
+    throw error;
+  }
+}
+
 export interface GenerateFileOptions {
   /** Directory to write the migration file into. */
   readonly outDir: string;
@@ -109,20 +200,28 @@ export interface GenerateFileOptions {
    * the migration workflow.
    */
   readonly continuousAggregates?: readonly (abstract new (...args: never[]) => unknown)[];
+  /**
+   * The database's current TimescaleDB layer, so `down` only undoes what `up` creates (see
+   * `GenerateMigrationOptions.existing`). The CLI introspects and passes it.
+   */
+  readonly existing?: SchemaStateIR;
 }
 
 /**
- * Generate a migration and write it to `{outDir}/{timestamp}-{name}.{ts|sql}` (TypeORM's
- * file-naming convention). The extension + emitter follow `options.output` (default `ts`).
- * Returns the written path and class name, or `null` when the DataSource has no `@Hypertable`
- * entities (nothing to generate) — in which case no file is written, so a typo'd/empty DataSource
- * never produces a silent no-op file.
+ * Generate a migration and write it to `{outDir}/{timestamp}-{name}.ts`, or for `sql` the pair
+ * `{timestamp}-{name}.sql` (up) and `{timestamp}-{name}.sql.down` (rollback) — TypeORM's
+ * file-naming convention. Files are created exclusively (see {@link writeMigrationFiles}): an
+ * existing migration is never overwritten.
+ *
+ * Returns the written paths and class name, or `null` when there is nothing to do — no
+ * `@Hypertable` entities, or (with `existing`) every declared object already exists. No file is
+ * written then, so a typo'd/empty DataSource never produces a silent no-op file.
  */
 export function generateMigrationFile(
   dataSource: DataSource,
   options: GenerateFileOptions,
   writer: FileWriter = nodeFileWriter,
-): { path: string; className: string } | null {
+): { paths: string[]; className: string } | null {
   const base = options.name ?? 'Timescale';
   const output = options.output ?? 'ts';
   const migration = generateTimescaleMigration(dataSource, {
@@ -135,14 +234,16 @@ export function generateMigrationFile(
     ...(options.continuousAggregates !== undefined && {
       continuousAggregates: options.continuousAggregates,
     }),
+    ...(options.existing !== undefined && { existing: options.existing }),
   });
   if (migration.up.length === 0) return null;
-  const content =
-    output === 'sql' ? renderTimescaleMigrationSql(migration) : renderTimescaleMigration(migration);
-  const path = join(options.outDir, `${migration.timestamp}-${base}.${output}`);
-  writer.mkdirp(options.outDir);
-  writer.write(path, content);
-  return { path, className: migration.name };
+  const files = timescaleMigrationFiles(
+    migration,
+    join(options.outDir, `${migration.timestamp}-${base}`),
+    output,
+  );
+  writeMigrationFiles(options.outDir, files, writer);
+  return { paths: files.map(([path]) => path), className: migration.name };
 }
 
 export interface GenerateComposedFileOptions {
@@ -230,44 +331,7 @@ export async function generateComposedMigrationFile(
           [`${stem}.sql.down`, renderComposedMigrationSql(migration, { section: 'down' })],
         ]
       : [[`${stem}.ts`, renderComposedMigration(migration)]];
-  for (const [path] of files) {
-    if (writer.exists?.(path) === true) {
-      throw new CliError(
-        `Refusing to overwrite an existing migration: ${path}. Pass a different -n/--name, or ` +
-          `remove the file if it is a leftover.`,
-      );
-    }
-  }
-  writer.mkdirp(options.outDir);
-  const created: string[] = [];
-  try {
-    for (const [path, content] of files) {
-      if (writer.create !== undefined) writer.create(path, content);
-      else writer.write(path, content);
-      created.push(path);
-    }
-  } catch (error) {
-    // Never leave an up file without its rollback (or the reverse). A cleanup failure must not
-    // replace the original error, and the surviving file has to be named.
-    const cleanupErrors: unknown[] = [];
-    const survivors: string[] = [];
-    for (const path of created) {
-      try {
-        writer.remove?.(path);
-      } catch (cleanupError) {
-        cleanupErrors.push(cleanupError);
-        survivors.push(path);
-      }
-    }
-    if (cleanupErrors.length > 0) {
-      throw new AggregateError(
-        [error, ...cleanupErrors],
-        `Could not write the migration, and could not remove ${survivors.join(', ')} — delete ` +
-          `it by hand before deploying.`,
-      );
-    }
-    throw error;
-  }
+  writeMigrationFiles(options.outDir, files, writer);
 
   const untransacted = nonTransactionalStatements(migration);
   if (untransacted.length > 0) {
@@ -305,6 +369,15 @@ export async function statusCommand(dataSource: DataSource, logger: Logger): Pro
   const pending = await dataSource.showMigrations();
   logger.log(pending ? 'There are pending migrations.' : 'All migrations are applied.');
   return pending;
+}
+
+/**
+ * Map `status` to a process exit code: `2` when migrations are pending, so `status` works as a CI
+ * gate ("is this database behind?") in the same way `check`/`push`/`pull` do. `0` = all applied;
+ * `1` stays reserved for the command itself failing.
+ */
+export function exitCodeForStatus(pending: boolean): number {
+  return pending ? 2 : 0;
 }
 
 /**
@@ -693,13 +766,14 @@ export async function pullCommand(
     return coverage.skipped.length > 0 ? 'partial' : 'nothing-to-pull';
   }
 
-  const content =
-    output === 'sql' ? renderTimescaleMigrationSql(migration) : renderTimescaleMigration(migration);
-  const path = join(options.outDir, `${migration.timestamp}-${base}.${output}`);
   if (options.write ?? true) {
-    writer.mkdirp(options.outDir);
-    writer.write(path, content);
-    logger.log(`Reproduced migration: ${path}`);
+    const files = timescaleMigrationFiles(
+      migration,
+      join(options.outDir, `${migration.timestamp}-${base}`),
+      output,
+    );
+    writeMigrationFiles(options.outDir, files, writer);
+    logger.log(`Reproduced migration: ${files.map(([path]) => path).join(', ')}`);
   } else {
     logger.log(
       `Reproduced ${migration.up.length} statement(s) — no file written (preview). ` +

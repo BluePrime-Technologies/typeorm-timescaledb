@@ -351,9 +351,11 @@ describe.skipIf(!IMAGE)('CAGG desired state — live check/push', () => {
     const written: Array<{ path: string; content: string }> = [];
     const writer = {
       mkdirp: () => {},
-      write: (path: string, content: string) => {
+      exists: () => false,
+      create: (path: string, content: string) => {
         written.push({ path, content });
       },
+      remove: () => {},
     };
 
     const result = generateMigrationFile(
@@ -383,9 +385,10 @@ describe.skipIf(!IMAGE)('CAGG desired state — live check/push', () => {
     // A string assertion cannot prove this; only replaying against a live database that already
     // holds the aggregate can. `reading_hourly` exists by now, so this is exactly that situation.
     //
-    // Replay `migration.up` directly rather than the rendered .sql file: that file also carries the
-    // DOWN section, and naively splitting it on `;` executes the DROP too (which is how the first
-    // version of this test deleted the very view it was asserting on).
+    // Replay `migration.up` directly. The rendered .sql once carried the DOWN section too, and
+    // naively splitting it on `;` executed the DROP (which is how the first version of this test
+    // deleted the very view it was asserting on) — the same hazard psql had with the whole file,
+    // fixed by emitting one direction per file (#298).
     const migration = generateTimescaleMigration(ds, {
       name: 'Replay',
       timestamp: 1_700_000_000_000,

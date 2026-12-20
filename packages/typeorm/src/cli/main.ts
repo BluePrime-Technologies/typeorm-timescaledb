@@ -15,6 +15,8 @@ import {
   exitCodeForMix,
   mixCommand,
   exitCodeForPull,
+  exitCodeForStatus,
+  readExistingTimescaleLayer,
   type Logger,
 } from './commands.js';
 import { parseArgs, USAGE } from './args.js';
@@ -73,11 +75,13 @@ async function main(argv: readonly string[]): Promise<void> {
           ...(args.name !== undefined && { name: args.name }),
           output: args.output,
           ...caggs,
+          // What already exists, so `down` never drops or removes an object `up` skipped (#298).
+          existing: await readExistingTimescaleLayer(dataSource),
         });
         logger.log(
           result === null
-            ? 'No @Hypertable entities found on this DataSource — nothing to generate.'
-            : `Generated migration: ${result.path}`,
+            ? 'Nothing to generate: no @Hypertable entities, or everything they declare already exists.'
+            : `Generated migration: ${result.paths.join(', ')}`,
         );
         break;
       }
@@ -88,7 +92,7 @@ async function main(argv: readonly string[]): Promise<void> {
         await revertMigrationCommand(dataSource, logger);
         break;
       case 'status':
-        await statusCommand(dataSource, logger);
+        process.exitCode = exitCodeForStatus(await statusCommand(dataSource, logger));
         break;
       case 'check': {
         const drift = await checkCommand(dataSource, logger, {

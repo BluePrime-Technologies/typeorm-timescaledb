@@ -27,6 +27,14 @@ export type LexResult =
    * `createContinuousAggregateRawSQL` appends `\nWITH NO DATA;` rather than ` WITH NO DATA;`.
    */
   | { readonly kind: 'unterminated' }
+  /**
+   * The text is not well-formed UTF-16: it holds a lone surrogate at `index`. Nothing about it is
+   * scanned. JavaScript compares a lone surrogate as itself, but encoding the string as UTF-8 for
+   * the wire replaces it with U+FFFD, so two dollar-quote tags this scan sees as DIFFERENT can be
+   * the SAME tag to the server — `$\uFFFD$ … $\uD800$ ; DROP … $\uFFFD$` closes early on the wire
+   * and exposes the separator. The scan cannot model a transformation that happens after it.
+   */
+  | { readonly kind: 'malformed'; readonly index: number }
   | { readonly kind: 'clean' };
 
 /**
@@ -91,33 +99,98 @@ function isIdentifierChar(ch: string | undefined): boolean {
   return /[A-Za-z0-9_$]/.test(ch) || (ch.codePointAt(0) ?? 0) >= 0x80;
 }
 
+/** Index of the first lone (unpaired) UTF-16 surrogate in `text`, or -1 when it is well formed. */
+export function firstLoneSurrogate(text: string): number {
+  // String.prototype.isWellFormed() would answer yes/no, but it is ES2024 and the index makes the
+  // refusal actionable. Supplementary-plane characters (a high surrogate followed by a low one)
+  // are well formed and pass.
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++;
+        continue;
+      }
+      return i;
+    }
+    if (c >= 0xdc00 && c <= 0xdfff) return i;
+  }
+  return -1;
+}
+
 export function findUnquotedToken(text: string, tokens: readonly string[]): LexResult {
+  // Refused before either scan: a lone surrogate becomes U+FFFD when the SQL is encoded as UTF-8,
+  // AFTER this function has decided what is quoted, so its verdict would describe text the server
+  // never receives (Codex review, #300). Checked first because it overrides any other answer.
+  const malformed = firstLoneSurrogate(text);
+  if (malformed !== -1) return { kind: 'malformed', index: malformed };
+  // Scanned under BOTH settings of `standard_conforming_strings`, and the more alarming answer wins.
+  //
+  // This library cannot see the server's setting (it is a pure function, no connection), and the
+  // two settings disagree about exactly one thing: whether a backslash escapes the next character
+  // inside a PLAIN (non-E) literal. Assuming `on` alone was not safe in either direction it claimed:
+  // with the setting `off`, `'a\'';DROP TABLE x;--'` is the literal `a'` followed by a REAL `;` and
+  // a DROP, while the `on` scan reads two harmless literals and calls it clean. So: a token found
+  // under either reading is found; otherwise text unterminated under either reading is
+  // unterminated. Valid input is refused only when it puts a backslash before a quote in a plain
+  // literal — the one construct whose meaning depends on a setting nobody here can observe.
+  const on = scan(text, tokens, false);
+  const off = scan(text, tokens, true);
+  if (on.kind === 'found' && off.kind === 'found') return on.index <= off.index ? on : off;
+  if (on.kind === 'found') return on;
+  if (off.kind === 'found') return off;
+  if (on.kind === 'unterminated' || off.kind === 'unterminated') return { kind: 'unterminated' };
+  return { kind: 'clean' };
+}
+
+/**
+ * One pass of the walk. `plainBackslashEscapes` is `standard_conforming_strings = off`: a backslash
+ * escapes the next character in a plain literal as well as in an E-string.
+ */
+function scan(text: string, tokens: readonly string[], plainBackslashEscapes: boolean): LexResult {
   let i = 0;
+  // The literal just closed, while only whitespace and `--` comments follow it: PostgreSQL CONTINUES
+  // a string across a newline (`'a'<newline>'b'` is `'ab'`) and the continuation keeps the escape
+  // mode of the literal it continues — scan.l's `quotecontinue`, which restores the prior string
+  // state. Measured on PG16 with standard_conforming_strings ON:
+  //   SELECT E'x'<newline>'a\'' || 'b\'; SELECT 'INJECTED'; --'
+  // runs the second SELECT: the continuation `'a\''` is read as an E-string (`a'`), the plain
+  // `'b\'` closes at its second quote, and the `;` is real. Reading every quote's mode from its
+  // own prefix scanned that clean under BOTH settings (#300).
+  let cont: { escape: boolean; newline: boolean } | undefined;
   while (i < text.length) {
     // Caller's tokens win over the skip states — see the note above.
     for (const token of tokens) {
       if (text.startsWith(token, i)) return { kind: 'found', token, index: i };
     }
 
-    const ch = text[i];
+    const ch = text[i]!;
+
+    // Whitespace keeps a pending continuation alive; a newline arms it (`whitespace_with_newline`).
+    // \v counts: it is whitespace to PostgreSQL 16+, and an error to older servers.
+    if (' \t\n\r\f\v'.includes(ch)) {
+      if (cont !== undefined && (ch === '\n' || ch === '\r')) cont.newline = true;
+      i++;
+      continue;
+    }
+    // Anything but a quote or a `--` comment ends the chance of a continuation.
+    if (ch !== "'" && !(ch === '-' && text[i + 1] === '-')) cont = undefined;
 
     // Single-quoted literal. A quote is escaped by doubling (`''`) and, in an E-prefixed escape
     // string, ALSO by a backslash. Measured on PostgreSQL 17: `SELECT E'foo\'--bar'` is the single
     // string `foo'--bar`. Without the backslash rule the scan closed the literal at that inner
     // quote, saw the following `--` at top level, and refused a legal fragment.
     //
-    // Only for E-strings, because `standard_conforming_strings` is `on` (the default since 9.1, and
-    // verified on the same server), so in a plain literal a backslash is an ordinary character and
-    // `'a\'` really does end there.
-    //
-    // That is an ASSUMPTION, not something this library checks — there is no runtime `SHOW` guard,
-    // and adding one would make a pure function need a connection. It is safe to assume because
-    // being wrong about it fails in the harmless direction: with the setting `off`, a plain literal
-    // WOULD honour backslash escapes, so the scan closes it earlier than the server does, ends up at
-    // top level sooner, and finds MORE tokens. That refuses valid input; it never passes a separator
-    // the server would execute. Every divergence in this lexer is held to that direction.
+    // In a PLAIN literal a backslash is an ordinary character when `standard_conforming_strings`
+    // is `on` (the default since 9.1) and an escape when it is `off`. This pass takes the reading
+    // it was told to; {@link findUnquotedToken} runs both and keeps the more alarming result, so no
+    // assumption about the server's setting is needed.
     if (ch === "'") {
-      const escapeString = isEscapeStringPrefix(text, i);
+      const escapeString =
+        cont?.newline === true
+          ? cont.escape
+          : plainBackslashEscapes || isEscapeStringPrefix(text, i);
       i++;
       let closed = false;
       while (i < text.length) {
@@ -137,6 +210,7 @@ export function findUnquotedToken(text: string, tokens: readonly string[]): LexR
         i++;
       }
       if (!closed) return { kind: 'unterminated' };
+      cont = { escape: escapeString, newline: false };
       continue;
     }
 
@@ -176,6 +250,7 @@ export function findUnquotedToken(text: string, tokens: readonly string[]): LexR
     if (ch === '-' && text[i + 1] === '-') {
       const nl = indexOfLineEnd(text, i);
       if (nl === -1) return { kind: 'clean' };
+      if (cont !== undefined) cont.newline = true; // the comment's line end is the newline
       i = nl + 1;
       continue;
     }
@@ -221,7 +296,14 @@ export function findUnquotedToken(text: string, tokens: readonly string[]): LexR
       // The tag itself follows UNQUOTED-IDENTIFIER rules, so it cannot begin with a digit: `$$` and
       // `$tag$` are the only legal forms. Allowing a leading digit treated `$1$ … $1$` as a quoted
       // block and skipped a separator inside it that PostgreSQL reads as real.
-      const tag = /^\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$/.exec(text.slice(i))?.[0];
+      //
+      // NON-ASCII counts, as it does for identifiers (see isIdentifierChar): PostgreSQL's scanner
+      // defines `dolq_start` as `[A-Za-z\200-\377_]`, so `$é$` is a tag — measured on PG16,
+      // `SELECT $_é9$a;b$_é9$` returns `a;b`. An ASCII-only pattern missed the tag, fell through to
+      // the next `'`, and hid a real separator: `$é$'$é$; DROP …` scanned clean (#300).
+      const tag = /^\$(?:[A-Za-z_\u0080-\uFFFF][A-Za-z_0-9\u0080-\uFFFF]*)?\$/.exec(
+        text.slice(i),
+      )?.[0];
       if (tag !== undefined) {
         const end = text.indexOf(tag, i + tag.length);
         if (end === -1) return { kind: 'unterminated' };

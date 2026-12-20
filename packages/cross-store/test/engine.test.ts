@@ -487,6 +487,56 @@ describe('resolveReferences — review hardening', () => {
     });
     expect(Object.isFrozen(verdict?.row)).toBe(true);
   });
+
+  it('DEEP-freezes nested jsonb/array values so one validator cannot change what a sibling reads (#300)', async () => {
+    const adapter = new FakeAdapter('canonical', [
+      { id: 'a', meta: { owner: 'alice', tags: ['x'] }, history: [{ v: 1 }] },
+    ]);
+    const seenOwners: unknown[] = [];
+    const validators: ValidatorMap = {
+      tamper: (row) => {
+        const meta = row.meta as { owner: string; tags: string[] };
+        try {
+          meta.owner = 'mallory';
+        } catch {
+          /* strict-mode TypeError on a frozen object — the point */
+        }
+        try {
+          meta.tags.push('y');
+        } catch {
+          /* frozen array */
+        }
+        return true;
+      },
+      observe: (row) => {
+        seenOwners.push((row.meta as { owner: string }).owner);
+        return true;
+      },
+    };
+    const [first, second] = await resolveReferences(
+      [check('a', { validators: ['tamper'] }), check('a', { validators: ['observe'] })],
+      { registry: registry(), adapters: [adapter], validators },
+    );
+    expect(first?.ok).toBe(true);
+    expect(seenOwners).toEqual(['alice']);
+    const row = second?.row as { meta: { tags: string[] }; history: Array<{ v: number }> };
+    expect(Object.isFrozen(row.meta)).toBe(true);
+    expect(row.meta.tags).toEqual(['x']);
+    expect(Object.isFrozen(row.history[0])).toBe(true);
+  });
+
+  it('leaves a Buffer/Date column usable (typed arrays cannot be frozen) and handles cycles', async () => {
+    const cyclic: Record<string, unknown> = { id: 'a', blob: Buffer.from('hi'), at: new Date(0) };
+    cyclic.self = cyclic;
+    const adapter = new FakeAdapter('canonical', [cyclic]);
+    const [verdict] = await resolveReferences([check('a')], {
+      registry: registry(),
+      adapters: [adapter],
+    });
+    expect(verdict?.ok).toBe(true);
+    expect(Object.isFrozen(verdict?.row)).toBe(true);
+    expect(Buffer.isBuffer(verdict?.row?.blob)).toBe(true);
+  });
 });
 
 describe('assertAllResolved', () => {
@@ -564,7 +614,7 @@ describe('key normalization for bpchar/citext (audit)', () => {
   }
 
   it('matches a char(n) row the driver padded with trailing blanks', async () => {
-    // the registry allow-lists BASE scalar types, so a char(n) column registers as 'char'
+    // a char(n) column may register as 'char' (canonicalised to 'bpchar') or 'bpchar'
     const reg = new ReferenceRegistry().register({ ...REF, columnType: 'char' });
     const [v] = await resolveReferences([check('AB')], {
       registry: reg,

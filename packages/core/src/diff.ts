@@ -12,7 +12,7 @@ import type { ColumnstoreConfig } from './sql/index.js';
 import { compileOperations } from './operation.js';
 import type { AddColumnstorePolicyOperation, Operation } from './operation.js';
 import { classifyOperation, type OperationSafety } from './safety.js';
-import { intervalsEqual } from './normalize.js';
+import { intervalsEqual, intervalsIdentical } from './normalize.js';
 import { TimescaleError, TimescaleErrorCode } from './errors.js';
 import { extractCaggFacets, caggFacetsEqual, type CaggFacets } from './cagg-facets.js';
 
@@ -45,10 +45,13 @@ import { extractCaggFacets, caggFacetsEqual, type CaggFacets } from './cagg-face
  *     and is not compared at all, so a DBA-tuned interval is never reverted by a decorator that
  *     never mentioned chunk sizing.
  *
- * Policy threshold comparison uses the M4.0 normalizers and IGNORES `scheduleInterval` — the desired
- * side never sets it and the engine fills a default the introspected current always carries, so
- * comparing it would be false drift (per the S1 characterization tests). So an unchanged schema still
- * yields an **empty plan**.
+ * Policy threshold comparison uses the M4.0 normalizers. `scheduleInterval` is compared only when the
+ * DESIRED side sets it: an omitted schedule is unmanaged, because the engine fills a default the
+ * introspected current always carries and comparing against that would be false drift (per the S1
+ * characterization tests). So an unchanged schema still yields an **empty plan**.
+ * The alter/remove ops it DOES emit carry the current schedule (or the declared one) through: a
+ * schedule-only change is applied in place with `alter_job`, and a threshold change removes and re-adds
+ * the job, which would otherwise reset a tuned cadence to the default.
  *
  * **Guarded drops (opt-in via `DiffOptions.allowDrops`, default off).** When enabled, the diff emits the
  * SAFE, reversible removals of objects present in `current` but absent from `desired`:
@@ -330,6 +333,42 @@ function retentionAfter(h: HypertableState): IntervalOrInt | undefined {
   return h.retentionPolicy?.kind === 'retention' ? h.retentionPolicy.after : undefined;
 }
 
+/**
+ * The `schedule_interval` an alter/remove op must carry so it does not silently reset the job's
+ * cadence (#300). Those ops REMOVE and re-ADD the policy, which creates a fresh job at TimescaleDB's
+ * default schedule — discarding a cadence the user tuned with `alter_job`. The desired side's
+ * schedule is what `up` installs when it declares one, with the current one carried as
+ * `fromScheduleInterval` so `down` restores it; otherwise the current one is preserved. Integer
+ * schedules (integer-time hypertables) are not expressible by the builders, so they are left out.
+ */
+function carriedSchedule(
+  current: PolicyState | undefined,
+  desired: PolicyState | undefined,
+): { readonly scheduleInterval?: string; readonly fromScheduleInterval?: string } {
+  const pick = (p: PolicyState | undefined): string | undefined =>
+    typeof p?.scheduleInterval === 'string' ? p.scheduleInterval : undefined;
+  const now = pick(current);
+  const next = pick(desired) ?? now;
+  return {
+    ...(next !== undefined && { scheduleInterval: next }),
+    // Only when it differs: `down` must restore the schedule the job had, not the new one.
+    ...(now !== undefined && !intervalsIdentical(next, now) && { fromScheduleInterval: now }),
+  };
+}
+
+/**
+ * The threshold an alter should INSTALL. When current and desired are equal under PostgreSQL's `=`
+ * (`1 month` vs `30 days`), the diff judged the threshold unchanged — the alter exists only for the
+ * schedule — so keep the current TEXT: re-installing the desired spelling would silently move a
+ * calendar-month window to a 30-day one, which is a different set of chunks (#300).
+ */
+function unchangedThreshold(
+  current: IntervalOrInt | undefined,
+  desired: IntervalOrInt | undefined,
+): IntervalOrInt | undefined {
+  return intervalsEqual(current, desired) ? current : desired;
+}
+
 /** Assert a policy threshold is an emittable string interval. Integer-time thresholds and the
  * `created_before` variant (which yields an undefined `after`) can't be expressed by the alter/add
  * builders — throw rather than emit a wrong op or silently under-converge. */
@@ -361,9 +400,14 @@ function policyThresholdEqual(current: PolicyState, desired: PolicyState): boole
     // would be permanent false drift; ignoring it entirely would silently miss a deliberately
     // changed cadence the day the decorator surface can express it. Directional check, so argument
     // order matters here (current, desired).
+    //
+    // STRUCTURAL comparison, not PostgreSQL's `=`: `=` says `1 month` = `30 days` and `24:00:00` =
+    // `1 day`, but a job scheduled every calendar month (or every calendar day, across a DST change)
+    // does not run at the same times as one scheduled every 30×24 hours. Comparing with `=` made a
+    // declared schedule change produce an EMPTY plan (Codex review, #300).
     const scheduleEqual =
       desired.scheduleInterval === undefined ||
-      intervalsEqual(current.scheduleInterval, desired.scheduleInterval);
+      intervalsIdentical(current.scheduleInterval, desired.scheduleInterval);
     return (
       intervalsEqual(current.after, desired.after) &&
       intervalsEqual(current.createdBefore, desired.createdBefore) &&
@@ -656,7 +700,12 @@ export function diffSchemaState(
           kind: 'alterCompressionPolicy',
           table: d.table,
           from: stringThreshold(compressionAfter(c), d.table, 'current compression after'),
-          to: stringThreshold(compressionAfter(d), d.table, 'desired compression after'),
+          to: stringThreshold(
+            unchangedThreshold(compressionAfter(c), compressionAfter(d)),
+            d.table,
+            'desired compression after',
+          ),
+          ...carriedSchedule(c.compressionPolicy, d.compressionPolicy),
         });
       }
       // Columnstore segmentby/orderby config change → needs-recompress alter. Only facets the desired
@@ -729,7 +778,12 @@ export function diffSchemaState(
         kind: 'alterRetentionPolicy',
         table: d.table,
         from: stringThreshold(retentionAfter(c), d.table, 'current retention after'),
-        to: stringThreshold(retentionAfter(d), d.table, 'desired retention after'),
+        to: stringThreshold(
+          unchangedThreshold(retentionAfter(c), retentionAfter(d)),
+          d.table,
+          'desired retention after',
+        ),
+        ...carriedSchedule(c.retentionPolicy, d.retentionPolicy),
       });
     }
 
@@ -743,6 +797,7 @@ export function diffSchemaState(
           kind: 'removeRetentionPolicy',
           table: d.table,
           restoreAfter: stringThreshold(retentionAfter(c), d.table, 'current retention after'),
+          ...carriedSchedule(c.retentionPolicy, undefined),
         });
       }
       // Removing the POLICY is independently safe and reversible, so emit it whenever current has
@@ -758,6 +813,7 @@ export function diffSchemaState(
           kind: 'removeCompressionPolicy',
           table: d.table,
           restoreAfter: stringThreshold(compressionAfter(c), d.table, 'current compression after'),
+          ...carriedSchedule(c.compressionPolicy, undefined),
         });
       }
     }
@@ -1081,7 +1137,8 @@ function refreshPolicyEqual(current: RefreshPolicy, desired: RefreshPolicy): boo
   if (!intervalsEqual(current.endOffset, desired.endOffset)) return false;
   if (
     desired.scheduleInterval !== undefined &&
-    !intervalsEqual(current.scheduleInterval, desired.scheduleInterval)
+    // Structural, for the same reason as the hypertable policy comparison above.
+    !intervalsIdentical(current.scheduleInterval, desired.scheduleInterval)
   ) {
     return false;
   }

@@ -189,6 +189,10 @@ export async function pullSchema(
     {
       ...(options.name !== undefined && { name: options.name }),
       ...(options.timestamp !== undefined && { timestamp: options.timestamp }),
+      // pull reproduces a database it did not create: its policy statements stay idempotent, so its
+      // `down` cannot prove it created any policy (#298). (A reproduced aggregate is created with a
+      // plain CREATE, and its `down` never drops it either — see createContinuousAggregateRawSQL.)
+      ownership: 'unproven',
     },
   );
 

@@ -1,5 +1,5 @@
 import type { Operation } from './operation.js';
-import { isShortening } from './normalize.js';
+import { intervalsIdentical, isShortening } from './normalize.js';
 
 /**
  * The safety classification of a migration {@link Operation} (M4.2, H4 research). It tells the diff/plan
@@ -132,6 +132,17 @@ export function classifyOperation(operation: Operation): OperationSafety {
       // like any other irreversible data loss. Lengthening (or an unprovable comparison) keeps the
       // reversible classification.
       const shortening = isShortening(operation.from, operation.to);
+      // A schedule-only alter (same drop_after) changes no retention at all, and down() restores it
+      // exactly — threshold and cadence (#300).
+      if (intervalsIdentical(operation.from, operation.to)) {
+        return {
+          safety: 'online-safe',
+          reason:
+            `changes only the retention job's schedule (drop_after stays ${operation.to}), in place ` +
+            'with alter_job — the job keeps its id and its paused/enabled state, deletes nothing, ' +
+            'and down() restores the previous schedule',
+        };
+      }
       if (shortening === true) {
         return {
           safety: 'refuse-by-default',

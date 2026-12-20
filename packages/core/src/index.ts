@@ -25,6 +25,7 @@ export {
   renderContinuousAggregateSelect,
   refreshContinuousAggregateSQL,
   addContinuousAggregatePolicySQL,
+  unprovenOwnershipNotice,
 } from './sql/index.js';
 export type {
   MigrationStatement,

@@ -18,6 +18,8 @@ import {
 } from '../src/index.js';
 import { checkCommand, exitCodeForPush, pushCommand, type Logger } from '../src/cli/index.js';
 import {
+  alterCompressionPolicySQL,
+  alterRetentionPolicySQL,
   compileOperations,
   diffSchemaState,
   intervalsEqual,
@@ -213,6 +215,146 @@ describe.skipIf(!IMAGE)('M4.2 diffSchemaState — live-DB additive diff + conver
     );
     expect(rows).toHaveLength(1);
     expect(intervalsEqual(rows[0]!.drop_after, '90 days')).toBe(true);
+  });
+
+  it('keeps a schedule_interval tuned with alter_job across a policy alter (#300)', async () => {
+    // The alter removes and re-adds the job; before #300 the new job ran at the DEFAULT cadence and
+    // down() re-added at the default too, silently discarding the user's tuning.
+    await runAll(ds, [
+      `SELECT remove_retention_policy('public.metric', if_exists => TRUE);`,
+      `SELECT add_retention_policy('public.metric', drop_after => INTERVAL '30 days');`,
+      `SELECT alter_job(job_id, schedule_interval => INTERVAL '6 hours') FROM timescaledb_information.jobs ` +
+        `WHERE proc_name = 'policy_retention' AND hypertable_schema = 'public' AND hypertable_name = 'metric';`,
+    ]);
+    const schedule = async (): Promise<string> => {
+      const rows: Array<{ s: string }> = await ds.query(
+        `SELECT schedule_interval::text AS s FROM timescaledb_information.jobs ` +
+          `WHERE proc_name = 'policy_retention' AND hypertable_schema = 'public' AND hypertable_name = 'metric'`,
+      );
+      expect(rows).toHaveLength(1);
+      return rows[0]!.s;
+    };
+    expect(intervalsEqual(await schedule(), '6 hours')).toBe(true);
+
+    const plan = diffSchemaState(await introspect(ds), compileDesiredState(ds));
+    expect(plan.steps.map((s) => s.operation.kind)).toEqual(['alterRetentionPolicy']);
+    const [stmt] = compileOperations(plan.steps.map((s) => s.operation));
+    await runAll(ds, [...stmt!.up]);
+    expect(intervalsEqual(await schedule(), '6 hours')).toBe(true);
+    expect(isEmptyPlan(diffSchemaState(await introspect(ds), compileDesiredState(ds)))).toBe(true);
+  });
+
+  it('never re-enables a PAUSED policy job (Codex review, #300)', async () => {
+    // Remove-then-add creates a new, ENABLED job. For retention that resumes dropping the chunks a
+    // pause was holding back — and a schedule-only alter was classified online-safe.
+    const where = (proc: string) =>
+      `WHERE proc_name = '${proc}' AND hypertable_schema = 'public' AND hypertable_name = 'metric'`;
+    const job = async (proc: string) => {
+      const rows: Array<{
+        job_id: number;
+        scheduled: boolean;
+        s: string;
+        drop_after: string | null;
+      }> = await ds.query(
+        `SELECT job_id, scheduled, schedule_interval::text AS s, config ->> 'drop_after' AS drop_after ` +
+          `FROM timescaledb_information.jobs ${where(proc)}`,
+      );
+      expect(rows).toHaveLength(1);
+      return rows[0]!;
+    };
+    await runAll(ds, [
+      `SELECT remove_retention_policy('public.metric', if_exists => TRUE);`,
+      `SELECT add_retention_policy('public.metric', drop_after => INTERVAL '90 days', schedule_interval => INTERVAL '6 hours');`,
+      `SELECT alter_job(job_id, scheduled => false) FROM timescaledb_information.jobs ${where('policy_retention')};`,
+      `SELECT alter_job(job_id, scheduled => false) FROM timescaledb_information.jobs ${where('policy_compression')};`,
+    ]);
+    const before = await job('policy_retention');
+    expect(before.scheduled).toBe(false);
+
+    try {
+      // 1. Schedule-only: rescheduled IN PLACE — same job, still paused — and down() restores it.
+      const reschedule = alterRetentionPolicySQL({
+        table: 'public.metric',
+        from: '90 days',
+        to: '90 days',
+        scheduleInterval: '12 hours',
+        fromScheduleInterval: '06:00:00',
+      });
+      await runAll(ds, [...reschedule.up]);
+      let now = await job('policy_retention');
+      expect(now).toMatchObject({ job_id: before.job_id, scheduled: false });
+      expect(intervalsEqual(now.s, '12 hours')).toBe(true);
+      await runAll(ds, [...reschedule.down]);
+      now = await job('policy_retention');
+      expect(now).toMatchObject({ job_id: before.job_id, scheduled: false });
+      expect(intervalsEqual(now.s, '6 hours')).toBe(true);
+
+      // Same for compression.
+      const compBefore = await job('policy_compression');
+      const compReschedule = alterCompressionPolicySQL({
+        table: 'public.metric',
+        from: '7 days',
+        to: '7 days',
+        scheduleInterval: '3 hours',
+      });
+      await runAll(ds, [...compReschedule.up]);
+      const compNow = await job('policy_compression');
+      expect(compNow).toMatchObject({ job_id: compBefore.job_id, scheduled: false });
+      expect(intervalsEqual(compNow.s, '3 hours')).toBe(true);
+
+      // 2. A threshold change cannot be done in place: it REFUSES, and nothing was removed.
+      const lengthen = alterRetentionPolicySQL({
+        table: 'public.metric',
+        from: '90 days',
+        to: '120 days',
+      });
+      await expect(runAll(ds, [...lengthen.up])).rejects.toThrow(/is paused \(scheduled = false\)/);
+      now = await job('policy_retention');
+      expect(now).toMatchObject({ job_id: before.job_id, scheduled: false });
+      expect(intervalsEqual(now.drop_after ?? '', '90 days')).toBe(true);
+      const recompress = alterCompressionPolicySQL({
+        table: 'public.metric',
+        from: '7 days',
+        to: '30 days',
+      });
+      await expect(runAll(ds, [...recompress.up])).rejects.toThrow(
+        /policy_compression job .* is paused/,
+      );
+
+      // 3. Once resumed, the same threshold change goes through.
+      await runAll(ds, [
+        `SELECT alter_job(job_id, scheduled => true) FROM timescaledb_information.jobs ${where('policy_retention')};`,
+      ]);
+      await runAll(ds, [...lengthen.up]);
+      expect(intervalsEqual((await job('policy_retention')).drop_after ?? '', '120 days')).toBe(
+        true,
+      );
+    } finally {
+      // Restore the declared state for the tests that follow.
+      await runAll(ds, [
+        `SELECT remove_retention_policy('public.metric', if_exists => TRUE);`,
+        `SELECT add_retention_policy('public.metric', drop_after => INTERVAL '90 days');`,
+        `CALL remove_columnstore_policy('public.metric', if_exists => TRUE);`,
+        `CALL add_columnstore_policy('public.metric', after => INTERVAL '7 days');`,
+      ]);
+    }
+  });
+
+  it('a schedule-only alter fails loudly when there is no job to reschedule', async () => {
+    const stmt = alterRetentionPolicySQL({
+      table: 'public.metric',
+      from: '90 days',
+      to: '90 days',
+      scheduleInterval: '12 hours',
+    });
+    await runAll(ds, [`SELECT remove_retention_policy('public.metric', if_exists => TRUE);`]);
+    try {
+      await expect(runAll(ds, [...stmt.up])).rejects.toThrow(/no policy_retention job on/);
+    } finally {
+      await runAll(ds, [
+        `SELECT add_retention_policy('public.metric', drop_after => INTERVAL '90 days');`,
+      ]);
+    }
   });
 
   it('re-adds a compression policy dropped out-of-band on an already-columnstore table (gap add)', async () => {

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   DEPRECATED_NODE_MAJOR,
@@ -122,5 +123,54 @@ describe('prereleases are classified by release LINE, not by semver.satisfies', 
   it('build metadata does not change the classification', () => {
     expect(deprecatedNodeNotice('v20.19.0+build.5')).toContain('DEPRECATED');
     expect(deprecatedNodeNotice('v22.12.0+build.5')).toBeUndefined();
+  });
+});
+
+describe('NODE_SUPPORT_REMOVED_IN names a release that has not shipped yet', () => {
+  // The notice tells Node 20 users "support is removed in X". If X is the version they are already
+  // running (or older), the notice contradicts itself: that release installs and runs on Node 20.
+  // This is what 0.8.0 nearly shipped into 0.9.0, so pin it: X must be STRICTLY greater than the
+  // version of the package that prints the notice. Bump X (and the docs) or drop the leg.
+  //
+  // Compared by X.Y.Z CORE, ignoring prerelease and build metadata: a `0.10.0-rc.1` is a candidate
+  // FOR the release that removes the leg, so it must already have removed it. (Strict semver would
+  // rank `0.10.0-rc.1` below `0.10.0` and let a Node-20-supporting rc through.)
+  const core = (v: string): [number, number, number] => {
+    // Strict semver 2.0.0: no leading zeros, no empty prerelease/build identifiers.
+    const n = '(0|[1-9]\\d*)';
+    const id = '(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)';
+    const m = new RegExp(
+      `^${n}\\.${n}\\.${n}(?:-${id}(?:\\.${id})*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$`,
+    ).exec(v);
+    if (!m) throw new Error(`not a semver version: ${v}`);
+    return [Number(m[1]), Number(m[2]), Number(m[3])];
+  };
+  const greater = (a: string, b: string): boolean => {
+    const [x, y] = [core(a), core(b)];
+    for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i]! > y[i]!;
+    return false;
+  };
+
+  it('is strictly greater than the packages/typeorm version', () => {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+      version: string;
+    };
+    expect(
+      greater(NODE_SUPPORT_REMOVED_IN, pkg.version),
+      `NODE_SUPPORT_REMOVED_IN (${NODE_SUPPORT_REMOVED_IN}) must be > package version (${pkg.version})`,
+    ).toBe(true);
+  });
+
+  it('the comparator itself is not vacuous', () => {
+    expect(greater('0.10.0', '0.9.0')).toBe(true); // numeric, not lexicographic
+    expect(greater('0.9.0', '0.9.0')).toBe(false);
+    expect(greater('0.9.0', '0.10.0')).toBe(false);
+    expect(greater('1.0.0', '0.99.99')).toBe(true);
+    expect(greater('0.10.0', '0.9.0-rc.1')).toBe(true);
+    expect(greater('0.10.0', '0.10.0-rc.1')).toBe(false); // an rc of the removing release counts
+    expect(greater('0.10.0', '0.9.0+build.3')).toBe(true);
+    for (const bad of ['0.10', '0.010.0', '0.10.0-', '0.10.0-rc..1', '0.10.0-01']) {
+      expect(() => core(bad), bad).toThrow();
+    }
   });
 });
