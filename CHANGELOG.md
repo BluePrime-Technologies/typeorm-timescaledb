@@ -40,6 +40,27 @@ out are kept as history.
 
 ### Changed
 
+- **`generate --output sql` and `pull --output sql` write one direction per file** (#298):
+  `{timestamp}-{name}.sql` (up) and `{timestamp}-{name}.sql.down` (rollback), the convention
+  `generate --with-typeorm` already used. `renderTimescaleMigrationSql(migration, { section })`
+  renders one direction (default `up`).
+- **`generateTimescaleMigration` takes `existing`** (the `introspect()` state), and `generate`
+  passes it: objects already in the database are omitted from both `up` and `down`, and `up`
+  creates each policy and continuous aggregate only after asserting it is absent
+  (`if_not_exists => FALSE`, no `IF NOT EXISTS`) — it fails, rather than skips, one that appeared
+  between generating and running, so `down` never removes what it did not create. Without
+  `existing`, `up` stays idempotent and `down` no longer removes any policy or drops any continuous
+  aggregate — it raises a `NOTICE` instead. `GeneratedMigration.ownership` (`'asserted'` /
+  `'unproven'`) records which, and the rendered header states it. `planToMigration` takes the same
+  `ownership` option; `generate --with-typeorm` asserts, while `pull` keeps its policy statements
+  idempotent and so removes no policy on rollback (#298). A same-named existing continuous aggregate
+  over a different source is refused instead of silently adopted.
+- **`renderTimescaleMigrationSql` / `renderComposedMigrationSql` reject an unknown `section`**
+  instead of treating anything but `'up'` as the rollback (#298).
+- **`status` exits `2` when migrations are pending** (`0` when all are applied), so it can gate CI
+  like `check` (#298).
+- **`mix` refuses `-o`/`-n`/`--output` without `--apply`.** A preview writes no file, so the flags
+  were accepted and silently did nothing (#298).
 - **Node 20 support is now removed in 0.10.0, not 0.9.0.** 0.8.0 announced removal "in 0.9.0", but
   0.9.0 still declares `^20.19.0 || >=22.12.0` and installs and runs on Node 20 — the CLI notice and
   the docs would have told Node 20 users that the release they were running had dropped them. Node
@@ -49,6 +70,40 @@ out are kept as history.
 
 ### Fixed
 
+- **A `.sql` migration no longer rolls itself back.** `generate`/`pull --output sql` wrote `-- Up` and
+  `-- Down` into one file, and psql or any plain SQL runner executed both: running the file applied
+  the migration and then immediately reverted it. Shipped in 0.8.0 (#298).
+- **Rolling back a generated migration no longer destroys objects it did not create.** `up` uses
+  `CREATE MATERIALIZED VIEW IF NOT EXISTS` / `if_not_exists`, so it skips an aggregate or policy
+  that already exists, but `down` dropped and removed unconditionally: reverting a migration that
+  added a second continuous aggregate dropped the first, materialized data included. The same held
+  for refresh, retention and columnstore policies. The generated header also wrongly said `down`
+  "only removes policies" (#298).
+- **`generate` and `pull` never overwrite an existing migration file.** They created files with a
+  plain write; they now create exclusively, like `generate --with-typeorm`, and remove the first file
+  of a `.sql` pair if the second cannot be written (#298).
+- **`generate --with-typeorm` no longer silently discards a rollback index that is not the time
+  index.** A `down` `CREATE INDEX` holding the name `create_hypertable()` gives its time index was
+  always removed; that is only lossless for a plain b-tree on the time column alone. Another
+  column, an expression, a partial, `INCLUDE` or non-b-tree index is now refused with guidance
+  instead. The check reads the index from the catalog, since TypeORM's rebuilt statement omits
+  expression columns (#298).
+- **`generate` adds a declared space dimension to an existing hypertable** instead of skipping the
+  table, and on a hypertable whose columnstore is already enabled adds only the missing policy,
+  without re-asserting (and overwriting) its `segmentby`/`orderby` (#298).
+- **`generate` refuses an existing hypertable partitioned on another time column** than the entity
+  declares, instead of attaching retention or columnstore policies that would act on the wrong
+  timestamp, or one whose time dimension cannot be read; and `existing: null` (or any
+  non-`SchemaStateIR` value, down to a malformed entry) is rejected rather than read as an empty
+  database that the migration then claims to own (#298).
+- **`planToMigration(plan, { ownership: 'unproven' })` keeps every policy statement idempotent**,
+  even when an input step sets `ifNotExists: false` (#298).
+- **Generated headers state the rollback guarantee precisely**: `down` removes what `up` created by
+  name (so revert against the schema the migration left), an alteration's inverse may decline with a
+  `NOTICE`, and dropping an aggregate discards its materialized rows. The composed `.sql` header now
+  also carries the `psql -v ON_ERROR_STOP=1` guidance (#298).
+- **A composed migration name that ends in 13 digits keeps them.** Any 13-digit tail was stripped as
+  if it were the timestamp; now only the migration's own timestamp is (#298).
 - **`-n --config <file>` no longer silently ignores the config file.** The CLI's config pre-scan
   consumed an option-like token as the previous flag's value, so in `generate -n --config cfg.json`
   `-n` swallowed `--config` and the file was never loaded. It now follows the same arity rule as the
