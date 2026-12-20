@@ -46,7 +46,7 @@ importers:
   packages/cross-store:
     dependencies:
       '@blueprime/timescaledb-core':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../core
     devDependencies:
       '@prisma/client':
@@ -68,7 +68,7 @@ importers:
   packages/typeorm:
     dependencies:
       '@blueprime/timescaledb-core':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../core
     devDependencies:
       '@nestjs/common':

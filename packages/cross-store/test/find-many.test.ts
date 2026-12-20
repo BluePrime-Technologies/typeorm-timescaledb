@@ -137,6 +137,15 @@ describe('buildFindManySql', () => {
       expect(buildFindManySql(input({ columnType: 'UUID' })).text).toContain('= ANY($1::uuid[])');
     });
 
+    it('never casts to `char`, which truncates every key to one character (#300)', () => {
+      // `ARRAY['AB']::char[]` is `{A}` — the probe for a char(8) key 'AB' would look up 'A'.
+      for (const columnType of ['char', 'CHAR', ' Char ', 'bpchar']) {
+        const { text } = buildFindManySql(input({ ids: ['AB'], columnType }));
+        expect(text).toContain('= ANY($1::bpchar[])');
+        expect(text).not.toMatch(/::char\[/i);
+      }
+    });
+
     it('rejects a columnType that is not an allowlisted base scalar type (anti-injection)', () => {
       for (const columnType of [
         'uuid[]); DROP TABLE x;--',

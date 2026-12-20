@@ -5,9 +5,9 @@ on:
   push:
     tags: ['v*']
 
+# Least privilege by default. Only the `publish` job below is granted `id-token: write`.
 permissions:
   contents: read
-  id-token: write # npm provenance + OIDC trusted publishing (tokenless)
 
 # Never run two publish jobs for the same tag concurrently; never cancel a publish mid-flight.
 concurrency:
@@ -15,20 +15,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: publish to npm
+  # Everything that runs third-party code (install scripts, the build toolchain, test runners) runs
+  # HERE, with a read-only token and NO ability to mint the OIDC token npm accepts for trusted
+  # publishing. A compromised devDependency executing during `pnpm test` used to share a job — and
+  # therefore ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN — with `npm publish` (#300).
+  #
+  # It also runs the gates CI runs, rather than assuming the tagged commit passed CI: with Actions
+  # unreliable and branch protection not guaranteed, "it was on main" said nothing about whether its
+  # exports, types or version claims were checked.
+  build:
+    name: verify + pack
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      # SHA-pinned: this workflow holds publish credentials (NPM_TOKEN + OIDC), so the
-      # actions are pinned to commit SHAs rather than moving tags for supply-chain safety.
+      # SHA-pinned: this workflow leads to a publish, so actions are pinned to commit SHAs rather
+      # than moving tags for supply-chain safety.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # need history to verify the tag is on main
+          persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          registry-url: https://registry.npmjs.org
           cache: pnpm
 
       # Only publish tags that point at a commit on main (releases come from reviewed main).
@@ -38,10 +48,6 @@ jobs:
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::tag $GITHUB_REF_NAME ($GITHUB_SHA) is not an ancestor of main — releases must come from main"; exit 1
           fi
-
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-      - run: pnpm test:unit
 
       # The tag must match the published versions (v0.1.0 -> 0.1.0).
       - name: Verify tag matches package versions
@@ -55,17 +61,91 @@ jobs:
           done
           echo "tag $GITHUB_REF_NAME matches version $TAG"
 
-      # Publish core first (typeorm-timescaledb depends on it). pnpm publish rewrites the
-      # workspace:* core dependency to the real version and emits npm provenance. Each step
-      # is idempotent — it skips a version already on npm so a half-failed release can be
-      # re-run on the same tag. Auth: NPM_TOKEN secret, or OIDC trusted publishing if unset.
+      # The malware guard runs BEFORE install and lint, so neither an install script nor
+      # `eslint` (which executes eslint.config.mjs) can run an infected config.
+      - run: sh scripts/malware-guard.sh .
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm check:version-claims
+      - run: pnpm check:turbo-env
+      # The workflow-wiring tests (scripts/*.test.mjs) — including the ones that pin THIS job's
+      # permissions and the publish job's shape. CI runs them; a release must not skip them.
+      - run: pnpm test:scripts
+      - run: pnpm lint
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm test:unit
+      - run: mkdir -p "$RUNNER_TEMP/package-smoke"
+      # The smoke test packs every package into os.tmpdir() and imports from those tarballs. Point
+      # TMPDIR at a known directory and keep it, so the files uploaded below are the ones it TESTED —
+      # not a second `pnpm pack`, which would re-run pack hooks and could differ unseen.
+      - run: pnpm test:package-smoke
+        env:
+          TMPDIR: ${{ runner.temp }}/package-smoke
+          KEEP_PACKAGE_SMOKE_TMP: '1'
+
+      # `pnpm pack` (inside the smoke test) rewrites the `workspace:^` core dependency to
+      # `^<core version>`, the same rewrite `pnpm publish` performs.
+      - name: Collect the smoke-tested tarballs
+        run: |
+          mkdir -p release-tarballs
+          one() {
+            if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+              echo "::error::expected exactly one smoke-tested tarball, found: $*"; exit 1
+            fi
+            cp "$1" release-tarballs/
+          }
+          one "$RUNNER_TEMP"/package-smoke/typeorm-timescaledb-package-smoke-*/packs/blueprime-timescaledb-core-*.tgz
+          one "$RUNNER_TEMP"/package-smoke/typeorm-timescaledb-package-smoke-*/packs/typeorm-timescaledb-*.tgz
+          ls -l release-tarballs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-tarballs
+          path: release-tarballs/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  # Publishes the tarballs the build job verified. It checks out nothing and installs nothing, so
+  # no repository or dependency code runs while the publish credentials exist.
+  publish:
+    name: publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm provenance + OIDC trusted publishing (tokenless)
+    steps:
+      # Node 24, not 22: npm trusted publishing (tokenless OIDC) needs npm >= 11.5.1, and Node 22
+      # bundles npm 10.x — so with NPM_TOKEN unset the advertised OIDC path could not work. Node 24
+      # bundles npm 11.x, which keeps this job free of any `npm install -g`. The build job stays on
+      # 22; this job only runs npm itself.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Require an npm that supports trusted publishing
+        run: |
+          V=$(npm --version)
+          if ! node -e 'const [a,b,c]=process.argv[1].split(".").map(Number);process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$V"; then
+            echo "::error::npm $V is older than 11.5.1 — tokenless (OIDC) publishing would fail"; exit 1
+          fi
+          echo "npm $V supports trusted publishing"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-tarballs
+          path: release-tarballs
+
+      # Publish core first (typeorm-timescaledb depends on it). Each step is idempotent — it skips a
+      # version already on npm so a half-failed release can be re-run on the same tag. Auth: the
+      # NPM_TOKEN secret, or OIDC trusted publishing if unset.
       - name: Publish @blueprime/timescaledb-core
         run: |
-          V=$(node -p "require('./packages/core/package.json').version")
+          TGZ=$(ls release-tarballs/blueprime-timescaledb-core-*.tgz)
+          V=$(tar -xzOf "$TGZ" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).version")
           if npm view "@blueprime/timescaledb-core@$V" version >/dev/null 2>&1; then
             echo "core@$V already published — skipping"
           else
-            pnpm --filter @blueprime/timescaledb-core publish --no-git-checks --access public --provenance
+            npm publish "$TGZ" --access public --provenance
             # A scoped package's FIRST publish under a new org can report success yet still
             # 404 for anonymous installs until access is (re)asserted — see RELEASING.md.
             # INSIDE the else on purpose: when the version is already on npm there is nothing to
@@ -87,11 +167,12 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       - name: Publish typeorm-timescaledb
         run: |
-          V=$(node -p "require('./packages/typeorm/package.json').version")
+          TGZ=$(ls release-tarballs/typeorm-timescaledb-*.tgz)
+          V=$(tar -xzOf "$TGZ" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).version")
           if npm view "typeorm-timescaledb@$V" version >/dev/null 2>&1; then
             echo "typeorm-timescaledb@$V already published — skipping"
           else
-            pnpm --filter typeorm-timescaledb publish --no-git-checks --access public --provenance
+            npm publish "$TGZ" --access public --provenance
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

@@ -12,7 +12,7 @@ import type { ColumnstoreConfig } from './sql/index.js';
 import { compileOperations } from './operation.js';
 import type { AddColumnstorePolicyOperation, Operation } from './operation.js';
 import { classifyOperation, type OperationSafety } from './safety.js';
-import { intervalsEqual } from './normalize.js';
+import { intervalsEqual, intervalsIdentical } from './normalize.js';
 import { TimescaleError, TimescaleErrorCode } from './errors.js';
 import { extractCaggFacets, caggFacetsEqual, type CaggFacets } from './cagg-facets.js';
 
@@ -45,10 +45,12 @@ import { extractCaggFacets, caggFacetsEqual, type CaggFacets } from './cagg-face
  *     and is not compared at all, so a DBA-tuned interval is never reverted by a decorator that
  *     never mentioned chunk sizing.
  *
- * Policy threshold comparison uses the M4.0 normalizers and IGNORES `scheduleInterval` — the desired
- * side never sets it and the engine fills a default the introspected current always carries, so
- * comparing it would be false drift (per the S1 characterization tests). So an unchanged schema still
- * yields an **empty plan**.
+ * Policy threshold comparison uses the M4.0 normalizers and compares `scheduleInterval` only when the
+ * desired side declares one — the engine fills a default the introspected current always carries, so
+ * comparing it unconditionally would be false drift (per the S1 characterization tests). So an
+ * unchanged schema still yields an **empty plan**. The alter/remove ops it DOES emit carry the
+ * current schedule (or the declared one) through, because they remove and re-add the job and would
+ * otherwise reset a tuned cadence to the default.
  *
  * **Guarded drops (opt-in via `DiffOptions.allowDrops`, default off).** When enabled, the diff emits the
  * SAFE, reversible removals of objects present in `current` but absent from `desired`:
@@ -328,6 +330,42 @@ function compressionAfter(h: HypertableState): IntervalOrInt | undefined {
 /** The retention policy's `after` (drop_after) threshold, if the policy is a retention kind. */
 function retentionAfter(h: HypertableState): IntervalOrInt | undefined {
   return h.retentionPolicy?.kind === 'retention' ? h.retentionPolicy.after : undefined;
+}
+
+/**
+ * The `schedule_interval` an alter/remove op must carry so it does not silently reset the job's
+ * cadence (#300). Those ops REMOVE and re-ADD the policy, which creates a fresh job at TimescaleDB's
+ * default schedule — discarding a cadence the user tuned with `alter_job`. The desired side's
+ * schedule is what `up` installs when it declares one, with the current one carried as
+ * `fromScheduleInterval` so `down` restores it; otherwise the current one is preserved. Integer
+ * schedules (integer-time hypertables) are not expressible by the builders, so they are left out.
+ */
+function carriedSchedule(
+  current: PolicyState | undefined,
+  desired: PolicyState | undefined,
+): { readonly scheduleInterval?: string; readonly fromScheduleInterval?: string } {
+  const pick = (p: PolicyState | undefined): string | undefined =>
+    typeof p?.scheduleInterval === 'string' ? p.scheduleInterval : undefined;
+  const now = pick(current);
+  const next = pick(desired) ?? now;
+  return {
+    ...(next !== undefined && { scheduleInterval: next }),
+    // Only when it differs: `down` must restore the schedule the job had, not the new one.
+    ...(now !== undefined && !intervalsIdentical(next, now) && { fromScheduleInterval: now }),
+  };
+}
+
+/**
+ * The threshold an alter should INSTALL. When current and desired are equal under PostgreSQL's `=`
+ * (`1 month` vs `30 days`), the diff judged the threshold unchanged — the alter exists only for the
+ * schedule — so keep the current TEXT: re-installing the desired spelling would silently move a
+ * calendar-month window to a 30-day one, which is a different set of chunks (#300).
+ */
+function unchangedThreshold(
+  current: IntervalOrInt | undefined,
+  desired: IntervalOrInt | undefined,
+): IntervalOrInt | undefined {
+  return intervalsEqual(current, desired) ? current : desired;
 }
 
 /** Assert a policy threshold is an emittable string interval. Integer-time thresholds and the
@@ -656,7 +694,12 @@ export function diffSchemaState(
           kind: 'alterCompressionPolicy',
           table: d.table,
           from: stringThreshold(compressionAfter(c), d.table, 'current compression after'),
-          to: stringThreshold(compressionAfter(d), d.table, 'desired compression after'),
+          to: stringThreshold(
+            unchangedThreshold(compressionAfter(c), compressionAfter(d)),
+            d.table,
+            'desired compression after',
+          ),
+          ...carriedSchedule(c.compressionPolicy, d.compressionPolicy),
         });
       }
       // Columnstore segmentby/orderby config change → needs-recompress alter. Only facets the desired
@@ -729,7 +772,12 @@ export function diffSchemaState(
         kind: 'alterRetentionPolicy',
         table: d.table,
         from: stringThreshold(retentionAfter(c), d.table, 'current retention after'),
-        to: stringThreshold(retentionAfter(d), d.table, 'desired retention after'),
+        to: stringThreshold(
+          unchangedThreshold(retentionAfter(c), retentionAfter(d)),
+          d.table,
+          'desired retention after',
+        ),
+        ...carriedSchedule(c.retentionPolicy, d.retentionPolicy),
       });
     }
 
@@ -743,6 +791,7 @@ export function diffSchemaState(
           kind: 'removeRetentionPolicy',
           table: d.table,
           restoreAfter: stringThreshold(retentionAfter(c), d.table, 'current retention after'),
+          ...carriedSchedule(c.retentionPolicy, undefined),
         });
       }
       // Removing the POLICY is independently safe and reversible, so emit it whenever current has
@@ -758,6 +807,7 @@ export function diffSchemaState(
           kind: 'removeCompressionPolicy',
           table: d.table,
           restoreAfter: stringThreshold(compressionAfter(c), d.table, 'current compression after'),
+          ...carriedSchedule(c.compressionPolicy, undefined),
         });
       }
     }

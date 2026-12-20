@@ -31,13 +31,26 @@ const SAFE_COLUMN_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Allowlisted spellings that are UNSAFE to emit verbatim as a cast target, mapped to the spelling
+ * that is.
+ *
+ * `char` without a length is `character(1)` in PostgreSQL, and an explicit cast to `character(n)`
+ * TRUNCATES: `ARRAY['AB','CD']::char[]` is `{A,C}` (measured on TimescaleDB 2.18 / PG16). So
+ * `id = ANY($1::char[])` against a `char(8)` column probed for `'AB'` and found nothing — a valid
+ * reference reported `not_found` (#300). `bpchar` is the unbounded blank-padded type: same equality
+ * semantics as `char(n)` (trailing blanks ignored), no truncation.
+ */
+const CAST_SPELLING: ReadonlyMap<string, string> = new Map([['char', 'bpchar']]);
+
+/**
  * Validate a registry `columnType` against {@link SAFE_COLUMN_TYPES} and return its canonical
- * (lower-cased, trimmed) form — the only value ever interpolated into SQL as a cast target. Throws
+ * (lower-cased, trimmed, with `char` mapped to `bpchar`) form — the only value ever interpolated into SQL as a cast target. Throws
  * `INVALID_ARGUMENT` for anything not allowlisted, so a bad/hostile type fails at registration (and
  * again at the driver boundary), never reaching the database.
  */
 export function safeColumnType(columnType: string): string {
-  const canonical = typeof columnType === 'string' ? columnType.trim().toLowerCase() : '';
+  const lowered = typeof columnType === 'string' ? columnType.trim().toLowerCase() : '';
+  const canonical = CAST_SPELLING.get(lowered) ?? lowered;
   if (!SAFE_COLUMN_TYPES.has(canonical)) {
     throw new CrossStoreError(
       CrossStoreErrorCode.INVALID_ARGUMENT,

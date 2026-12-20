@@ -215,6 +215,33 @@ describe.skipIf(!IMAGE)('M4.2 diffSchemaState — live-DB additive diff + conver
     expect(intervalsEqual(rows[0]!.drop_after, '90 days')).toBe(true);
   });
 
+  it('keeps a schedule_interval tuned with alter_job across a policy alter (#300)', async () => {
+    // The alter removes and re-adds the job; before #300 the new job ran at the DEFAULT cadence and
+    // down() re-added at the default too, silently discarding the user's tuning.
+    await runAll(ds, [
+      `SELECT remove_retention_policy('public.metric', if_exists => TRUE);`,
+      `SELECT add_retention_policy('public.metric', drop_after => INTERVAL '30 days');`,
+      `SELECT alter_job(job_id, schedule_interval => INTERVAL '6 hours') FROM timescaledb_information.jobs ` +
+        `WHERE proc_name = 'policy_retention' AND hypertable_schema = 'public' AND hypertable_name = 'metric';`,
+    ]);
+    const schedule = async (): Promise<string> => {
+      const rows: Array<{ s: string }> = await ds.query(
+        `SELECT schedule_interval::text AS s FROM timescaledb_information.jobs ` +
+          `WHERE proc_name = 'policy_retention' AND hypertable_schema = 'public' AND hypertable_name = 'metric'`,
+      );
+      expect(rows).toHaveLength(1);
+      return rows[0]!.s;
+    };
+    expect(intervalsEqual(await schedule(), '6 hours')).toBe(true);
+
+    const plan = diffSchemaState(await introspect(ds), compileDesiredState(ds));
+    expect(plan.steps.map((s) => s.operation.kind)).toEqual(['alterRetentionPolicy']);
+    const [stmt] = compileOperations(plan.steps.map((s) => s.operation));
+    await runAll(ds, [...stmt!.up]);
+    expect(intervalsEqual(await schedule(), '6 hours')).toBe(true);
+    expect(isEmptyPlan(diffSchemaState(await introspect(ds), compileDesiredState(ds)))).toBe(true);
+  });
+
   it('re-adds a compression policy dropped out-of-band on an already-columnstore table (gap add)', async () => {
     // Drop just the compression policy job; the columnstore stays enabled.
     await runAll(ds, [`CALL remove_columnstore_policy('public.metric', if_exists => TRUE);`]);

@@ -91,6 +91,98 @@ describe('findUnquotedToken', () => {
     });
   });
 
+  describe('a string continued across a newline keeps the escape mode it continues (#300)', () => {
+    // Measured on PG16, standard_conforming_strings ON: this ran `SELECT 'INJECTED'`. The
+    // continuation `'a\''` is an E-string because `E'x'` is; `'b\'` is plain and closes early.
+    const payload = "SELECT E'x'\n'a\\'' || 'b\\'; SELECT 'INJECTED'; --'";
+
+    it('finds the separator the mixed reading exposes', () => {
+      expect(findUnquotedToken(payload, [';'])).toMatchObject({ kind: 'found', token: ';' });
+      expect(() => assertSafeFragment(payload, 'aggExpr')).toThrow();
+    });
+
+    it.each([
+      ['a comment before the newline', "E'x' -- note\n'a\\'' || 'b\\'; DROP TABLE t; --'"],
+      ['CRLF and indentation', "E'x'\r\n   'a\\'' || 'b\\'; DROP TABLE t; --'"],
+      ['blank lines', "E'x'\n\n\t'a\\'' || 'b\\'; DROP TABLE t; --'"],
+    ])('also through %s', (_label, text) => {
+      expect(findUnquotedToken(text, [';'])).toMatchObject({ kind: 'found', token: ';' });
+    });
+
+    it('does NOT continue without a newline, or across other tokens', () => {
+      // Same line: not a continuation, so under scs=on `'a\'` is plain and closes — the `;` after
+      // it is real. Wrongly inheriting E-mode here would hide it.
+      expect(findUnquotedToken("E'x' 'a\\'; DROP TABLE t; --'", [';'])).toMatchObject({
+        kind: 'found',
+      });
+      // A block comment is not continuation whitespace either.
+      expect(findUnquotedToken("E'x' /* c */\n'a\\'; DROP TABLE t; --'", [';'])).toMatchObject({
+        kind: 'found',
+      });
+      // A legal continued E-string stays clean.
+      expect(findUnquotedToken("E'it\\'s'\n' fine\\'s'", [';'])).toEqual({ kind: 'clean' });
+    });
+  });
+
+  describe('recognises NON-ASCII dollar-quote tags, as PostgreSQL does (#300)', () => {
+    // PG's scanner: dolq_start = [A-Za-z\200-\377_]. Measured on PG16: `SELECT $_é9$a;b$_é9$`
+    // returns `a;b`. An ASCII-only tag pattern missed `$é$`, opened a '…' literal at the quote
+    // inside it, and swallowed the real separator between the two dollar strings.
+    it('finds the separator between two non-ASCII dollar-quoted strings', () => {
+      expect(findUnquotedToken("SELECT $é$'$é$; SELECT $é$'$é$", [';'])).toMatchObject({
+        kind: 'found',
+        token: ';',
+        index: "SELECT $é$'$é$".length,
+      });
+      expect(() => assertSafeFragment("$é$'$é$); DROP TABLE x; --", 'aggExpr')).toThrow();
+    });
+
+    it('treats a separator inside a non-ASCII dollar quote as inert', () => {
+      expect(findUnquotedToken('$_é9$a;b$_é9$', [';'])).toEqual({ kind: 'clean' });
+      expect(findUnquotedToken('$日本$x;y$日本$', [';'])).toEqual({ kind: 'clean' });
+      expect(findUnquotedToken('$é$ never closed ;', [';'])).toEqual({ kind: 'unterminated' });
+    });
+  });
+
+  describe('fails closed whatever standard_conforming_strings is (#300)', () => {
+    // With the setting `off` a backslash escapes the quote in a PLAIN literal too, so
+    // `'a\'';DROP TABLE x;--'` is the literal `a'` then a REAL `;`. The old scan assumed `on`, read
+    // two inert literals, and called it clean. The library cannot see the setting, so it must
+    // refuse anything whose meaning depends on it.
+    const payloads = [
+      "'a\\'';DROP TABLE x;--'",
+      "f('a\\'') ; DROP TABLE x --')",
+      "'\\'';DROP TABLE x;--'",
+      "x = 'it\\''-- comment hides the rest'",
+      "'a\\'' /* opened only under off */",
+    ];
+    it.each(payloads)('does not call %j clean', (payload) => {
+      expect(findUnquotedToken(payload, FRAGMENT_TOKENS).kind).not.toBe('clean');
+    });
+
+    it.each(payloads)('assertSafeFragment refuses %j', (payload) => {
+      expect(() => assertSafeFragment(payload, 'aggExpr')).toThrow();
+    });
+
+    it('still accepts the same text without a backslash before a quote', () => {
+      expect(findUnquotedToken("f('a''b', ';')", FRAGMENT_TOKENS)).toEqual({ kind: 'clean' });
+      expect(findUnquotedToken("f('a\\b')", FRAGMENT_TOKENS)).toEqual({ kind: 'clean' });
+      expect(() => assertSafeFragment("string_agg(x, ';')", 'aggExpr')).not.toThrow();
+    });
+
+    it('reports the EARLIEST token either reading finds', () => {
+      // Here BOTH readings find one: `on` only the second (after `' ; b '` closes), `off` the first.
+      const text = "'a\\'' ; b ' ; c";
+      const r = findUnquotedToken(text, [';']);
+      expect(r).toMatchObject({ kind: 'found', token: ';', index: text.indexOf(';') });
+    });
+
+    it('treats text unterminated under only the off reading as unterminated', () => {
+      // on: literal `a\` then nothing; off: the literal never closes.
+      expect(findUnquotedToken("'a\\'", [';'])).toEqual({ kind: 'unterminated' });
+    });
+  });
+
   it('does not mistake an identifier ending in e for an escape-string prefix', () => {
     // `value'...'` is not an E-string; a backslash inside it is an ordinary character, so the
     // literal ends at the next quote and the `;` after it is real.

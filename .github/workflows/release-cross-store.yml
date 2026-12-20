@@ -7,28 +7,32 @@ on:
   push:
     tags: ['cross-store-v*']
 
+# Least privilege by default. Only the `publish` job below is granted `id-token: write`.
 permissions:
   contents: read
-  id-token: write # npm provenance + OIDC
 
 concurrency:
   group: release-cross-store-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: publish @blueprime/cross-store to npm
+  # Runs every third-party-code step (install, build, tests) WITHOUT the ability to mint the npm
+  # OIDC publish token, and runs the gates CI runs rather than assuming the tag passed CI (#300).
+  build:
+    name: verify + pack @blueprime/cross-store
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      # SHA-pinned like the main release workflow — this job holds publish credentials.
+      # SHA-pinned like the main release workflow — this workflow leads to a publish.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          registry-url: https://registry.npmjs.org
           cache: pnpm
 
       - name: Verify tag is on main
@@ -37,10 +41,6 @@ jobs:
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::tag $GITHUB_REF_NAME ($GITHUB_SHA) is not an ancestor of main — releases must come from main"; exit 1
           fi
-
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-      - run: pnpm test:unit
 
       # The tag must match the cross-store package version (cross-store-v0.1.0 -> 0.1.0).
       - name: Verify tag matches @blueprime/cross-store version
@@ -52,16 +52,102 @@ jobs:
           fi
           echo "tag $GITHUB_REF_NAME matches version $TAG"
 
-      # Publish @blueprime/cross-store. Its `@blueprime/timescaledb-core` workspace:* dependency is
-      # rewritten by pnpm to the concrete published core version. Idempotent: skips a version already
-      # on npm so a half-failed release can be re-run on the same tag. Auth: NPM_TOKEN, or OIDC if unset.
+      - run: sh scripts/malware-guard.sh .
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm check:version-claims
+      - run: pnpm check:turbo-env
+      # The workflow-wiring tests (scripts/*.test.mjs) — including the ones that pin THIS job's
+      # permissions and the publish job's shape. CI runs them; a release must not skip them.
+      - run: pnpm test:scripts
+      - run: pnpm lint
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm test:unit
+      - run: mkdir -p "$RUNNER_TEMP/package-smoke"
+      # The smoke test packs every package into os.tmpdir() and imports from those tarballs. Point
+      # TMPDIR at a known directory and keep it, so the files uploaded below are the ones it TESTED —
+      # not a second `pnpm pack`, which would re-run pack hooks and could differ unseen.
+      - run: pnpm test:package-smoke
+        env:
+          TMPDIR: ${{ runner.temp }}/package-smoke
+          KEEP_PACKAGE_SMOKE_TMP: '1'
+
+      # `pnpm pack` (inside the smoke test) rewrites the `workspace:^` core dependency to
+      # `^<repo core version>` — the same rewrite `pnpm publish` performs.
+      - name: Collect the smoke-tested tarball
+        run: |
+          mkdir -p release-tarballs
+          set -- "$RUNNER_TEMP"/package-smoke/typeorm-timescaledb-package-smoke-*/packs/blueprime-cross-store-*.tgz
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+            echo "::error::expected exactly one smoke-tested cross-store tarball, found: $*"; exit 1
+          fi
+          cp "$1" release-tarballs/
+          ls -l release-tarballs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cross-store-tarball
+          path: release-tarballs/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  # Publishes the verified tarball. No checkout, no install: no repository or dependency code runs
+  # while the publish credentials exist.
+  publish:
+    name: publish @blueprime/cross-store to npm
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm provenance + OIDC
+    steps:
+      # Node 24, not 22: npm trusted publishing (tokenless OIDC) needs npm >= 11.5.1, and Node 22
+      # bundles npm 10.x — so with NPM_TOKEN unset the advertised OIDC path could not work. Node 24
+      # bundles npm 11.x, which keeps this job free of any `npm install -g`. The build job stays on
+      # 22; this job only runs npm itself.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Require an npm that supports trusted publishing
+        run: |
+          V=$(npm --version)
+          if ! node -e 'const [a,b,c]=process.argv[1].split(".").map(Number);process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$V"; then
+            echo "::error::npm $V is older than 11.5.1 — tokenless (OIDC) publishing would fail"; exit 1
+          fi
+          echo "npm $V supports trusted publishing"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cross-store-tarball
+          path: release-tarballs
+
+      # cross-store's core dependency is rewritten from the REPO's core version at pack time. If core
+      # was bumped on main but not yet released, that range names a core nobody can install, and the
+      # published cross-store would be uninstallable. Refuse instead (#300).
+      - name: Verify the core range it depends on is installable from npm
+        run: |
+          TGZ=$(ls release-tarballs/blueprime-cross-store-*.tgz)
+          RANGE=$(tar -xzOf "$TGZ" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).dependencies['@blueprime/timescaledb-core']")
+          case "$RANGE" in
+            ''|undefined|workspace:*) echo "::error::packed core dependency is '$RANGE' — workspace protocol was not rewritten"; exit 1 ;;
+          esac
+          # Exit status, not output: `npm view --json` prints its E404 error object to STDOUT, so a
+          # non-empty-output test passes on a range that matches nothing.
+          if ! FOUND=$(npm view "@blueprime/timescaledb-core@$RANGE" version 2>/dev/null) || [ -z "$FOUND" ]; then
+            echo "::error::@blueprime/timescaledb-core@$RANGE is not on npm — release core (the v* tag) first"; exit 1
+          fi
+          echo "core $RANGE resolves on npm: $FOUND"
+
+      # Idempotent: skips a version already on npm so a half-failed release can be re-run on the same
+      # tag. Auth: NPM_TOKEN, or OIDC if unset.
       - name: Publish @blueprime/cross-store
         run: |
-          V=$(node -p "require('./packages/cross-store/package.json').version")
+          TGZ=$(ls release-tarballs/blueprime-cross-store-*.tgz)
+          V=$(tar -xzOf "$TGZ" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).version")
           if npm view "@blueprime/cross-store@$V" version >/dev/null 2>&1; then
             echo "cross-store@$V already published — skipping"
           else
-            pnpm --filter @blueprime/cross-store publish --no-git-checks --access public --provenance
+            npm publish "$TGZ" --access public --provenance
             # A scoped package's FIRST publish under an org can 404 for anonymous installs until
             # access is (re)asserted. INSIDE the else, and NON-FATAL: npm restricts 2FA-bypass
             # tokens from account changes, so this 403s. Run unconditionally and fatally, it took
