@@ -13,6 +13,9 @@ export {
   mixCommand,
   mixOutcome,
   exitCodeForPull,
+  exitCodeForStatus,
+  readExistingTimescaleLayer,
+  writeMigrationFiles,
   nodeFileWriter,
 } from './commands.js';
 export type {

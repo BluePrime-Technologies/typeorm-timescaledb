@@ -596,15 +596,28 @@ below.
 
 - `generateTimescaleMigration(dataSource, options?)` — generates an in-memory,
   additive/desired-state TimescaleDB migration from initialized DataSource
-  metadata.
+  metadata. Pass `existing: await introspect(dataSource)` so `down` undoes only
+  what `up` creates: objects already in the database are omitted from both
+  directions, and each policy or continuous aggregate `up` creates is asserted
+  absent (`if_not_exists => FALSE`, no `IF NOT EXISTS`), so `up` fails rather
+  than skips one that appeared since (`ownership: 'asserted'`). Without it,
+  `up` stays idempotent, and `down` cannot prove ownership, so it removes no
+  policy and drops no continuous aggregate (it raises a `NOTICE` instead;
+  `ownership: 'unproven'`). Hypertable and columnstore conversions are never
+  reverted either way; dropping an aggregate discards its materialized rows.
 - `planToMigration(plan, options?)` — turns a diff `Plan` (from
   `diffSchemaState`, see [Migration engine](#migration-engine) above) into the
   same `GeneratedMigration` shape, so the engine's diff output becomes a
-  committable migration rather than only a `check` preview.
+  committable migration rather than only a `check` preview. `ownership`
+  defaults to `'asserted'` (as above). `'unproven'` keeps policy statements
+  idempotent and its `down` removes no policy or aggregate; it accepts only a
+  plan that purely creates (`pull` uses it).
 - `renderTimescaleMigration(migration)` — renders a generated migration as
   TypeORM migration TypeScript source.
-- `renderTimescaleMigrationSql(migration)` — renders a generated migration as a
-  raw, reviewable `.sql` artifact (the `generate --output sql` emit target).
+- `renderTimescaleMigrationSql(migration, { section? })` — renders ONE direction
+  (`'up'`, the default, or `'down'`) of a generated migration as a raw,
+  reviewable `.sql` artifact (the `generate --output sql` emit target). One
+  direction per artifact, so the file is safe to run end to end.
 - `createTimescaleMigration(migration)` — creates a runnable TypeORM
   `MigrationInterface` object from an in-memory generated migration.
 - `TimescaleSchemaBuilder` — a fluent, hand-authoring alternative to diffing:
@@ -616,11 +629,15 @@ below.
   hand-authored SQL is byte-identical to the generated/diffed path.
 
 ```ts
+type MigrationOwnership = 'asserted' | 'unproven';
+
 interface GeneratedMigration {
   readonly name: string;
   readonly timestamp: number;
   readonly up: readonly string[];
   readonly down: readonly string[];
+  /** What down may remove; stated in the rendered header. Absent means 'asserted'. */
+  readonly ownership?: MigrationOwnership;
 }
 
 interface GenerateMigrationOptions {
@@ -629,11 +646,16 @@ interface GenerateMigrationOptions {
   /** `@ContinuousAggregate` classes to emit CAGG DDL for (0.4.0). See
    * [Continuous aggregates](#continuous-aggregates-040) above. */
   readonly continuousAggregates?: ReadonlyArray<abstract new (...args: never[]) => unknown>;
+  /** The live TimescaleDB layer (`await introspect(dataSource)`). With it the
+   * migration is 'asserted'; without it, 'unproven'. */
+  readonly existing?: SchemaStateIR;
 }
 
 interface PlanMigrationOptions {
   readonly name?: string;
   readonly timestamp?: number;
+  /** Default 'asserted'. 'unproven' accepts only a plan that purely creates. */
+  readonly ownership?: MigrationOwnership;
 }
 ```
 
@@ -642,9 +664,12 @@ interface PlanMigrationOptions {
 - `generateComposedMigration(dataSource, options?)` — **async**. Returns ONE
   migration whose `up` creates TypeORM's tables first and then converts them
   (hypertables, policies, continuous aggregates). `down` runs in reverse order:
-  the TimescaleDB inverses first, then TypeORM's own `down`. The TimescaleDB
-  side is non-destructive, so a hypertable conversion is not undone — rolling
-  back a migration that converted an EXISTING table leaves it a hypertable.
+  the TimescaleDB inverses first, then TypeORM's own `down`. A hypertable or
+  columnstore conversion is not undone — rolling back a migration that
+  converted an EXISTING table leaves it a hypertable — but the policies and
+  continuous aggregates it created are removed, and dropping an aggregate
+  discards its materialized rows. Like `generate`, it asserts each one is
+  absent when `up` runs.
   Both halves are diffs against the live database: on a fresh database that is
   the whole schema, on a later run only the change. TypeORM statements that
   target objects TimescaleDB owns — above all the time index
@@ -741,7 +766,11 @@ interface ComposedStatement {
 The CLI is exposed through the package binary. It supports:
 
 - `generate` — write a new additive/desired-state migration file from your
-  `@Hypertable` entities (`--output ts|sql`, default `ts`).
+  `@Hypertable` entities (`--output ts|sql`, default `ts`). It reads the live
+  database and omits what already exists, so `down` never removes an object
+  `up` did not create. `--output sql` writes `{timestamp}-{name}.sql` (up) and
+  `{timestamp}-{name}.sql.down` (rollback). It never overwrites an existing
+  migration file; `pull` (and `mix --apply`) follow the same rules.
   - `--with-typeorm` — write ONE migration holding TypeORM's own schema diff
     (tables, columns, indexes) followed by the TimescaleDB layer, through
     [`generateComposedMigration`](#migration-engine). Unlike plain `generate`
@@ -757,7 +786,7 @@ The CLI is exposed through the package binary. It supports:
     `{timestamp}-{name}.sql.down` (rollback) — one direction per file, because a
     plain SQL runner would run a down section straight after up, and a rollback
     name that does not end in `.sql`, so a `migrations/*.sql` deploy loop never
-    runs it (apply it explicitly, e.g. `psql -f …sql.down`). It never
+    runs it (apply it explicitly, e.g. `psql -v ON_ERROR_STOP=1 -f …sql.down`). It never
     overwrites an existing migration file. `--output sql` refuses, writing
     nothing, on two kinds of statement: one carrying bound parameters (a
     `@ViewEntity`; use `--output ts`) and one that cannot run in a transaction
@@ -770,7 +799,8 @@ The CLI is exposed through the package binary. It supports:
   `DataSource.runMigrations()`.
 - `revert` — revert the most recently applied migration.
 - `status` — report whether any _TypeORM_ migrations are pending (a tracking
-  question, not a live-schema comparison).
+  question, not a live-schema comparison). Exits `2` when some are pending and
+  `0` when all are applied, so it can gate CI like `check`.
 - `check` — the migration-engine drift gate: introspect the live database,
   diff it against your `@Hypertable` declarations, print the drift, and exit
   non-zero if any is found. See [Migration engine](#migration-engine) above.

@@ -10,6 +10,7 @@ import {
   TimescaleError,
   TimescaleErrorCode,
   type MigrationStatement,
+  unprovenOwnershipNotice,
 } from '../src/index.js';
 
 /** Join atomic statements for substring assertions. */
@@ -334,6 +335,25 @@ describe('core SQL builders — audit regressions', () => {
     expect(down.split('$tsdb_notice$')).toHaveLength(3);
     expect(down.startsWith('DO $tsdb_notice$')).toBe(true);
     expect(down.trimEnd().endsWith('$tsdb_notice$;')).toBe(true);
+  });
+
+  it('unprovenOwnershipNotice is a no-op DO block naming the object, never a removal (#298)', () => {
+    const sql = unprovenOwnershipNotice('the retention policy on', "public.o'brien");
+    expect(sql.startsWith('DO $tsdb_notice$ BEGIN RAISE NOTICE ')).toBe(true);
+    expect(sql.endsWith(' END $tsdb_notice$;')).toBe(true);
+    expect(sql.split('$tsdb_notice$')).toHaveLength(3);
+    expect(sql).toContain(
+      "'timescaledb: not removing the retention policy on % — up leaves an existing one in place",
+    );
+    // A `%` in `what` is escaped, so the format string keeps exactly ONE placeholder for the ident.
+    const pct = unprovenOwnershipNotice('the 50% policy on', 't');
+    expect(pct).toContain('the 50%% policy on %');
+    expect(pct.match(/(?<!%)%(?!%)/g)).toHaveLength(1);
+    // The identifier is a quoted LITERAL argument to %, with its quote doubled.
+    expect(sql).toContain(", 'public.o''brien'; END");
+    expect(sql).not.toMatch(/remove_|DROP /);
+    // An identifier carrying the tag itself is refused rather than emitted unclosable.
+    expect(() => unprovenOwnershipNotice('x', 'a$tsdb_notice$b')).toThrow(/reserved dollar-quote/);
   });
 
   it('rejects a NEGATIVE threshold in a policy alter (would drop the whole hypertable)', () => {

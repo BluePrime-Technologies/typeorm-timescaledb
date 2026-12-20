@@ -211,6 +211,13 @@ describe('review findings (#242)', () => {
     const composed = composeMigration(multiline, timescale, ownedWithCagg);
     expect(composed.filtered).toHaveLength(1);
 
+    // A direction it does not know is refused, never read as the rollback.
+    for (const section of ['UP', null]) {
+      expect(() =>
+        renderComposedMigrationSql(composed, { section } as unknown as { section: 'up' }),
+      ).toThrow(/section must be 'up' or 'down'/);
+    }
+
     const sql = renderComposedMigrationSql(composed);
     // Everything before the first executable line must be commented. `-- Up` is no longer a
     // marker (each artifact is one direction now), so the body starts at BEGIN;.
@@ -241,6 +248,21 @@ describe('review findings (#242)', () => {
     // A full name including the key is idempotent rather than doubled.
     const full = composeMigration(typeorm, timescale, owned, { name: 'AddReadings1700000000000' });
     expect(full.name).toBe('AddReadings1700000000000');
+  });
+
+  it('#298 — a prefix that merely ENDS in 13 digits is not truncated', () => {
+    // Only the migration's own key is idempotent; any other 13-digit tail is part of the prefix.
+    const dated = composeMigration(typeorm, timescale, owned, { name: 'Backfill2024010112345' });
+    expect(dated.name).toBe('Backfill20240101123451700000000000');
+    // A caller's name carrying a DIFFERENT key is a prefix too, not a key to discard.
+    const other = composeMigration(typeorm, timescale, owned, {
+      name: 'AddReadings1700000000000',
+      timestamp: 1_800_000_000_000,
+    });
+    expect(other.name).toBe('AddReadings17000000000001800000000000');
+    // A timestamp override without a name still re-keys the generator's own name, not doubles it.
+    const shifted = composeMigration(typeorm, timescale, owned, { timestamp: 1_800_000_000_000 });
+    expect(shifted.name).toBe('Timescale1800000000000');
   });
 
   it('R3 P2 — CONCURRENTLY inside a string literal is not mistaken for the command', () => {

@@ -19,6 +19,13 @@ import {
   TimescaleError,
 } from '../src/index.js';
 
+/**
+ * A database with no TimescaleDB objects yet. Most tests here assert what `up` creates and how
+ * `down` undoes it; with this state every object is provably `up`'s own, so `down` is its exact
+ * inverse. The ownership contract itself (#298) is tested in its own block below.
+ */
+const NOTHING_YET: SchemaStateIR = { hypertables: [], continuousAggregates: [] };
+
 // A valid 13-digit (JS millisecond) timestamp — TypeORM parses the last 13 chars
 // of the migration class name as its ordering key.
 const TS = 1700000000000;
@@ -72,15 +79,15 @@ function stubDataSource(entities: StubEntity[]): DataSource {
 describe('generateTimescaleMigration', () => {
   it('emits hypertable → columnstore → retention in up, and the reverse in down', () => {
     const ds = stubDataSource([{ target: Trade, tableName: 'trades' }]);
-    const gen = generateTimescaleMigration(ds, { timestamp: TS });
+    const gen = generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: TS });
 
     expect(gen.name).toBe(`Timescale${TS}`);
     expect(gen.timestamp).toBe(TS);
     expect(gen.up).toEqual([
       `SELECT create_hypertable('"public"."trades"', by_range('time', INTERVAL '1 day'), if_not_exists => TRUE, migrate_data => FALSE);`,
       `ALTER TABLE "public"."trades" SET (timescaledb.enable_columnstore = true, timescaledb.segmentby = '"symbol"', timescaledb.orderby = '"time" DESC');`,
-      `CALL add_columnstore_policy('"public"."trades"', after => INTERVAL '7 days', if_not_exists => TRUE);`,
-      `SELECT add_retention_policy('"public"."trades"', drop_after => INTERVAL '90 days', if_not_exists => TRUE);`,
+      `CALL add_columnstore_policy('"public"."trades"', after => INTERVAL '7 days', if_not_exists => FALSE);`,
+      `SELECT add_retention_policy('"public"."trades"', drop_after => INTERVAL '90 days', if_not_exists => FALSE);`,
     ]);
     expect(gen.down[0]).toBe(
       `SELECT remove_retention_policy('"public"."trades"', if_exists => TRUE);`,
@@ -103,7 +110,7 @@ describe('generateTimescaleMigration', () => {
         ],
       },
     ]);
-    const gen = generateTimescaleMigration(ds, { timestamp: TS });
+    const gen = generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: TS });
     expect(gen.up[0]).toContain(`by_range('measured_at', INTERVAL '1 day')`);
     expect(gen.up.join('\n')).toContain(`timescaledb.segmentby = '"device_id"'`);
     expect(gen.up.join('\n')).toContain(`timescaledb.orderby = '"measured_at" DESC'`);
@@ -117,7 +124,7 @@ describe('generateTimescaleMigration', () => {
       { target: Plain, tableName: 'plain' },
       { target: Event, tableName: 'events' },
     ]);
-    const gen = generateTimescaleMigration(ds, { timestamp: TS });
+    const gen = generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: TS });
     expect(gen.up.join('\n')).not.toContain('plain');
     expect(gen.up.join('\n')).toContain('"public"."events"');
   });
@@ -127,7 +134,7 @@ describe('generateTimescaleMigration', () => {
       { target: Trade, tableName: 'trades' },
       { target: Event, tableName: 'events' },
     ]);
-    const gen = generateTimescaleMigration(ds, { timestamp: TS });
+    const gen = generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: TS });
     const firstEvents = gen.up.findIndex((s) => s.includes('"events"'));
     const firstTrades = gen.up.findIndex((s) => s.includes('"trades"'));
     expect(firstEvents).toBeLessThan(firstTrades); // 'events' < 'trades'
@@ -135,25 +142,35 @@ describe('generateTimescaleMigration', () => {
 
   it('honors a non-default schema', () => {
     const ds = stubDataSource([{ target: Event, tableName: 'events', schema: 'analytics' }]);
-    const gen = generateTimescaleMigration(ds, { timestamp: TS });
+    const gen = generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: TS });
     expect(gen.up[0]).toContain(`create_hypertable('"analytics"."events"'`);
   });
 
   it('supports a custom name prefix and rejects an invalid one', () => {
     const ds = stubDataSource([{ target: Event, tableName: 'events' }]);
-    expect(generateTimescaleMigration(ds, { name: 'InitHypertables', timestamp: TS }).name).toBe(
-      `InitHypertables${TS}`,
-    );
-    expect(() => generateTimescaleMigration(ds, { name: '9 bad-name' })).toThrow(TimescaleError);
+    expect(
+      generateTimescaleMigration(ds, {
+        existing: NOTHING_YET,
+        name: 'InitHypertables',
+        timestamp: TS,
+      }).name,
+    ).toBe(`InitHypertables${TS}`);
+    expect(() =>
+      generateTimescaleMigration(ds, { existing: NOTHING_YET, name: '9 bad-name' }),
+    ).toThrow(TimescaleError);
   });
 
   it('rejects a timestamp that is not a 13-digit integer (TypeORM ordering key)', () => {
     const ds = stubDataSource([{ target: Event, tableName: 'events' }]);
     for (const bad of [1, -1, 1.5, 999_999_999_999, 10_000_000_000_000]) {
-      expect(() => generateTimescaleMigration(ds, { timestamp: bad })).toThrow(TimescaleError);
+      expect(() =>
+        generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: bad }),
+      ).toThrow(TimescaleError);
     }
     // a real millisecond timestamp is accepted
-    expect(generateTimescaleMigration(ds, { timestamp: TS }).timestamp).toBe(TS);
+    expect(generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: TS }).timestamp).toBe(
+      TS,
+    );
   });
 
   it('throws on an uninitialized DataSource instead of silently emitting an empty migration', () => {
@@ -161,13 +178,14 @@ describe('generateTimescaleMigration', () => {
       isInitialized: false,
       entityMetadatas: [],
     } as unknown as DataSource;
-    expect(() => generateTimescaleMigration(uninitialized, { timestamp: TS })).toThrow(
-      TimescaleError,
-    );
+    expect(() =>
+      generateTimescaleMigration(uninitialized, { existing: NOTHING_YET, timestamp: TS }),
+    ).toThrow(TimescaleError);
   });
 
   it('returns empty statement lists when there are no hypertables', () => {
     const gen = generateTimescaleMigration(stubDataSource([{ target: Plain, tableName: 'p' }]), {
+      existing: NOTHING_YET,
       timestamp: TS,
     });
     expect(gen.up).toEqual([]);
@@ -178,11 +196,15 @@ describe('generateTimescaleMigration', () => {
 describe('renderTimescaleMigration', () => {
   it('renders a valid TypeORM migration class with one query() per statement', () => {
     const ds = stubDataSource([{ target: Event, tableName: 'events' }]);
-    const gen = generateTimescaleMigration(ds, { timestamp: TS });
+    const gen = generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: TS });
     const src = renderTimescaleMigration(gen);
 
     expect(src).toContain('Generated by typeorm-timescaledb');
-    expect(src).toContain('down() is intentionally non-destructive');
+    // The header states the TRUE down contract (#298): it used to say "only policies are removed"
+    // while down also dropped continuous aggregates.
+    expect(src).toContain('// down never reverts a hypertable or columnstore conversion');
+    expect(src).toContain('continuous');
+    expect(src).not.toContain('only policies are removed');
     // type-only import — required under verbatimModuleSyntax
     expect(src).toContain("import type { MigrationInterface, QueryRunner } from 'typeorm';");
     expect(src).toContain(`export class Timescale${TS} implements MigrationInterface {`);
@@ -194,7 +216,10 @@ describe('renderTimescaleMigration', () => {
   });
 
   it('renders a no-op body when there is nothing to do', () => {
-    const gen = generateTimescaleMigration(stubDataSource([]), { timestamp: TS });
+    const gen = generateTimescaleMigration(stubDataSource([]), {
+      existing: NOTHING_YET,
+      timestamp: TS,
+    });
     expect(renderTimescaleMigration(gen)).toContain('// no-op');
   });
 });
@@ -216,6 +241,65 @@ const samplePlan = (): Plan =>
   );
 
 describe('planToMigration — diff Plan → GeneratedMigration bridge', () => {
+  it('by default asserts what it creates is absent, so its down owns it (#298)', () => {
+    const gen = planToMigration(samplePlan(), { timestamp: TS });
+    expect(gen.ownership).toBe('asserted');
+    expect(gen.up.join('\n')).toContain(
+      `add_retention_policy('"public"."metric"', drop_after => INTERVAL '30 days', if_not_exists => FALSE)`,
+    );
+    expect(gen.down.join('\n')).toMatch(/remove_retention_policy/);
+  });
+
+  it('rejects an ownership it does not know instead of mixing idempotent up and removing down', () => {
+    for (const ownership of ['assert', 'Asserted', null, '']) {
+      expect(() =>
+        planToMigration(samplePlan(), {
+          timestamp: TS,
+          ownership: ownership as unknown as 'asserted',
+        }),
+      ).toThrow(/ownership must be 'asserted' or 'unproven'/);
+    }
+  });
+
+  it("'unproven' refuses a plan that changes an existing policy (its down must remove it)", () => {
+    const alter = diffSchemaState(
+      ir({
+        table: 'public.metric',
+        dimensions: [{ column: 'ts', kind: 'time', chunkInterval: '1 day' }],
+        retentionPolicy: { kind: 'retention', after: '30 days' },
+      }),
+      ir({
+        table: 'public.metric',
+        dimensions: [{ column: 'ts', kind: 'time', chunkInterval: '1 day' }],
+        retentionPolicy: { kind: 'retention', after: '90 days' },
+      }),
+    );
+    expect(alter.steps.map((s) => s.operation.kind)).toContain('alterRetentionPolicy');
+    expect(() => planToMigration(alter, { timestamp: TS, ownership: 'unproven' })).toThrow(
+      /'unproven' only describes a plan that creates.*alterRetentionPolicy/,
+    );
+    // 'asserted' is the contract an alter actually has.
+    expect(planToMigration(alter, { timestamp: TS }).ownership).toBe('asserted');
+  });
+
+  it("'unproven' keeps up idempotent and removes nothing it cannot prove it created (#298)", () => {
+    const gen = planToMigration(samplePlan(), { timestamp: TS, ownership: 'unproven' });
+    expect(gen.ownership).toBe('unproven');
+    expect(gen.up.join('\n')).toContain('if_not_exists => TRUE');
+    expect(gen.down.join('\n')).not.toMatch(/remove_/);
+    expect(gen.down.join('\n')).toContain(
+      `not removing the retention policy on % — up leaves an existing one in place`,
+    );
+    expect(gen.down.join('\n')).toContain(`, 'public.metric'; END`);
+    // The header says so, instead of promising an exact down.
+    const header = renderTimescaleMigration(gen);
+    expect(header).toContain('already exists, so down cannot');
+    expect(header).toContain('prove this migration created one: it removes none of them');
+    expect(renderTimescaleMigration(planToMigration(samplePlan(), { timestamp: TS }))).toContain(
+      'so down removes exactly those',
+    );
+  });
+
   it('maps a plan to a GeneratedMigration with the resolved name/timestamp and reversible up/down', () => {
     const plan = samplePlan();
     const gen = planToMigration(plan, { timestamp: TS });
@@ -255,25 +339,41 @@ describe('planToMigration — diff Plan → GeneratedMigration bridge', () => {
 });
 
 describe('renderTimescaleMigrationSql — raw .sql emit target', () => {
-  it('renders -- Up / -- Down sections with ;-terminated statements and a header', () => {
+  it('refuses a direction it does not know instead of falling through to the rollback', () => {
     const gen = planToMigration(samplePlan(), { timestamp: TS });
-    const sql = renderTimescaleMigrationSql(gen);
-
-    expect(sql).toContain('Generated by typeorm-timescaledb');
-    expect(sql).toContain('down is intentionally non-destructive');
-    expect(sql).toContain(`-- Migration: Timescale${TS}`);
-    expect(sql).toContain('-- Up');
-    expect(sql).toContain('-- Down');
-    // Statements are written verbatim — the builders already carry a trailing `;`, so the emitter
-    // must NOT append another (no `;;`).
-    for (const stmt of gen.up) {
-      expect(stmt.endsWith(';')).toBe(true);
-      expect(sql).toContain(stmt);
+    for (const section of ['UP', 'upp', '', 'both', null]) {
+      expect(() =>
+        renderTimescaleMigrationSql(gen, { section } as unknown as { section: 'up' }),
+      ).toThrow(/section must be 'up' or 'down'/);
     }
-    for (const stmt of gen.down) expect(sql).toContain(stmt);
-    expect(sql).not.toContain(';;');
-    // Up appears before Down.
-    expect(sql.indexOf('-- Up')).toBeLessThan(sql.indexOf('-- Down'));
+  });
+
+  it('renders ONE direction per artifact, never a runnable -- Up / -- Down pair (#298)', () => {
+    const gen = planToMigration(samplePlan(), { timestamp: TS });
+    const up = renderTimescaleMigrationSql(gen);
+    const down = renderTimescaleMigrationSql(gen, { section: 'down' });
+
+    for (const [side, sql, own, other] of [
+      ['UP', up, gen.up, gen.down],
+      ['DOWN', down, gen.down, gen.up],
+    ] as const) {
+      expect(sql).toContain('Generated by typeorm-timescaledb');
+      expect(sql).toContain('-- down never reverts a hypertable or columnstore conversion');
+      expect(sql).toContain(`-- Migration: Timescale${TS}  (${side})`);
+      expect(sql).toContain(`contains the ${side} direction ONLY`);
+      // Statements are written verbatim — the builders already carry a trailing `;`, so the emitter
+      // must NOT append another (no `;;`).
+      for (const stmt of own) {
+        expect(stmt.endsWith(';')).toBe(true);
+        expect(sql).toContain(stmt);
+      }
+      // The other direction is NOT in this file: psql would run it straight after this one.
+      for (const stmt of other) expect(sql).not.toContain(stmt);
+      expect(sql).not.toContain(';;');
+      expect(sql).toMatch(/\nBEGIN;\n[\s\S]*\nCOMMIT;\n$/);
+    }
+    // Default is up.
+    expect(renderTimescaleMigrationSql(gen, { section: 'up' })).toBe(up);
   });
 
   it('renders a -- no-op section when a side is empty', () => {
@@ -284,13 +384,337 @@ describe('renderTimescaleMigrationSql — raw .sql emit target', () => {
       down: [],
     });
     expect(sql).toContain('-- no-op');
+    expect(sql).not.toContain('BEGIN;');
+  });
+});
+
+describe('generateTimescaleMigration — rollback ownership (#298)', () => {
+  // Every up statement is idempotent, so on a database that already has an object `up` SKIPS it.
+  // An unconditional down would then destroy something this migration never created.
+  const tradesDs = (): DataSource => stubDataSource([{ target: Trade, tableName: 'trades' }]);
+  const reading = (): DataSource =>
+    stubDataSource([
+      {
+        target: Reading,
+        tableName: 'reading',
+        columns: [
+          { propertyName: 'time', databaseName: 'time' },
+          { propertyName: 'sensor', databaseName: 'sensor' },
+          { propertyName: 'value', databaseName: 'value' },
+        ],
+      },
+    ]);
+  const REMOVES =
+    /remove_(?:retention|columnstore|continuous_aggregate)_policy|DROP MATERIALIZED VIEW/;
+  const timeDim = { column: 'time', kind: 'time' as const };
+
+  it('without the live schema, down removes no policy and drops no aggregate — it says why', () => {
+    const offline = generateTimescaleMigration(reading(), {
+      timestamp: TS,
+      continuousAggregates: [ReadingHourlyRefreshed],
+    });
+    const known = generateTimescaleMigration(reading(), {
+      existing: NOTHING_YET,
+      timestamp: TS,
+      continuousAggregates: [ReadingHourlyRefreshed],
+    });
+    // Same objects either way. With the live schema up ASSERTS each is absent (fails rather than
+    // skips), which is what lets its down remove them; offline it stays idempotent.
+    const relaxed = (sql: string): string =>
+      sql
+        .replace('CREATE MATERIALIZED VIEW "', 'CREATE MATERIALIZED VIEW IF NOT EXISTS "')
+        .replace('if_not_exists => FALSE', 'if_not_exists => TRUE');
+    expect(offline.up).toEqual(known.up.map(relaxed));
+    // (create_hypertable stays idempotent: its down is a notice either way.)
+    const claimed = known.up.filter((sql) => !sql.startsWith('SELECT create_hypertable('));
+    expect(claimed).toHaveLength(2); // the aggregate and its refresh policy
+    expect(claimed.join('\n')).not.toMatch(/IF NOT EXISTS|if_not_exists => TRUE/);
+    expect(offline.ownership).toBe('unproven');
+    expect(known.ownership).toBe('asserted');
+    expect(known.down.some((s) => REMOVES.test(s))).toBe(true);
+    expect(offline.down.filter((s) => REMOVES.test(s))).toEqual([]);
+    expect(offline.down).toHaveLength(known.down.length);
+    expect(offline.down.join('\n')).toContain(
+      'not removing continuous aggregate % — up leaves an existing one in place, so down cannot prove',
+    );
+    expect(offline.down.join('\n')).toContain(
+      'not removing the refresh policy on continuous aggregate %',
+    );
+  });
+
+  it('without the live schema, hypertable policies are left in place too', () => {
+    const offline = generateTimescaleMigration(tradesDs(), { timestamp: TS });
+    expect(offline.down.filter((s) => REMOVES.test(s))).toEqual([]);
+    expect(offline.down).toHaveLength(3);
+    expect(offline.down[0]).toContain(
+      `not removing the retention policy on % — up leaves an existing one in place, so down cannot prove`,
+    );
+    expect(offline.down[1]).toContain(`not removing the columnstore policy on %`);
+    expect(offline.down[0]).toContain(`', 'public.trades'; END`);
+  });
+
+  it('omits, from BOTH directions, every hypertable object that already exists', () => {
+    const gen = generateTimescaleMigration(tradesDs(), {
+      timestamp: TS,
+      existing: {
+        hypertables: [
+          {
+            table: 'public.trades',
+            dimensions: [timeDim],
+            columnstore: { segmentBy: ['symbol'], orderBy: [] },
+            compressionPolicy: { kind: 'compression', after: '7 days' },
+            retentionPolicy: { kind: 'retention', after: '90 days' },
+          },
+        ],
+        continuousAggregates: [],
+      },
+    });
+    expect(gen.up).toEqual([]);
+    expect(gen.down).toEqual([]);
+  });
+
+  it('adds — and on rollback removes — only the policy that is missing', () => {
+    const gen = generateTimescaleMigration(tradesDs(), {
+      timestamp: TS,
+      existing: {
+        hypertables: [
+          {
+            table: 'public.trades',
+            dimensions: [timeDim],
+            // The user's own retention policy: up must not touch it, and down must NOT remove it.
+            retentionPolicy: { kind: 'retention', after: '30 days' },
+          },
+        ],
+        continuousAggregates: [],
+      },
+    });
+    expect(gen.up).toEqual([
+      `ALTER TABLE "public"."trades" SET (timescaledb.enable_columnstore = true, timescaledb.segmentby = '"symbol"', timescaledb.orderby = '"time" DESC');`,
+      `CALL add_columnstore_policy('"public"."trades"', after => INTERVAL '7 days', if_not_exists => FALSE);`,
+    ]);
+    expect(gen.down).toEqual([
+      `CALL remove_columnstore_policy('"public"."trades"', if_exists => TRUE);`,
+    ]);
+  });
+
+  it('re-enables the columnstore when it exists but the policy it declares does not', () => {
+    // compressAfter is set, so the POLICY is the owned object — an enabled columnstore alone does
+    // not make the declaration satisfied.
+    const gen = generateTimescaleMigration(tradesDs(), {
+      timestamp: TS,
+      existing: {
+        hypertables: [
+          {
+            table: 'public.trades',
+            dimensions: [timeDim],
+            columnstore: { segmentBy: ['symbol'], orderBy: [] },
+            retentionPolicy: { kind: 'retention', after: '90 days' },
+          },
+        ],
+        continuousAggregates: [],
+      },
+    });
+    // ONLY the policy: re-asserting ALTER TABLE ... SET would overwrite the live segmentby/orderby,
+    // and down (which never reverts a conversion) would leave it overwritten.
+    expect(gen.up).toEqual([
+      `CALL add_columnstore_policy('"public"."trades"', after => INTERVAL '7 days', if_not_exists => FALSE);`,
+    ]);
+    expect(gen.up.join('\n')).not.toContain('ALTER TABLE');
+    expect(gen.down).toEqual([
+      `CALL remove_columnstore_policy('"public"."trades"', if_exists => TRUE);`,
+    ]);
+  });
+
+  it('adds a declared space dimension an existing hypertable lacks, and nothing it already has', () => {
+    class Spaced {}
+    Hypertable({ chunkInterval: '1 day', spacePartition: { column: 'deviceId', partitions: 4 } })(
+      Spaced,
+    );
+    TimeColumn()(Spaced.prototype, 'ts');
+    HypertablePrimaryKey()(Spaced.prototype, 'ts');
+    HypertablePrimaryKey()(Spaced.prototype, 'deviceId');
+    const ds = stubDataSource([
+      {
+        target: Spaced,
+        tableName: 'spaced',
+        columns: [{ propertyName: 'deviceId', databaseName: 'device_id' }],
+      },
+    ]);
+    const at = (dimensions: SchemaStateIR['hypertables'][number]['dimensions']) =>
+      generateTimescaleMigration(ds, {
+        timestamp: TS,
+        existing: {
+          hypertables: [{ table: 'public.spaced', dimensions }],
+          continuousAggregates: [],
+        },
+      });
+
+    const missing = at([{ column: 'ts', kind: 'time' }]);
+    expect(missing.up.join('\n')).toContain(
+      `SELECT add_dimension('"public"."spaced"', by_hash('device_id', 4), if_not_exists => TRUE);`,
+    );
+    // The conversion's down is a notice: adding a dimension is never reverted.
+    expect(missing.down.filter((s) => REMOVES.test(s))).toEqual([]);
+
+    const present = at([
+      { column: 'ts', kind: 'time' },
+      { column: 'device_id', kind: 'space' },
+    ]);
+    expect(present.up).toEqual([]);
+  });
+
+  it('skips a policy-less columnstore that is already enabled', () => {
+    const ds = stubDataSource([
+      {
+        target: Sensor,
+        tableName: 'sensors',
+        columns: [
+          { propertyName: 'measuredAt', databaseName: 'measured_at' },
+          { propertyName: 'deviceId', databaseName: 'device_id' },
+        ],
+      },
+    ]);
+    const gen = generateTimescaleMigration(ds, {
+      timestamp: TS,
+      existing: {
+        hypertables: [
+          {
+            table: 'public.sensors',
+            dimensions: [{ column: 'measured_at', kind: 'time' }],
+            columnstore: { segmentBy: ['device_id'], orderBy: [] },
+          },
+        ],
+        continuousAggregates: [],
+      },
+    });
+    expect(gen.up).toEqual([]);
+    expect(gen.down).toEqual([]);
+  });
+
+  it('refuses a same-named existing aggregate over a different source instead of adopting it', () => {
+    const elsewhere = (source: string, hierarchical = false): SchemaStateIR => ({
+      hypertables: [{ table: 'public.reading', dimensions: [timeDim] }],
+      continuousAggregates: [
+        {
+          viewName: 'public.reading_hourly_refreshed',
+          source,
+          hierarchical,
+          materializedOnly: false,
+          definition: 'SELECT …',
+        },
+      ],
+    });
+    const gen = (existing: SchemaStateIR) => () =>
+      generateTimescaleMigration(reading(), {
+        timestamp: TS,
+        continuousAggregates: [ReadingHourlyRefreshed],
+        existing,
+      });
+    // Attaching a refresh policy would schedule work on an unrelated aggregate.
+    expect(gen(elsewhere('public.billing_events'))).toThrow(
+      /already exists over public\.billing_events, but @ContinuousAggregate declares it over public\.reading/,
+    );
+    expect(gen(elsewhere('public.reading', true))).toThrow(/already exists over public\.reading/);
+    expect(gen(elsewhere('public.reading'))).not.toThrow();
+  });
+
+  it('never drops a continuous aggregate that already existed — even when it adds its policy', () => {
+    const gen = generateTimescaleMigration(reading(), {
+      timestamp: TS,
+      continuousAggregates: [ReadingHourlyRefreshed],
+      existing: {
+        hypertables: [{ table: 'public.reading', dimensions: [timeDim] }],
+        continuousAggregates: [
+          {
+            viewName: 'public.reading_hourly_refreshed',
+            source: 'public.reading',
+            hierarchical: false,
+            materializedOnly: false,
+            definition: 'SELECT …',
+          },
+        ],
+      },
+    });
+    expect(gen.up).toHaveLength(1);
+    expect(gen.up[0]).toContain(
+      `add_continuous_aggregate_policy('"public"."reading_hourly_refreshed"'`,
+    );
+    expect(gen.down).toEqual([
+      `SELECT remove_continuous_aggregate_policy('"public"."reading_hourly_refreshed"', if_exists => TRUE);`,
+    ]);
+  });
+
+  it('contributes nothing for an aggregate that exists with its refresh policy', () => {
+    const gen = generateTimescaleMigration(reading(), {
+      timestamp: TS,
+      continuousAggregates: [ReadingHourlyRefreshed],
+      existing: {
+        hypertables: [{ table: 'public.reading', dimensions: [timeDim] }],
+        continuousAggregates: [
+          {
+            viewName: 'public.reading_hourly_refreshed',
+            source: 'public.reading',
+            hierarchical: false,
+            materializedOnly: false,
+            definition: 'SELECT …',
+            refresh: { kind: 'refresh', startOffset: '1 mon', endOffset: '01:00:00' },
+          },
+        ],
+      },
+    });
+    expect(gen.up).toEqual([]);
+    expect(gen.down).toEqual([]);
+  });
+
+  it('drops a NEW aggregate on rollback, and only that one', () => {
+    const gen = generateTimescaleMigration(reading(), {
+      timestamp: TS,
+      continuousAggregates: [ReadingHourly, ReadingHourlyRefreshed],
+      existing: {
+        hypertables: [{ table: 'public.reading', dimensions: [timeDim] }],
+        continuousAggregates: [
+          {
+            viewName: 'public.reading_hourly',
+            source: 'public.reading',
+            hierarchical: false,
+            materializedOnly: false,
+            definition: 'SELECT …',
+          },
+        ],
+      },
+    });
+    const drops = gen.down.filter((s) => s.startsWith('DROP MATERIALIZED VIEW'));
+    expect(drops).toEqual([
+      'DROP MATERIALIZED VIEW IF EXISTS "public"."reading_hourly_refreshed";',
+    ]);
+    expect(gen.up.some((s) => s.includes('"public"."reading_hourly" '))).toBe(false);
+  });
+
+  it('matches a schema-qualified entity by its own schema, not public', () => {
+    const ds = stubDataSource([{ target: Event, tableName: 'events', schema: 'metrics' }]);
+    const exists = generateTimescaleMigration(ds, {
+      timestamp: TS,
+      existing: {
+        hypertables: [{ table: 'metrics.events', dimensions: [{ column: 'ts', kind: 'time' }] }],
+        continuousAggregates: [],
+      },
+    });
+    expect(exists.up).toEqual([]);
+    const elsewhere = generateTimescaleMigration(ds, {
+      timestamp: TS,
+      existing: {
+        hypertables: [{ table: 'public.events', dimensions: [{ column: 'ts', kind: 'time' }] }],
+        continuousAggregates: [],
+      },
+    });
+    expect(elsewhere.up).toHaveLength(1);
   });
 });
 
 describe('createTimescaleMigration', () => {
   it('runs each statement in order against a query runner', async () => {
     const ds = stubDataSource([{ target: Trade, tableName: 'trades' }]);
-    const gen = generateTimescaleMigration(ds, { timestamp: TS });
+    const gen = generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: TS });
     const migration = createTimescaleMigration(gen);
 
     const calls: string[] = [];
@@ -474,11 +898,12 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
       },
     ]);
     const gen = generateTimescaleMigration(ds, {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [ReadingHourly],
     });
     expect(gen.up).toContain(
-      'CREATE MATERIALIZED VIEW IF NOT EXISTS "public"."reading_hourly" ' +
+      'CREATE MATERIALIZED VIEW "public"."reading_hourly" ' +
         'WITH (timescaledb.continuous, timescaledb.materialized_only = FALSE) AS ' +
         `SELECT time_bucket(INTERVAL '1 hour', "time") AS "bucket", "sensor", ` +
         'avg("value") AS "avgValue", count(*) AS "samples" ' +
@@ -499,11 +924,12 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
       },
     ]);
     const gen = generateTimescaleMigration(ds, {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [MappedDaily],
     });
     expect(gen.up).toContain(
-      'CREATE MATERIALIZED VIEW IF NOT EXISTS "public"."mapped_daily" ' +
+      'CREATE MATERIALIZED VIEW "public"."mapped_daily" ' +
         'WITH (timescaledb.continuous, timescaledb.materialized_only = TRUE) AS ' +
         `SELECT time_bucket(INTERVAL '1 day', "measured_at") AS "day", ` +
         'sum("reading_val") AS "total" ' +
@@ -514,7 +940,11 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
   it('rejects a non-@ContinuousAggregate class passed as a CAGG', () => {
     const ds = stubDataSource([{ target: Reading, tableName: 'reading' }]);
     expect(() =>
-      generateTimescaleMigration(ds, { timestamp: TS, continuousAggregates: [Plain] }),
+      generateTimescaleMigration(ds, {
+        existing: NOTHING_YET,
+        timestamp: TS,
+        continuousAggregates: [Plain],
+      }),
     ).toThrowError(TimescaleError);
   });
 
@@ -522,7 +952,11 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
     // Reading is not in entityMetadatas here.
     const ds = stubDataSource([{ target: Event, tableName: 'events' }]);
     expect(() =>
-      generateTimescaleMigration(ds, { timestamp: TS, continuousAggregates: [ReadingHourly] }),
+      generateTimescaleMigration(ds, {
+        existing: NOTHING_YET,
+        timestamp: TS,
+        continuousAggregates: [ReadingHourly],
+      }),
     ).toThrowError(TimescaleError);
   });
 
@@ -538,7 +972,11 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
     // not decorated @Hypertable → the NOT_A_HYPERTABLE branch must fire.
     const ds = stubDataSource([{ target: Plain, tableName: 'plain' }]);
     expect(() =>
-      generateTimescaleMigration(ds, { timestamp: TS, continuousAggregates: [CaggOnPlain] }),
+      generateTimescaleMigration(ds, {
+        existing: NOTHING_YET,
+        timestamp: TS,
+        continuousAggregates: [CaggOnPlain],
+      }),
     ).toThrowError(/not a @Hypertable/);
   });
 
@@ -554,6 +992,7 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
       },
     ]);
     const gen = generateTimescaleMigration(ds, {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [MultiByEvent],
     });
@@ -577,11 +1016,12 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
       },
     ]);
     const gen = generateTimescaleMigration(ds, {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [MappedByDevice],
     });
     expect(gen.up).toContain(
-      'CREATE MATERIALIZED VIEW IF NOT EXISTS "public"."mapped_by_device" ' +
+      'CREATE MATERIALIZED VIEW "public"."mapped_by_device" ' +
         'WITH (timescaledb.continuous, timescaledb.materialized_only = FALSE) AS ' +
         `SELECT time_bucket(INTERVAL '1 day', "measured_at") AS "day", "device_id", ` +
         'sum("reading_val") AS "total" ' +
@@ -612,6 +1052,7 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
     ]);
     // Pass in reverse-sorted order; output must still be mapped_daily before reading_hourly.
     const gen = generateTimescaleMigration(ds, {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [ReadingHourly, MappedDaily],
     });
@@ -633,7 +1074,11 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
       },
     ]);
     expect(() =>
-      generateTimescaleMigration(ds, { timestamp: TS, continuousAggregates: [DupCols] }),
+      generateTimescaleMigration(ds, {
+        existing: NOTHING_YET,
+        timestamp: TS,
+        continuousAggregates: [DupCols],
+      }),
     ).toThrowError(/duplicate output column "total"/);
   });
 
@@ -664,11 +1109,12 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
 
   it('emits add_continuous_aggregate_policy after CREATE, and removes it before DROP', () => {
     const gen = generateTimescaleMigration(readingDs(), {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [ReadingHourlyRefreshed],
     });
     const createIdx = gen.up.findIndex((s) =>
-      s.includes('CREATE MATERIALIZED VIEW IF NOT EXISTS "public"."reading_hourly_refreshed"'),
+      s.includes('CREATE MATERIALIZED VIEW "public"."reading_hourly_refreshed"'),
     );
     const addIdx = gen.up.findIndex((s) => s.includes('add_continuous_aggregate_policy'));
     expect(createIdx).toBeGreaterThanOrEqual(0);
@@ -676,7 +1122,7 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
     expect(gen.up[addIdx]).toContain(
       `add_continuous_aggregate_policy('"public"."reading_hourly_refreshed"', ` +
         `start_offset => INTERVAL '1 month', end_offset => INTERVAL '1 hour', ` +
-        `schedule_interval => INTERVAL '30 minutes', if_not_exists => TRUE);`,
+        `schedule_interval => INTERVAL '30 minutes', if_not_exists => FALSE);`,
     );
     // down: remove policy BEFORE dropping the view
     const removeIdx = gen.down.findIndex((s) => s.includes('remove_continuous_aggregate_policy'));
@@ -689,6 +1135,7 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
 
   it('defaults schedule_interval to the bucket width when refresh omits it', () => {
     const gen = generateTimescaleMigration(readingDs(), {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [ReadingHourlyDefaultSchedule],
     });
@@ -699,6 +1146,7 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
 
   it('emits no refresh policy when the CAGG has no refresh option', () => {
     const gen = generateTimescaleMigration(readingDs(), {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [ReadingHourly],
     });
@@ -711,6 +1159,7 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
     // A true reverse drops 'refreshed' first; and within each CAGG the policy is removed
     // BEFORE the view is dropped (a flat reverse would wrongly invert that inner order).
     const gen = generateTimescaleMigration(readingDs(), {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [ReadingHourlyDefaultSchedule, ReadingHourlyRefreshed],
     });
@@ -743,6 +1192,7 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
       },
     ]);
     const gen = generateTimescaleMigration(ds, {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [ReadingHourly],
     });
@@ -756,13 +1206,12 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
 
   it('builds a hierarchical CAGG that selects FROM the child CAGG view', () => {
     const gen = generateTimescaleMigration(readingDs(), {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [ReadingDailyRollup, ReadingHourlyRollup],
     });
     const parent = gen.up.find((s) => s.includes('"public"."reading_daily_rollup"')) ?? '';
-    expect(parent).toContain(
-      'CREATE MATERIALIZED VIEW IF NOT EXISTS "public"."reading_daily_rollup"',
-    );
+    expect(parent).toContain('CREATE MATERIALIZED VIEW "public"."reading_daily_rollup"');
     // buckets on the child's @BucketColumn output, FROM the child's view (not the hypertable)
     expect(parent).toContain(`time_bucket(INTERVAL '1 day', "bucket")`);
     expect(parent).toContain('FROM "public"."reading_hourly_rollup"');
@@ -776,14 +1225,15 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
     // 'reading_daily_rollup' < 'reading_hourly_rollup' alphabetically, so a naive sort would
     // emit the parent first; topological ordering must still create the child (hourly) first.
     const gen = generateTimescaleMigration(readingDs(), {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [ReadingDailyRollup, ReadingHourlyRollup],
     });
     const childCreate = gen.up.findIndex((s) =>
-      s.includes('CREATE MATERIALIZED VIEW IF NOT EXISTS "public"."reading_hourly_rollup"'),
+      s.includes('CREATE MATERIALIZED VIEW "public"."reading_hourly_rollup"'),
     );
     const parentCreate = gen.up.findIndex((s) =>
-      s.includes('CREATE MATERIALIZED VIEW IF NOT EXISTS "public"."reading_daily_rollup"'),
+      s.includes('CREATE MATERIALIZED VIEW "public"."reading_daily_rollup"'),
     );
     expect(childCreate).toBeGreaterThanOrEqual(0);
     expect(childCreate).toBeLessThan(parentCreate);
@@ -796,6 +1246,7 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
   it('resolves a CAGG source not in the set (cross-migration parent) without ordering', () => {
     // Only the parent is passed; its child CAGG already exists from an earlier migration.
     const gen = generateTimescaleMigration(readingDs(), {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [ReadingDailyRollup],
     });
@@ -803,15 +1254,14 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
     expect(parent).toContain('FROM "public"."reading_hourly_rollup"');
     // the child is NOT (re)created in this migration
     expect(
-      gen.up.some((s) =>
-        s.includes('CREATE MATERIALIZED VIEW IF NOT EXISTS "public"."reading_hourly_rollup"'),
-      ),
+      gen.up.some((s) => s.includes('CREATE MATERIALIZED VIEW "public"."reading_hourly_rollup"')),
     ).toBe(false);
   });
 
   it('rejects a circular source dependency between continuous aggregates', () => {
     expect(() =>
       generateTimescaleMigration(readingDs(), {
+        existing: NOTHING_YET,
         timestamp: TS,
         continuousAggregates: [CyclicA, CyclicB],
       }),
@@ -821,11 +1271,12 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
   it('orders an N-level CAGG chain by dependency, not alphabetically', () => {
     // View names sort top < mid < base, the reverse of the base → mid → top dependency.
     const gen = generateTimescaleMigration(readingDs(), {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [ChainTop, ChainMid, ChainBase], // deliberately unsorted
     });
     const up = (v: string): number =>
-      gen.up.findIndex((s) => s.includes(`CREATE MATERIALIZED VIEW IF NOT EXISTS "public"."${v}"`));
+      gen.up.findIndex((s) => s.includes(`CREATE MATERIALIZED VIEW "public"."${v}"`));
     expect(up('zzz_chain_base')).toBeGreaterThanOrEqual(0);
     expect(up('zzz_chain_base')).toBeLessThan(up('mmm_chain_mid')); // base before mid
     expect(up('mmm_chain_mid')).toBeLessThan(up('aaa_chain_top')); // mid before top
@@ -837,11 +1288,12 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
 
   it('dedupes a continuous aggregate passed more than once (no double create, no false cycle)', () => {
     const gen = generateTimescaleMigration(readingDs(), {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [ReadingHourlyRollup, ReadingHourlyRollup],
     });
     const creates = gen.up.filter((s) =>
-      s.includes('CREATE MATERIALIZED VIEW IF NOT EXISTS "public"."reading_hourly_rollup"'),
+      s.includes('CREATE MATERIALIZED VIEW "public"."reading_hourly_rollup"'),
     );
     expect(creates).toHaveLength(1);
   });
@@ -871,6 +1323,7 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
       },
     ]);
     const gen = generateTimescaleMigration(ds, {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [ReadingHourlyRefreshed],
     });
@@ -880,16 +1333,16 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
       `SELECT create_hypertable('"public"."reading"', by_range('time', INTERVAL '1 day'), if_not_exists => TRUE, migrate_data => FALSE);`,
       `SELECT create_hypertable('"public"."trades"', by_range('time', INTERVAL '1 day'), if_not_exists => TRUE, migrate_data => FALSE);`,
       `ALTER TABLE "public"."trades" SET (timescaledb.enable_columnstore = true, timescaledb.segmentby = '"symbol"', timescaledb.orderby = '"time" DESC');`,
-      `CALL add_columnstore_policy('"public"."trades"', after => INTERVAL '7 days', if_not_exists => TRUE);`,
-      `SELECT add_retention_policy('"public"."trades"', drop_after => INTERVAL '90 days', if_not_exists => TRUE);`,
+      `CALL add_columnstore_policy('"public"."trades"', after => INTERVAL '7 days', if_not_exists => FALSE);`,
+      `SELECT add_retention_policy('"public"."trades"', drop_after => INTERVAL '90 days', if_not_exists => FALSE);`,
       // CAGGs after the hypertables: CREATE then add-policy.
-      'CREATE MATERIALIZED VIEW IF NOT EXISTS "public"."reading_hourly_refreshed" ' +
+      'CREATE MATERIALIZED VIEW "public"."reading_hourly_refreshed" ' +
         'WITH (timescaledb.continuous, timescaledb.materialized_only = FALSE) AS ' +
         `SELECT time_bucket(INTERVAL '1 hour', "time") AS "bucket", avg("value") AS "avgValue" ` +
         `FROM "public"."reading" GROUP BY time_bucket(INTERVAL '1 hour', "time") WITH NO DATA;`,
       `SELECT add_continuous_aggregate_policy('"public"."reading_hourly_refreshed"', ` +
         `start_offset => INTERVAL '1 month', end_offset => INTERVAL '1 hour', ` +
-        `schedule_interval => INTERVAL '30 minutes', if_not_exists => TRUE);`,
+        `schedule_interval => INTERVAL '30 minutes', if_not_exists => FALSE);`,
     ]);
 
     // The non-destructive hypertable-down NOTICE, reconstructed independently from the builder's
@@ -954,6 +1407,7 @@ describe('hierarchical CAGG column resolution (audit)', () => {
     // Resolving hierarchical columns by identity emitted "sensorId", a column that does not exist
     // on the child view — `column "sensorId" does not exist`, rolling back the whole migration.
     const gen = generateTimescaleMigration(ds(), {
+      existing: NOTHING_YET,
       timestamp: TS,
       continuousAggregates: [AuditHourly, AuditDaily],
     });

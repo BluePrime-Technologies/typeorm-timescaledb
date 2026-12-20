@@ -580,6 +580,50 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     ).rejects.toThrow(/Strict mode removes nothing/);
   }, 180_000);
 
+  /**
+   * #298 (Codex #10): the rollback filter removed ANY down `CREATE INDEX` holding the auto index's
+   * name. That is only lossless when the index is what create_hypertable() leaves there anyway — a
+   * plain b-tree on the time column alone. Anything else vanished on rollback with no equivalent
+   * left behind, reported as if it were the harmless case.
+   */
+  it('refuses, instead of removing, a rollback index that is not equivalent to the time index', async () => {
+    for (const userIndex of [
+      'CREATE INDEX readings_time_idx ON readings (value)', // other columns
+      'CREATE INDEX readings_time_idx ON readings (time) WHERE value > 0', // partial
+      'CREATE INDEX readings_time_idx ON readings USING brin (time)', // not a b-tree
+      'CREATE INDEX readings_time_idx ON readings (time) INCLUDE (value)', // covering
+      // TypeORM's index metadata drops the expression column, so its rebuilt inverse reads as a
+      // plain `(time)` index; only the catalog shows otherwise.
+      'CREATE INDEX readings_time_idx ON readings (time, (value + 1))', // mixed expression
+      // A non-default operator class: same column, different sort semantics. TypeORM's rebuilt
+      // inverse drops the operator class too.
+      'CREATE OPERATOR CLASS p2_ts_ops FOR TYPE timestamptz USING btree AS ' +
+        'OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, ' +
+        'FUNCTION 1 timestamptz_cmp(timestamptz, timestamptz); ' +
+        'CREATE INDEX readings_time_idx ON readings (time p2_ts_ops)',
+    ]) {
+      const db = await freshDatabase();
+      const plain = await connect(db, [plainReadings()]);
+      await plain.synchronize();
+      await plain.query(userIndex);
+      await expect(
+        generate(await connect(db, [readingEntity()]), { continuousAggregates: [] }),
+        userIndex,
+      ).rejects.toThrow(/not equivalent to the time index create_hypertable\(\) creates/);
+    }
+  }, 300_000);
+
+  it('still removes the inverse of an equivalent DESC time-only b-tree', async () => {
+    const db = await freshDatabase();
+    const plain = await connect(db, [plainReadings()]);
+    await plain.synchronize();
+    await plain.query(
+      'CREATE INDEX readings_time_idx ON readings USING btree (time DESC NULLS LAST)',
+    );
+    const m = await generate(await connect(db, [readingEntity()]), { continuousAggregates: [] });
+    expect(m.filtered.map((f) => f.side)).toEqual(['down']);
+  }, 180_000);
+
   it('is not misled by DDL inside a dollar-quoted or commented default', async () => {
     const db = await freshDatabase();
     const plain = await connect(db, [plainReadings()]);
@@ -742,7 +786,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     await plain.synchronize();
     // TypeORM drops this unknown index in up and recreates it in down; the new exclusion
     // constraint takes readings_time_idx, so create_hypertable() names its index _idx1.
-    await plain.query('CREATE INDEX readings_time_idx1 ON readings (value)');
+    await plain.query('CREATE INDEX readings_time_idx1 ON readings (time)');
     const entities = [
       readingEntity(),
       auditEntity({ kind: 'exclusion', name: 'readings_time_idx' }),
@@ -766,7 +810,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     const db = await freshDatabase();
     const plain = await connect(db, [plainReadings()]);
     await plain.synchronize();
-    await plain.query('CREATE INDEX readings_time_idx1 ON readings (value)');
+    await plain.query('CREATE INDEX readings_time_idx1 ON readings (time)');
     class Clash {}
     ViewEntity({ name: 'readings_time_idx', expression: 'SELECT 1 AS "x"' })(Clash);
     ViewColumn()(Clash.prototype, 'x');
