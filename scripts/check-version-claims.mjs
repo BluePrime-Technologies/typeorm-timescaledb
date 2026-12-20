@@ -157,19 +157,21 @@ const claim = (source, required = false) => ({
  * `<!-- ## What's in 0.9.x -->` or shown inside a Markdown code example is not a claim the page
  * makes, and it must not satisfy (or fail) the gate.
  *
- * HTML is handled CONSERVATIVELY, on purpose. Hidden: comments, and the contents of `<script>` and
- * `<style>` (exact element names, case-insensitive) — a browser never displays either, so a current
- * claim inside one must not PASS. Everything else inside HTML counts as visible, including the
- * contents of `<pre>` and `<code>`. Tracking which other elements hide what (custom elements like
- * `<code-sample>`, nesting across Markdown containers, `<pre>` split by blank lines into separate
- * HTML blocks) kept producing edge cases in both directions, and for a release gate the directions
- * are not equal: a false FAIL costs the author a rewording or a switch to a Markdown code fence; a
- * false PASS ships a stale claim. So a stale version inside HTML `<pre>`/`<code>` fails the gate, by
- * design — put code examples in Markdown fences or code spans, which ARE hidden. (A current claim
- * inside HTML `<pre>` does satisfy the gate: a browser displays that text.) Script/style hiding works
- * per HTML block: one split by a blank line inside a `<div>` hides only up to that line, so keep
- * such blocks contiguous. Tags are stripped with a quote-aware pattern, so attribute values
- * (`title="a > b"`) never leak into the visible text.
+ * HTML is handled CONSERVATIVELY, on purpose: only comments are hidden, and every other piece of
+ * text inside HTML counts as visible — including the contents of `<pre>` and `<code>`. Tracking which
+ * HTML element hides what (custom elements like `<code-sample>`, nesting across Markdown containers,
+ * `<pre>` split by blank lines into separate HTML blocks, end tags inside emphasis) kept producing
+ * edge cases in both directions. For a release gate the two directions are not equal: a false FAIL
+ * costs the author a rewording or a switch to a Markdown code fence; a false PASS ships a stale
+ * claim. So a stale version inside HTML code fails the gate, by design — put code examples in
+ * Markdown fences or code spans, which ARE hidden. (A current claim inside HTML `<pre>` does satisfy
+ * the gate: a browser displays that text.) Tags are stripped with a quote-aware pattern, so
+ * attribute values (`title="a > b"`) never leak into the visible text.
+ *
+ * `<script>` and `<style>` are the one place HTML text is never displayed, so they would be a channel
+ * for a hidden claim either way. Rather than model them, {@link checkVersionClaims} REFUSES any
+ * checked Markdown page whose raw text contains `<script` or `<style` anywhere (any case, escaped or
+ * inside code included): these pages have no legitimate need for either.
  *
  * Block and inline structure come from a real CommonMark parser (`marked`). A hand-rolled scanner
  * kept leaking edge cases — code spans across list items, indented code on a list marker line,
@@ -224,20 +226,29 @@ function renderBlocks(tokens) {
 
 const prefixed = (prefix, lines) => lines.map((l) => prefix + l);
 
-/**
- * Inline tokens back to their source text, minus code spans; inline HTML reduced to its text. One
- * HTML scanner state is shared across the paragraph, because an inline `<script>` arrives as its own
- * token with the contents in the tokens after it. Only marked's real `html` tokens feed the scanner,
- * so escaped Markdown (`\<script>`) or entity text (`&lt;script&gt;`) can never start suppression.
- */
-function renderInline(tokens, state = newHtmlState()) {
-  return tokens.map((t) => inlineVisible(t, state)).join('');
+/** Inline tokens back to their source text, minus code spans; inline HTML reduced to its text. */
+function renderInline(tokens) {
+  return tokens.map(inlineVisible).join('');
 }
 
-function inlineVisible(t, state) {
-  if (t.type === 'html') return scanHtml(t.raw, state);
-  if (state.hidden !== undefined) return ''; // inside an inline <script>/<style>
+/**
+ * One HTML tag, attributes included. Quote-aware: a `>` inside a quoted attribute value does not end
+ * the tag, so attribute text never reaches the visible output.
+ */
+const HTML_TAG =
+  /<\/?[A-Za-z][\w:.-]*(?:\s+[^\s"'>\/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/g;
+
+/**
+ * The text an HTML fragment shows, conservatively: comments removed (an unclosed one runs to the end
+ * of the fragment), tags stripped, EVERYTHING else kept — see {@link visibleMarkdown}.
+ */
+export function htmlVisible(html) {
+  return html.replace(/<!--[\s\S]*?(?:-->|$)/g, '').replace(HTML_TAG, '');
+}
+
+function inlineVisible(t) {
   if (t.type === 'codespan') return '';
+  if (t.type === 'html') return htmlVisible(t.raw);
   if (!Array.isArray(t.tokens) || t.tokens.length === 0) return t.raw;
   // A container (strong, em, link, del): keep its own delimiters from `raw`, replace each child's
   // span of `raw` by that child's visible text.
@@ -245,87 +256,22 @@ function inlineVisible(t, state) {
   let cursor = 0;
   for (const child of t.tokens) {
     const at = t.raw.indexOf(child.raw, cursor);
-    if (at === -1) return renderInline(t.tokens, state); // raw not reconstructible: children alone
-    const between = t.raw.slice(cursor, at);
-    out += (state.hidden === undefined ? between : '') + inlineVisible(child, state);
+    if (at === -1) return renderInline(t.tokens); // raw not reconstructible: children alone
+    out += t.raw.slice(cursor, at) + inlineVisible(child);
     cursor = at + child.raw.length;
   }
-  return out + (state.hidden === undefined ? t.raw.slice(cursor) : '');
-}
-
-const newHtmlState = () => ({ hidden: undefined });
-
-/** Elements whose contents a browser never displays. */
-const NEVER_DISPLAYED = new Set(['script', 'style']);
-
-/**
- * The text an HTML fragment shows, conservatively — see {@link visibleMarkdown}. A fresh state per
- * call, so an unclosed `<script>`/`<style>`/comment runs to the end of this fragment only.
- */
-export function htmlVisible(html) {
-  return scanHtml(html, newHtmlState());
+  return out + t.raw.slice(cursor);
 }
 
 /**
- * Left-to-right HTML scan. In text: a comment is dropped (unclosed: to the end); a tag — recognised
- * only at a `<` followed by a letter or `/` — is consumed whole with `'`/`"` quote tracking, so a `>`
- * or a `<script>` inside an attribute value is just part of that attribute; an opening `<script>` or
- * `<style>` (exact name) switches to hidden. Hidden: everything up to the matching `</script>` /
- * `</style>` end tag (raw-text rule: quotes do not matter there) is dropped. Everything else is kept.
- * `state.hidden` persists across calls that share the state object.
+ * 1-based line numbers of every line whose raw text contains `<script` or `<style` (any case,
+ * any position — escaped, in code, or in an attribute alike). See {@link visibleMarkdown}.
  */
-function scanHtml(html, state) {
-  let out = '';
-  let i = 0;
-  while (i < html.length) {
-    if (state.hidden !== undefined) {
-      const close = new RegExp(`</${state.hidden}(?=[\\s/>])`, 'i').exec(html.slice(i));
-      if (close === null) return out; // unclosed: hidden to the end of this fragment
-      i = skipTag(html, i + close.index).end;
-      state.hidden = undefined;
-      continue;
-    }
-    if (html.startsWith('<!--', i)) {
-      const end = html.indexOf('-->', i + 4);
-      if (end === -1) return out;
-      i = end + 3;
-      continue;
-    }
-    if (html[i] === '<' && /[A-Za-z/]/.test(html[i + 1] ?? '')) {
-      const tag = skipTag(html, i);
-      if (tag.name !== undefined) {
-        if (!tag.closing && NEVER_DISPLAYED.has(tag.name)) state.hidden = tag.name;
-        i = tag.end;
-        continue;
-      }
-    }
-    out += html[i];
-    i += 1;
-  }
-  return out;
-}
-
-/**
- * The tag starting at `html[start] === '<'`: its lower-case name (undefined if `<` does not start a
- * tag), whether it is a closing tag, and the index just past it. Quote-aware: `>` inside `'…'` or
- * `"…"` does not end the tag. An unterminated tag runs to the end of the fragment.
- */
-function skipTag(html, start) {
-  const m = /^<(\/?)([A-Za-z][\w:.-]*)/.exec(html.slice(start, start + 256));
-  if (m === null) return { name: undefined, closing: false, end: start + 1 };
-  let i = start + m[0].length;
-  let quote;
-  for (; i < html.length; i++) {
-    const ch = html[i];
-    if (quote !== undefined) {
-      if (ch === quote) quote = undefined;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '>') {
-      return { name: m[2].toLowerCase(), closing: m[1] === '/', end: i + 1 };
-    }
-  }
-  return { name: m[2].toLowerCase(), closing: m[1] === '/', end: html.length };
+export function scriptOrStyleLines(text) {
+  return text
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .flatMap((line, i) => (/<(?:script|style)/i.test(line) ? [i + 1] : []));
 }
 
 /**
@@ -397,6 +343,17 @@ export function checkVersionClaims({ version, read, surfaces = surfacesFor(versi
     }
 
     const visible = surface.file.endsWith('.md') ? visibleMarkdown(text) : text;
+
+    if (surface.file.endsWith('.md')) {
+      const refused = scriptOrStyleLines(text);
+      if (refused.length > 0) {
+        failures.push(
+          `${surface.file}:${refused.join(',')}: contains <script or <style — refused. A version-claim ` +
+            'page must not embed either: their text is never displayed, so it could hide or fake a ' +
+            'release claim. Remove it from this page.',
+        );
+      }
+    }
 
     for (const { pattern, required } of surface.claims ?? []) {
       const named = [...visible.matchAll(pattern)].map((m) => m.groups.line);

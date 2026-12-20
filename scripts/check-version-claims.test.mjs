@@ -370,52 +370,42 @@ describe('checkVersionClaims', () => {
     expect(overview(`\`\`\`\n${X}\n\`\`\`\n\n${ok}`)).toEqual([]);
   });
 
-  it('<script> and <style> contents are never displayed, so never a claim', () => {
+  it('refuses any page containing <script or <style, wherever it appears', () => {
     const overview = (body) => run('0.9.0', pages('0.9.0', { 'docs/overview.md': body }));
-    const missing = 'docs/overview.md: makes no current-line claim for 0.9.x';
-    const stale = 'docs/overview.md: presents another line as current';
     const ok = 'current release line (0.9.x)\n';
     const C = 'current release line (0.9.x)';
     const X = 'current release line (0.8.x)';
-    // Fourth round: a current claim only inside script/style must not satisfy the gate.
-    for (const hidden of [
-      `<script>var s = "${C}";</script>`,
-      `<style>/* ${C} */</style>`,
-      `<SCRIPT type="a>b">${C}</SCRIPT>`,
-      `Text <script>${C}</script> end`,
-      `**a <style>${C}</style> b**`,
-      `<div>\n<script>\n${C}\n</script>\n</div>`,
-      `<div><style>${C}`, // unclosed: hidden to the end of its HTML block
-    ]) {
-      expect(has(overview(`${hidden}\n`), missing), hidden).toBe(true);
+    const refused = (f, line) =>
+      f.some((m) => m.startsWith(`docs/overview.md:${line}: contains <script or <style — refused`));
+    const cases = [
+      // Earlier rounds' hidden-claim inputs, and Codex's sixth-round inputs.
+      [`<script>var s = "${C}";</script>\n`, 1],
+      [`<style>/* ${C} */</style>\n`, 1],
+      [`${ok}\nText <script>*a</script>b* ${X}\n`, 3],
+      [`${ok}\n<div><scripté-x>${X}</scripté-x></div>\n`, 3],
+      [`<div title="<script>">${X}</div>\n\n${ok}`, 1],
+      // Escaped, entity-free, in code, uppercase: all refused — no hidden channel at all.
+      [`${ok}\nText \\<script> ${X}\n`, 3],
+      [`${ok}\nUse \`<style>\` for that.\n`, 3],
+      [`${ok}\n\`\`\`html\n<Script src="x"></Script>\n\`\`\`\n`, 4],
+      [`${ok}\n<STYLE>p{}</STYLE>\n`, 3],
+    ];
+    for (const [body, line] of cases) {
+      expect(refused(overview(body), line), body).toBe(true);
     }
-    // …and a stale claim inside them is not one either.
-    expect(overview(`<script>var s = "${X}";</script>\n\n${ok}`)).toEqual([]);
-    expect(overview(`<style>/* ${X} */</style>\n\n${ok}`)).toEqual([]);
-    // Exact element names: <scripts> and <style-x> are other elements, their text is visible.
-    expect(overview(`<scripts>${C}</scripts>\n`)).toEqual([]);
-    expect(overview(`<style-x>${C}</style-x>\n`)).toEqual([]);
-    expect(has(overview(`<scripts>${X}</scripts>\n\n${ok}`), stale)).toBe(true);
-  });
-
-  it('script/style suppression starts only at a real HTML tag (fifth round)', () => {
-    const overview = (body) => run('0.9.0', pages('0.9.0', { 'docs/overview.md': body }));
-    const stale = 'docs/overview.md: presents another line as current';
-    const missing = 'docs/overview.md: makes no current-line claim for 0.9.x';
-    const ok = 'current release line (0.9.x)\n';
-    const C = 'current release line (0.9.x)';
-    const X = 'current release line (0.8.x)';
-    // Inside a quoted attribute value, `<script>`/`<style>` is attribute text, not a tag.
-    expect(has(overview(`<div title="<script>">${X}</div>\n\n${ok}`), stale)).toBe(true);
-    expect(has(overview(`Text <a href="x<style>">${X}</a>\n\n${ok}`), stale)).toBe(true);
-    // Escaped Markdown and entity text are prose, never HTML.
-    expect(has(overview(`${ok}\nText \\<script> ${X}\n`), stale)).toBe(true);
-    expect(has(overview(`${ok}\nText &lt;script&gt; ${X}\n`), stale)).toBe(true);
-    // A real inline <script> token still hides what follows up to its end tag.
-    expect(has(overview(`Text <script>${C}</script> end\n`), missing)).toBe(true);
-    expect(overview(`Text <script>${X}</script> end\n\n${ok}`)).toEqual([]);
-    // Raw-text rule: inside a script, only the real end tag closes it.
-    expect(has(overview(`<script>\nvar t = "</scriptx>"; ${C}\n</script>\n`), missing)).toBe(true);
+    // Every offending line is named.
+    const f = overview(`<style>\n${ok}<script>\n`);
+    expect(f.some((m) => m.startsWith('docs/overview.md:1,3: contains <script or <style'))).toBe(
+      true,
+    );
+    // Entity text is not the tag, and neither is prose about scripts.
+    expect(overview(`${ok}\nText &lt;script&gt; and a script tag.\n`)).toEqual([]);
+    // Other pages are checked too.
+    const r = run(
+      '0.9.0',
+      pages('0.9.0', { 'README.md': "## What's in 0.9.x\n<style></style>\n" }),
+    );
+    expect(r.some((m) => m.startsWith('README.md:2: contains <script or <style'))).toBe(true);
   });
 
   it('keeps Markdown syntax the claim patterns match: strong markers and linked headings', () => {
