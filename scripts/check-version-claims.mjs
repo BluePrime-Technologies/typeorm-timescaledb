@@ -225,45 +225,19 @@ function renderBlocks(tokens) {
 const prefixed = (prefix, lines) => lines.map((l) => prefix + l);
 
 /**
- * Inline tokens back to their source text, minus code spans; inline HTML reduced to its text.
- * `<script>`/`<style>` tags arrive as separate inline tokens around their contents, so they are kept
- * raw by {@link inlineVisible} and their contents dropped here, over the joined inline text.
+ * Inline tokens back to their source text, minus code spans; inline HTML reduced to its text. One
+ * HTML scanner state is shared across the paragraph, because an inline `<script>` arrives as its own
+ * token with the contents in the tokens after it. Only marked's real `html` tokens feed the scanner,
+ * so escaped Markdown (`\<script>`) or entity text (`&lt;script&gt;`) can never start suppression.
  */
-function renderInline(tokens) {
-  return dropScriptStyle(tokens.map(inlineVisible).join('')).replace(SCRIPT_STYLE_CLOSER, '');
+function renderInline(tokens, state = newHtmlState()) {
+  return tokens.map((t) => inlineVisible(t, state)).join('');
 }
 
-/**
- * One HTML tag, attributes included. Quote-aware: a `>` inside a quoted attribute value does not end
- * the tag, so attribute text never reaches the visible output.
- */
-const HTML_TAG =
-  /<\/?[A-Za-z][\w:.-]*(?:\s+[^\s"'>\/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/g;
-
-/**
- * The text an HTML fragment shows, conservatively: comments removed (an unclosed one runs to the end
- * of the fragment), tags stripped, EVERYTHING else kept — see {@link visibleMarkdown}.
- */
-export function htmlVisible(html) {
-  return dropScriptStyle(html.replace(/<!--[\s\S]*?(?:-->|$)/g, '')).replace(HTML_TAG, '');
-}
-
-/**
- * `<script>`/`<style>` elements, contents included — never displayed, so never a claim. Exact
- * element name (`<scripts>`, `<style-x>` are other elements), case-insensitive, quote-aware opening
- * tag; an unclosed one runs to the end of the fragment.
- */
-const SCRIPT_STYLE =
-  /<(script|style)(?=[\s\/>])(?:"[^"]*"|'[^']*'|[^'">])*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
-const SCRIPT_STYLE_CLOSER = /<\/(?:script|style)\s*>/gi;
-const dropScriptStyle = (html) => html.replace(SCRIPT_STYLE, '');
-
-function inlineVisible(t) {
+function inlineVisible(t, state) {
+  if (t.type === 'html') return scanHtml(t.raw, state);
+  if (state.hidden !== undefined) return ''; // inside an inline <script>/<style>
   if (t.type === 'codespan') return '';
-  if (t.type === 'html') {
-    // Keep script/style tags raw: renderInline drops them with the contents between them.
-    return /^<\/?(?:script|style)(?=[\s\/>])/i.test(t.raw) ? t.raw : htmlVisible(t.raw);
-  }
   if (!Array.isArray(t.tokens) || t.tokens.length === 0) return t.raw;
   // A container (strong, em, link, del): keep its own delimiters from `raw`, replace each child's
   // span of `raw` by that child's visible text.
@@ -271,11 +245,87 @@ function inlineVisible(t) {
   let cursor = 0;
   for (const child of t.tokens) {
     const at = t.raw.indexOf(child.raw, cursor);
-    if (at === -1) return renderInline(t.tokens); // raw not reconstructible: children alone
-    out += t.raw.slice(cursor, at) + inlineVisible(child);
+    if (at === -1) return renderInline(t.tokens, state); // raw not reconstructible: children alone
+    const between = t.raw.slice(cursor, at);
+    out += (state.hidden === undefined ? between : '') + inlineVisible(child, state);
     cursor = at + child.raw.length;
   }
-  return out + t.raw.slice(cursor);
+  return out + (state.hidden === undefined ? t.raw.slice(cursor) : '');
+}
+
+const newHtmlState = () => ({ hidden: undefined });
+
+/** Elements whose contents a browser never displays. */
+const NEVER_DISPLAYED = new Set(['script', 'style']);
+
+/**
+ * The text an HTML fragment shows, conservatively — see {@link visibleMarkdown}. A fresh state per
+ * call, so an unclosed `<script>`/`<style>`/comment runs to the end of this fragment only.
+ */
+export function htmlVisible(html) {
+  return scanHtml(html, newHtmlState());
+}
+
+/**
+ * Left-to-right HTML scan. In text: a comment is dropped (unclosed: to the end); a tag — recognised
+ * only at a `<` followed by a letter or `/` — is consumed whole with `'`/`"` quote tracking, so a `>`
+ * or a `<script>` inside an attribute value is just part of that attribute; an opening `<script>` or
+ * `<style>` (exact name) switches to hidden. Hidden: everything up to the matching `</script>` /
+ * `</style>` end tag (raw-text rule: quotes do not matter there) is dropped. Everything else is kept.
+ * `state.hidden` persists across calls that share the state object.
+ */
+function scanHtml(html, state) {
+  let out = '';
+  let i = 0;
+  while (i < html.length) {
+    if (state.hidden !== undefined) {
+      const close = new RegExp(`</${state.hidden}(?=[\\s/>])`, 'i').exec(html.slice(i));
+      if (close === null) return out; // unclosed: hidden to the end of this fragment
+      i = skipTag(html, i + close.index).end;
+      state.hidden = undefined;
+      continue;
+    }
+    if (html.startsWith('<!--', i)) {
+      const end = html.indexOf('-->', i + 4);
+      if (end === -1) return out;
+      i = end + 3;
+      continue;
+    }
+    if (html[i] === '<' && /[A-Za-z/]/.test(html[i + 1] ?? '')) {
+      const tag = skipTag(html, i);
+      if (tag.name !== undefined) {
+        if (!tag.closing && NEVER_DISPLAYED.has(tag.name)) state.hidden = tag.name;
+        i = tag.end;
+        continue;
+      }
+    }
+    out += html[i];
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * The tag starting at `html[start] === '<'`: its lower-case name (undefined if `<` does not start a
+ * tag), whether it is a closing tag, and the index just past it. Quote-aware: `>` inside `'…'` or
+ * `"…"` does not end the tag. An unterminated tag runs to the end of the fragment.
+ */
+function skipTag(html, start) {
+  const m = /^<(\/?)([A-Za-z][\w:.-]*)/.exec(html.slice(start, start + 256));
+  if (m === null) return { name: undefined, closing: false, end: start + 1 };
+  let i = start + m[0].length;
+  let quote;
+  for (; i < html.length; i++) {
+    const ch = html[i];
+    if (quote !== undefined) {
+      if (ch === quote) quote = undefined;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      return { name: m[2].toLowerCase(), closing: m[1] === '/', end: i + 1 };
+    }
+  }
+  return { name: m[2].toLowerCase(), closing: m[1] === '/', end: html.length };
 }
 
 /**

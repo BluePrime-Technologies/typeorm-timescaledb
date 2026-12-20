@@ -398,6 +398,26 @@ describe('checkVersionClaims', () => {
     expect(has(overview(`<scripts>${X}</scripts>\n\n${ok}`), stale)).toBe(true);
   });
 
+  it('script/style suppression starts only at a real HTML tag (fifth round)', () => {
+    const overview = (body) => run('0.9.0', pages('0.9.0', { 'docs/overview.md': body }));
+    const stale = 'docs/overview.md: presents another line as current';
+    const missing = 'docs/overview.md: makes no current-line claim for 0.9.x';
+    const ok = 'current release line (0.9.x)\n';
+    const C = 'current release line (0.9.x)';
+    const X = 'current release line (0.8.x)';
+    // Inside a quoted attribute value, `<script>`/`<style>` is attribute text, not a tag.
+    expect(has(overview(`<div title="<script>">${X}</div>\n\n${ok}`), stale)).toBe(true);
+    expect(has(overview(`Text <a href="x<style>">${X}</a>\n\n${ok}`), stale)).toBe(true);
+    // Escaped Markdown and entity text are prose, never HTML.
+    expect(has(overview(`${ok}\nText \\<script> ${X}\n`), stale)).toBe(true);
+    expect(has(overview(`${ok}\nText &lt;script&gt; ${X}\n`), stale)).toBe(true);
+    // A real inline <script> token still hides what follows up to its end tag.
+    expect(has(overview(`Text <script>${C}</script> end\n`), missing)).toBe(true);
+    expect(overview(`Text <script>${X}</script> end\n\n${ok}`)).toEqual([]);
+    // Raw-text rule: inside a script, only the real end tag closes it.
+    expect(has(overview(`<script>\nvar t = "</scriptx>"; ${C}\n</script>\n`), missing)).toBe(true);
+  });
+
   it('keeps Markdown syntax the claim patterns match: strong markers and linked headings', () => {
     const readme = (body) => run('0.9.0', pages('0.9.0', { 'README.md': body }));
     expect(readme("## What's in 0.9.x\n\n**Works today (0.9.x)** — x\n")).toEqual([]);
