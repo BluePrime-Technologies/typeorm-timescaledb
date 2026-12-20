@@ -145,6 +145,7 @@ export type {
   GeneratedMigration,
   GenerateMigrationOptions,
   PlanMigrationOptions,
+  MigrationOwnership,
 } from './migrations/index.js';
 export { TimescaleSchemaBuilder } from './migrations/index.js';
 // One migration for TypeORM's base DDL plus the TimescaleDB layer (M4.5, #235).

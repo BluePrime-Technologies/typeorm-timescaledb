@@ -43,7 +43,7 @@ describe('nodeFileWriter.create — failure after creation (#292)', () => {
     const path = join(dir, 'partial.sql');
     failWrite.on = true;
     try {
-      expect(() => nodeFileWriter.create?.(path, 'CREATE TABLE x ()')).toThrow(/ENOSPC/);
+      expect(() => nodeFileWriter.create(path, 'CREATE TABLE x ()')).toThrow(/ENOSPC/);
     } finally {
       failWrite.on = false;
     }
@@ -55,7 +55,7 @@ describe('nodeFileWriter.create — failure after creation (#292)', () => {
     writeFileSync(path, 'THEIRS');
     failWrite.on = true;
     try {
-      expect(() => nodeFileWriter.create?.(path, 'MINE')).toThrow(/EEXIST/);
+      expect(() => nodeFileWriter.create(path, 'MINE')).toThrow(/EEXIST/);
     } finally {
       failWrite.on = false;
     }
@@ -65,7 +65,7 @@ describe('nodeFileWriter.create — failure after creation (#292)', () => {
   it('writes the full content when nothing fails', () => {
     const path = join(dir, 'ok.sql');
     const content = 'SELECT 1;\n'.repeat(10_000);
-    nodeFileWriter.create?.(path, content);
+    nodeFileWriter.create(path, content);
     expect(readFileSync(path, 'utf8')).toBe(content);
   });
 
@@ -81,7 +81,7 @@ describe('nodeFileWriter.create — failure after creation (#292)', () => {
   it('removes the file when the write succeeds but close fails', () => {
     const path = join(dir, 'close-fails.sql');
     withFailures([failClose], () => {
-      expect(() => nodeFileWriter.create?.(path, 'SELECT 1;')).toThrow(/EIO/);
+      expect(() => nodeFileWriter.create(path, 'SELECT 1;')).toThrow(/EIO/);
     });
     expect(existsSync(path)).toBe(false);
   });
@@ -89,7 +89,7 @@ describe('nodeFileWriter.create — failure after creation (#292)', () => {
   it('reports the WRITE error, not the close error, when both fail, and still removes the file', () => {
     const path = join(dir, 'both-fail.sql');
     withFailures([failWrite, failClose], () => {
-      expect(() => nodeFileWriter.create?.(path, 'SELECT 1;')).toThrow(/ENOSPC/);
+      expect(() => nodeFileWriter.create(path, 'SELECT 1;')).toThrow(/ENOSPC/);
     });
     expect(existsSync(path)).toBe(false);
   });
@@ -99,7 +99,7 @@ describe('nodeFileWriter.create — failure after creation (#292)', () => {
     let thrown: unknown;
     withFailures([failWrite, failUnlink], () => {
       try {
-        nodeFileWriter.create?.(path, 'SELECT 1;');
+        nodeFileWriter.create(path, 'SELECT 1;');
       } catch (error) {
         thrown = error;
       }

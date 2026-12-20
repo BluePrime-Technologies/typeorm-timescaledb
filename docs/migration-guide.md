@@ -63,13 +63,33 @@ npx tsx node_modules/typeorm-timescaledb/dist/cli/main.js generate -d src/data-s
 ```
 
 `generate` derives an **additive / desired-state** migration from your
-`@Hypertable` entities: the full hypertable setup, written idempotently
-(`if_not_exists`). Pass `--output sql` to emit a reviewable raw `.sql` file
-instead of a TypeORM migration class (default `ts`):
+`@Hypertable` entities. It reads the database first and writes only what is
+missing: the hypertable conversion (idempotent, `if_not_exists`), and each
+policy and continuous aggregate created only after asserting it is still
+absent, so the migration's `down()` undoes exactly what its `up()` creates (see
+[Revert](#revert)). Pass `--output sql` to emit reviewable raw SQL instead of a
+TypeORM migration class (default `ts`):
 
 ```sh
 npx typeorm-timescaledb generate -d src/data-source.ts -o src/migrations --output sql
 ```
+
+That writes two files: `{timestamp}-{name}.sql` (up) and
+`{timestamp}-{name}.sql.down` (rollback). One direction per file, because psql
+or a plain SQL runner would execute a `-- Down` section straight after the up
+one; and the rollback does not end in `.sql`, so a `migrations/*.sql` deploy
+loop never picks it up — run it explicitly when you mean to roll back. Each file
+is wrapped in `BEGIN`/`COMMIT`; run both with `ON_ERROR_STOP`, because without
+it psql exits 0 even when a statement failed and the transaction rolled back:
+
+```sh
+psql -v ON_ERROR_STOP=1 -f src/migrations/1700000000000-Timescale.sql       # up
+psql -v ON_ERROR_STOP=1 -f src/migrations/1700000000000-Timescale.sql.down  # rollback
+```
+
+`generate` and
+`pull` never overwrite an existing migration file: pick another `-n/--name`, or
+remove the leftover.
 
 ### TypeORM's tables and the TimescaleDB layer in one migration
 
@@ -116,8 +136,34 @@ npx tsx node_modules/typeorm-timescaledb/dist/cli/main.js run -d src/data-source
 npx typeorm-timescaledb revert -d dist/data-source.js
 ```
 
-The TimescaleDB layer's `down()` is intentionally non-destructive: it never
-drops data or undoes a hypertable conversion.
+The TimescaleDB layer's `down()` never undoes a hypertable or columnstore
+conversion, so the rows in your hypertables survive a revert. It removes only
+the policies and continuous aggregates its own `up()` created:
+
+- `generate` reads the database first. Anything that already exists is left out
+  of both directions, and `up()` creates the rest only after asserting each is
+  still absent: if an aggregate or policy appears between generating and
+  running (another environment, a concurrent deploy, an unrelated view with the
+  same name), `up()` fails rather than skips it. So reverting a migration that
+  added a second aggregate never drops the first.
+- A migration built with `generateTimescaleMigration()` without `existing`
+  keeps an idempotent `up()` that skips what exists, so its `down()` cannot
+  prove ownership: it removes no policy and drops no aggregate, and raises a
+  `NOTICE` saying why instead. A `pull` migration's `down()` likewise removes no
+  policy (its policy statements stay idempotent) and, as before, never drops a
+  reproduced aggregate.
+
+Dropping an aggregate the migration did create discards its materialized rows,
+including any whose source chunks a retention policy has dropped since; those
+cannot be recomputed.
+
+Ownership is proven when `up()` runs; `down()` then finds those objects by name,
+as every TypeORM migration's `down()` does. If someone drops an aggregate or
+policy this migration created and puts a different one under the same name
+before you revert, the revert removes the replacement. Revert only against the
+schema the migration left behind. `generate` also refuses an existing hypertable
+partitioned on a different time column than the entity declares, since its
+policies would expire or compress chunks by the wrong timestamp.
 
 That guarantee does **not** extend to TypeORM's half of a `generate --with-typeorm`
 migration. Its `down()` keeps TypeORM's own inverses, so reverting a migration
@@ -342,6 +388,9 @@ assume a check exists that does not. This is the first tranche, not a finished s
 npx typeorm-timescaledb mix        # preview both halves
 ```
 
+A preview writes no file, so `-o`/`-n`/`--output` are refused unless you pass
+`--apply` (which also writes the pulled migration).
+
 Adopting this library on a database you did not model means answering two questions together:
 _what is in my database that my entities do not describe?_ and _what do my entities declare that my
 database lacks?_ `mix` answers both in one run — it **pulls first**, then shows the push plan.
@@ -449,7 +498,7 @@ export class AddRetention1700000000000 implements MigrationInterface {
   });
 
   up = (qr: QueryRunner) => this.schema.up(qr);
-  down = (qr: QueryRunner) => this.schema.down(qr); // reversible, never destructive
+  down = (qr: QueryRunner) => this.schema.down(qr); // removes the policy up added
 }
 ```
 

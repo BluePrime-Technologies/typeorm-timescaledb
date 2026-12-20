@@ -40,9 +40,6 @@ function harness(
   const seen: ComposeOptions[] = [];
   const writer: FileWriter = {
     mkdirp: (d) => dirs.push(d),
-    write: () => {
-      throw new Error('write() must not be used when create() exists');
-    },
     create: (p, c) => {
       if (files.has(p)) throw new Error(`EEXIST: ${p}`);
       if (p === failOn) throw new Error(`ENOSPC: ${p}`);
@@ -347,14 +344,14 @@ describe('nodeFileWriter — exclusive create (#292)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'tsdb-writer-'));
     try {
       const path = join(dir, 'm.sql');
-      expect(nodeFileWriter.exists?.(path)).toBe(false);
-      nodeFileWriter.create?.(path, 'NEW');
+      expect(nodeFileWriter.exists(path)).toBe(false);
+      nodeFileWriter.create(path, 'NEW');
       expect(readFileSync(path, 'utf8')).toBe('NEW');
       writeFileSync(path, 'KEEP');
-      expect(() => nodeFileWriter.create?.(path, 'CLOBBER')).toThrow(/EEXIST/);
+      expect(() => nodeFileWriter.create(path, 'CLOBBER')).toThrow(/EEXIST/);
       expect(readFileSync(path, 'utf8')).toBe('KEEP');
-      nodeFileWriter.remove?.(path);
-      expect(nodeFileWriter.exists?.(path)).toBe(false);
+      nodeFileWriter.remove(path);
+      expect(nodeFileWriter.exists(path)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

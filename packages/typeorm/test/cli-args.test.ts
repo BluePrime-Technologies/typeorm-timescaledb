@@ -82,8 +82,33 @@ describe('parseArgs — file-output flags are refused on verbs that write no fil
     expect(() => parseArgs(['check', '-d', 'ds.ts', flag, value])).toThrow(CliError);
   });
 
-  it.each(['generate', 'pull', 'mix'])('still accepts them on %s', (verb) => {
-    expect(() => parseArgs([verb, '-d', 'ds.ts', '-o', 'out', '-n', 'N'])).not.toThrow();
+  it.each([['generate'], ['pull'], ['mix', '--apply']])(
+    'still accepts them, and keeps their values, on %s',
+    (...verb) => {
+      // Asserting only "does not throw" would pass a regression that accepted the flags and then
+      // dropped their values — losing -o writes the migration to the default directory.
+      expect(
+        parseArgs([...verb, '-d', 'ds.ts', '-o', 'out', '-n', 'N', '--output', 'sql']),
+      ).toMatchObject({ outDir: 'out', name: 'N', output: 'sql' });
+    },
+  );
+
+  it.each([
+    ['-o', 'out'],
+    ['--outDir', 'out'],
+    ['-n', 'N'],
+    ['--name', 'N'],
+    ['--output', 'sql'],
+  ])('refuses %s on a mix PREVIEW, which writes no file (#298)', (flag, value) => {
+    expect(() => parseArgs(['mix', '-d', 'ds.ts', flag, value])).toThrow(
+      /only takes effect on 'mix --apply'/,
+    );
+  });
+
+  it('does NOT refuse a config-file outDir on a mix preview', () => {
+    expect(() =>
+      parseArgs(['mix', '-d', 'ds.ts'], { outDir: 'from-config', output: 'sql' }),
+    ).not.toThrow();
   });
 
   it('does NOT reject a value that came from the config file rather than the command line', () => {

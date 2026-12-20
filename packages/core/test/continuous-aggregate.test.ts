@@ -33,6 +33,15 @@ describe('createContinuousAggregateSQL', () => {
     ]);
   });
 
+  it('ifNotExists: false asserts the view is absent, so a DROP in down cannot hit a stranger (#298)', () => {
+    const [strict] = createContinuousAggregateSQL({ ...base, ifNotExists: false }).up;
+    expect(strict).toMatch(/^CREATE MATERIALIZED VIEW "public"\."reading_hourly" WITH /);
+    expect(strict).not.toContain('IF NOT EXISTS');
+    expect(createContinuousAggregateSQL({ ...base, ifNotExists: true }).up[0]).toContain(
+      'IF NOT EXISTS',
+    );
+  });
+
   it('down drops the derived view (IF EXISTS); inspect reads the catalog', () => {
     const s = createContinuousAggregateSQL(base);
     expect(s.down).toEqual(['DROP MATERIALIZED VIEW IF EXISTS "public"."reading_hourly";']);
@@ -169,6 +178,21 @@ describe('addContinuousAggregatePolicySQL', () => {
     expect(stmt.down).toEqual([
       `SELECT remove_continuous_aggregate_policy('"public"."reading_hourly"', if_exists => TRUE);`,
     ]);
+  });
+
+  it('ifNotExists: false makes a duplicate policy an error instead of a skip (#298)', () => {
+    const input = {
+      view: 'reading_hourly',
+      startOffset: '1 month',
+      endOffset: '1 hour',
+      scheduleInterval: '30 minutes',
+    };
+    expect(addContinuousAggregatePolicySQL({ ...input, ifNotExists: false }).up[0]).toMatch(
+      /, if_not_exists => FALSE\);$/,
+    );
+    expect(addContinuousAggregatePolicySQL({ ...input, ifNotExists: true }).up[0]).toMatch(
+      /, if_not_exists => TRUE\);$/,
+    );
   });
 
   it('emits NULL for open (null) offsets', () => {

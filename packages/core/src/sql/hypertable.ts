@@ -137,6 +137,28 @@ export function nonDestructiveNotice(reason: string, tableIdent: string): string
   return `DO ${DO_TAG} ${body} ${DO_TAG};`;
 }
 
+/**
+ * A no-op `down` for an object that `up` creates idempotently (`IF NOT EXISTS` / `if_not_exists`),
+ * so `down` cannot prove `up` created it.
+ *
+ * An idempotent `up` skips an object that already exists; an unconditional `down` would then drop
+ * or remove something the migration never created (#298). Declining is the only correct answer for
+ * such a migration — a generator that can see the database emits an `up` that asserts the object is
+ * absent instead (fails rather than skips), and with it an exact `down`.
+ */
+export function unprovenOwnershipNotice(what: string, ident: string): string {
+  // `what` lands in the RAISE format string, where a bare `%` is a placeholder: escape it.
+  const body = `BEGIN RAISE NOTICE ${quoteLiteral(`timescaledb: not removing ${what.replaceAll('%', '%%')} % — up leaves an existing one in place, so down cannot prove this migration created it`)}, ${quoteLiteral(ident)}; END`;
+  if (body.includes(DO_TAG)) {
+    throw new TimescaleError(
+      TimescaleErrorCode.UNSAFE_IDENTIFIER,
+      `identifier contains the reserved dollar-quote tag ${DO_TAG}`,
+      { object: ident },
+    );
+  }
+  return `DO ${DO_TAG} ${body} ${DO_TAG};`;
+}
+
 export interface CreateHypertableInput {
   /** Table name, optionally `schema.table` (defaults to the `public` schema). */
   readonly table: string;
