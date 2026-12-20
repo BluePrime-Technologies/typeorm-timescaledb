@@ -40,10 +40,9 @@ export const PULL_BASE_DDL_CAVEAT =
   'on the default). Those ' +
   'are invisible to introspection today, so "not reproduced: none" above cannot speak for them — ' +
   'check them by hand before treating a pulled migration as a complete copy. ' +
-  'Finally, this migration targets an EMPTY database. Running it back on the database it came ' +
-  'from proves nothing: every statement skips an object that already exists (IF NOT EXISTS / ' +
-  'if_not_exists) without checking that it matches. On the source, record it as already applied ' +
-  'instead of running it.';
+  'Finally, this migration targets an EMPTY database. It is not idempotent against the database ' +
+  'it came from: CREATE MATERIALIZED VIEW has no IF NOT EXISTS, so running it back on the source ' +
+  'fails partway. On the source, record it as already applied instead of running it.';
 
 /** What `pull` managed to reproduce, and what it did not. */
 export interface PullCoverage {
