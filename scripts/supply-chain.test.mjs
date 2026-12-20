@@ -197,7 +197,7 @@ describe('release-cross-store.yml core pre-check', () => {
 // names (bsdtar drops a file's trailing slash), which would hide exactly the shapes under test.
 const ustar = (entries) => {
   const blocks = [];
-  for (const { name, body = '', type = '0' } of entries) {
+  for (const { name, body = '', type = '0', prefix } of entries) {
     const data = Buffer.from(body);
     const h = Buffer.alloc(512);
     // A Buffer name is written as raw bytes (for invalid-UTF-8 cases).
@@ -211,6 +211,7 @@ const ustar = (entries) => {
     h.write('        ', 148);
     h.write(type, 156);
     h.write('ustar\0', 257);
+    if (prefix !== undefined) h.write(prefix, 345, 155, 'utf8');
     h.write('00', 263);
     let sum = 0;
     for (const b of h) sum += b;
@@ -323,6 +324,17 @@ describe.each(Object.entries(VERIFY_CASES))('%s publish-side manifest check', (f
       rmSync(dir, { recursive: true, force: true });
     }
   };
+
+  it('decodes names with ONE fatal, BOM-preserving decoder and keys uniqueness on bytes', () => {
+    // Any second decoding path (a default TextDecoder, Buffer#toString as UTF-8) could normalise
+    // a name differently from the one the grammar saw — the class of bug behind the BOM collision.
+    const code = step.run;
+    expect(code.match(/new TextDecoder\(/g)).toHaveLength(1);
+    expect(code).toContain('new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })');
+    expect(code).not.toMatch(/toString\(\s*\)|toString\(\s*["']utf-?8["']\s*\)/i);
+    expect(code).not.toMatch(/Buffer\.from\([^)]*\)\.toString\(\s*\)/);
+    expect(code).toContain('restBytes.toString("hex")');
+  });
 
   it('runs before every publish step, and the publish steps use only its outputs', () => {
     expect(idx).toBeGreaterThanOrEqual(0);
@@ -566,6 +578,38 @@ describe.each(Object.entries(VERIFY_CASES))('%s publish-side manifest check', (f
       } finally {
         rmSync(src, { recursive: true, force: true });
       }
+    });
+
+    // Codex fifth round (#300): TextDecoder strips a LEADING BOM by default, so ustar prefix
+    // `package` + name `\uFEFFx` decoded to `package/x`, while `package/\uFEFFx` kept its BOM.
+    // Uniqueness is now keyed on the raw bytes and the decoder keeps the BOM.
+    it('refuses package/\\uFEFFx next to prefix package + name \\uFEFFx (same bytes)', () => {
+      const r = run(
+        withManifest(
+          { name: 'package/\uFEFFx', body: 'a' },
+          { prefix: 'package', name: '\uFEFFx', body: 'b' },
+        ),
+      );
+      expect(r.status).not.toBe(0);
+    });
+
+    it('keeps a BOM-led name distinct from the plain one, and accepts each alone', () => {
+      expect(run(withManifest({ prefix: 'package', name: '\uFEFFx', body: 'b' })).status).toBe(0);
+      const both = withManifest(
+        { name: 'package/x', body: 'a' },
+        { name: 'package/\uFEFFx', body: 'b' },
+      );
+      expect(run(both).status).toBe(0);
+    });
+
+    it('a prefix + name that join to an already-seen path is a duplicate', () => {
+      const r = run(
+        withManifest(
+          { name: 'package/a/b.js', body: 'a' },
+          { prefix: 'package/a', name: 'b.js', body: 'b' },
+        ),
+      );
+      expect(r.status).not.toBe(0);
     });
 
     it('refuses a file and a directory with the same path', () => {

@@ -165,9 +165,13 @@ jobs:
                 console.error(why + ": " + JSON.stringify(what));
                 process.exit(1);
               };
-              // Fatal UTF-8: a name that is not valid UTF-8 (which is also how a lone surrogate
-              // would arrive) is refused, never silently replaced with U+FFFD.
-              const utf8 = new TextDecoder("utf-8", { fatal: true });
+              // The ONE decoder for names. Fatal: a name that is not valid UTF-8 (which is also
+              // how a lone surrogate would arrive) is refused, never replaced with U+FFFD.
+              // ignoreBOM: a leading U+FEFF is kept, not stripped — stripping it made a prefix
+              // "package" + name "\uFEFFx" decode the same as "package/\uFEFFx". Decoding is
+              // only for the grammar check: uniqueness is keyed on the raw BYTES below, so no
+              // decoder behaviour can ever merge two entries.
+              const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
               const decode = (b, what) => {
                 try {
                   return utf8.decode(b);
@@ -175,12 +179,12 @@ jobs:
                   return refuse("invalid UTF-8 in " + what, b.toString("hex"));
                 }
               };
-              const str = (b, what = "header field") => {
+              const field = (b) => {
                 const z = b.indexOf(0);
-                return decode(b.subarray(0, z < 0 ? b.length : z), what);
+                return b.subarray(0, z < 0 ? b.length : z);
               };
               const octal = (b, what) => {
-                const t = str(b).trim();
+                const t = field(b).toString("latin1").trim();
                 if (!/^[0-7]*$/.test(t)) refuse("bad " + what, t);
                 return t === "" ? 0 : parseInt(t, 8);
               };
@@ -203,7 +207,7 @@ jobs:
                 if (type === "x" || type === "L") {
                   if (longName !== undefined) refuse("stacked extended headers", off);
                   if (type === "L") {
-                    longName = str(data, "GNU long name");
+                    longName = field(data);
                     continue;
                   }
                   // PAX records are "<len> <key>=<value>\n" where <len> counts BYTES of the
@@ -222,26 +226,33 @@ jobs:
                     if (eq < 1) refuse("bad pax record", p);
                     const key = decode(rec.subarray(0, eq), "pax key");
                     if (!PAX_KEYS.has(key)) refuse("unsupported pax key", key);
-                    if (key === "path") longName = decode(rec.subarray(eq + 1), "pax path");
+                    if (key === "path") longName = rec.subarray(eq + 1);
                     p = end;
                   }
                   if (longName === undefined) longName = null;
                   continue;
                 }
-                const ustar = str(h.subarray(257, 263)) === "ustar";
-                const prefix = ustar ? str(h.subarray(345, 500)) : "";
-                const base = prefix ? prefix + "/" + str(h.subarray(0, 100)) : str(h.subarray(0, 100));
-                const raw = typeof longName === "string" ? longName : base;
+                const ustar = field(h.subarray(257, 263)).toString("latin1") === "ustar";
+                const prefix = ustar ? field(h.subarray(345, 500)) : Buffer.alloc(0);
+                const name = field(h.subarray(0, 100));
+                const base = prefix.length ? Buffer.concat([prefix, Buffer.from("/"), name]) : name;
+                const bytes = Buffer.isBuffer(longName) ? longName : base;
                 longName = undefined;
+                const raw = decode(bytes, "entry name");
                 if (type !== "0" && type !== "5") refuse("not a regular file or directory (type " + type + ")", raw);
                 if (!raw.startsWith("package/")) refuse("outside package/", raw);
                 let rest = raw.slice("package/".length);
-                if (type === "5" && rest.endsWith("/")) rest = rest.slice(0, -1);
+                let restBytes = bytes.subarray("package/".length);
+                if (type === "5" && rest.endsWith("/")) {
+                  rest = rest.slice(0, -1);
+                  restBytes = restBytes.subarray(0, -1);
+                }
                 const root = type === "5" && rest === "";
                 const ok = rest.split("/").every((g) => g !== "" && g !== "." && g !== ".." && !/[\\\0]/.test(g));
                 if (!root && !ok) refuse("non-canonical path", raw);
-                if (seen.has(rest)) refuse("duplicate path", raw);
-                seen.add(rest);
+                const key = restBytes.toString("hex");
+                if (seen.has(key)) refuse("duplicate path", raw);
+                seen.add(key);
               }
               if (longName !== undefined) refuse("extended header with no entry", off);
             ' "$1"; then
