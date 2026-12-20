@@ -10,9 +10,14 @@ import { TimescaleError, TimescaleErrorCode } from '@blueprime/timescaledb-core'
  * returns NULL there when no schema on the `search_path` exists. That NULL used to be interpolated
  * as the literal schema `null` (`null.readings`), which could target an unrelated schema named
  * `"null"`. A connected session without a usable search schema is now refused: unqualified names
- * have no target, so nothing derived from one can be correct.
+ * have no target, so nothing derived from one can be correct. `remedy` is the caller's advice: the
+ * DataSource `schema` option only helps callers that consult it first (`defaultSchemaOf`), not
+ * composed generation, whose TypeORM half is written relative to the search schema itself.
  */
-export function connectionSearchSchema(dataSource: DataSource): string | undefined {
+export function connectionSearchSchema(
+  dataSource: DataSource,
+  remedy = 'Create the schema, fix search_path, or set the DataSource `schema` option.',
+): string | undefined {
   const search = (dataSource.driver as { readonly searchSchema?: string | null } | undefined)
     ?.searchSchema;
   if (typeof search === 'string' && search !== '') return search;
@@ -20,8 +25,7 @@ export function connectionSearchSchema(dataSource: DataSource): string | undefin
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
       'The connection has no usable search schema: current_schema() returned NULL because no ' +
-        'schema on its search_path exists. Unqualified tables have no target schema. Create the ' +
-        'schema, fix search_path, or set the DataSource `schema` option.',
+        `schema on its search_path exists. Unqualified tables have no target schema. ${remedy}`,
       {},
     );
   }

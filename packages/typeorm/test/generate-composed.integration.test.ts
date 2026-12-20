@@ -549,7 +549,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     const ds = await connect(db, [readingEntity()]);
     expect((ds.driver as unknown as { searchSchema: unknown }).searchSchema).toBeNull();
     await expect(generate(ds, { continuousAggregates: [] })).rejects.toThrow(
-      /no usable search schema/,
+      /no usable search schema[\s\S]*`schema` option does not help here/,
     );
   }, 180_000);
 

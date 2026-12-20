@@ -304,7 +304,12 @@ export async function generateComposedMigration(
  * touch; it is refused rather than honoured.
  */
 function resolveComposeSchema(dataSource: DataSource, override: string | undefined): string {
-  const search = connectionSearchSchema(dataSource);
+  const search = connectionSearchSchema(
+    dataSource,
+    "Create a schema on the connection's search_path, or point search_path at an existing one. " +
+      "The DataSource `schema` option does not help here: TypeORM writes this migration's " +
+      'unqualified SQL relative to the search schema, not to that option.',
+  );
   if (search !== undefined) {
     if (override !== undefined && override !== search) {
       throw new TimescaleError(

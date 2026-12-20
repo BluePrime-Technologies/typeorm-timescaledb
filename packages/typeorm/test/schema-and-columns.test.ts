@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { Column, DataSource, Entity, PrimaryColumn } from 'typeorm';
 import {
   compileDesiredState,
+  generateComposedMigration,
   generateTimescaleMigration,
   Hypertable,
   HypertablePrimaryKey,
@@ -35,6 +36,28 @@ describe('defaultSchemaOf (#289)', () => {
     // an explicit DataSource schema still wins; an unconnected stub still falls back
     expect(defaultSchemaOf(connected({ schema: 'tenant' }, { searchSchema: null }))).toBe('tenant');
     expect(defaultSchemaOf(ds({}, { searchSchema: null }))).toBe('public');
+  });
+  it('gives caller-specific advice: the schema option helps defaultSchemaOf, not composed generation', async () => {
+    const connected = (options: object, driver: object): DataSource =>
+      ({ options, driver, isInitialized: true }) as unknown as DataSource;
+    // defaultSchemaOf consults the option first, so recommending it is accurate there
+    expect(() => defaultSchemaOf(connected({}, { searchSchema: null }))).toThrow(
+      /set the DataSource `schema` option/,
+    );
+    // composed generation resolves against the search schema even when the option is set, so the
+    // advice must not send the user to an option that changes nothing
+    const tenant = connected({ schema: 'tenant' }, { searchSchema: null });
+    let err: unknown;
+    try {
+      await generateComposedMigration(tenant, { continuousAggregates: [] });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(TimescaleError);
+    const message = (err as Error).message;
+    expect(message).toMatch(/no usable search schema[\s\S]*point search_path at an existing one/);
+    expect(message).toMatch(/`schema` option does not help here/);
+    expect(message).not.toMatch(/or set the DataSource `schema` option/);
   });
   it('falls back to public before connecting / for a stub without a driver', () => {
     expect(defaultSchemaOf(ds({}))).toBe('public');
