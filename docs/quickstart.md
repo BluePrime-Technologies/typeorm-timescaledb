@@ -85,6 +85,10 @@ npx tsx node_modules/typeorm-timescaledb/dist/cli/main.js generate -d src/data-s
 A `.ts` DataSource path without a loader fails because the CLI loads the
 DataSource with native dynamic `import()`.
 
+This step assumes the plain table already exists. To have one migration create
+the table AND convert it, add `--with-typeorm` (see the
+[migration guide](migration-guide.md#typeorms-tables-and-the-timescaledb-layer-in-one-migration)).
+
 ## 4. Apply the migration
 
 Use the same DataSource format you used for generation.

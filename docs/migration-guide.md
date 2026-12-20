@@ -71,6 +71,31 @@ instead of a TypeORM migration class (default `ts`):
 npx typeorm-timescaledb generate -d src/data-source.ts -o src/migrations --output sql
 ```
 
+### TypeORM's tables and the TimescaleDB layer in one migration
+
+`generate` on its own assumes the table already exists: TypeORM's
+`migration:generate` (or `synchronize`) creates it, and this migration converts
+it. `--with-typeorm` does both in one file, in the order that works — tables
+first, then `create_hypertable` and the policies:
+
+```sh
+npx tsx node_modules/typeorm-timescaledb/dist/cli/main.js generate --with-typeorm -d src/data-source.ts -o src/migrations
+```
+
+That writes a `.ts` migration into `src/migrations`, which the
+`migrations: ['src/migrations/*.{ts,js}']` glob above finds. If you deploy
+compiled JavaScript, build it and point the DataSource's `migrations` glob at the
+compiled directory, as for plain `generate`.
+
+It diffs the live database, so the first run creates and converts the tables
+and later runs contain only what changed. TypeORM statements that would damage a
+hypertable — above all the `DROP INDEX` of the time index TimescaleDB creates,
+which TypeORM proposes on every run — are removed and printed with the reason;
+add `--strict` to refuse instead. When neither half has a change it prints
+`Nothing to generate` and writes nothing. An existing ordinary table can be
+converted only while it is empty
+([#290](https://github.com/BluePrime-Technologies/typeorm-timescaledb/issues/290)).
+
 ## Run
 
 Compiled JavaScript DataSource:
@@ -91,8 +116,14 @@ npx tsx node_modules/typeorm-timescaledb/dist/cli/main.js run -d src/data-source
 npx typeorm-timescaledb revert -d dist/data-source.js
 ```
 
-Generated `down()` methods are intentionally non-destructive. They should not
-drop data or undo hypertable conversion in a destructive way.
+The TimescaleDB layer's `down()` is intentionally non-destructive: it never
+drops data or undoes a hypertable conversion.
+
+That guarantee does **not** extend to TypeORM's half of a `generate --with-typeorm`
+migration. Its `down()` keeps TypeORM's own inverses, so reverting a migration
+that created a table runs `DROP TABLE` — with whatever rows it holds by then —
+and reverting one that added a column drops that column. Review the `down()`
+before reverting anything that has received data.
 
 ## Empty-table assumption for generated hypertable conversion
 
@@ -136,8 +167,10 @@ Set the options you repeat once, and the commands get shorter:
 npx typeorm-timescaledb check      # no -d needed
 ```
 
-The file is found by searching **upward** from the current directory, so it works from inside a
-monorepo package. `--config <path>` picks a specific one. Precedence is **CLI flag > config file >
+The file is found by searching **upward** from the current directory, stopping at the nearest
+directory that holds a `package.json` or `.git` (the root's own config still counts). In a monorepo,
+a package with its own `package.json` therefore does NOT see a config at the repository root — put
+the file in the package, or pass `--config <path>` to share the root one. `--config <path>` picks a specific one. Precedence is **CLI flag > config file >
 built-in default**, applied per key — so a flag overrides just that setting, not the whole file.
 
 An unknown key is an **error**, not a silent no-op: a typo'd `datasource` that quietly did nothing
@@ -148,6 +181,10 @@ so that converging a database is something you ask for _per invocation, in the s
 committed to the repository would pre-authorise that for everyone who later types the command —
 including on a database it was never written for. Setting them in the config is rejected with an
 explanation rather than ignored.
+
+`"withTypeorm": true` makes `generate` behave as `generate --with-typeorm`. It is the one boolean
+key (`true`/`false`; anything else is rejected) and it only affects `generate` — other verbs ignore
+it, so one config file serves every verb.
 
 Continuous aggregates are also not configurable here — they are class references, which JSON cannot
 hold. Keep exporting them from the DataSource module, as below.

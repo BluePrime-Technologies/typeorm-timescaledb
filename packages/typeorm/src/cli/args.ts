@@ -66,12 +66,23 @@ export interface ParsedArgs {
   readonly continuousAggregateRecreate: CaggRecreateMode;
   /** Emit format for `generate`: `ts` (TypeORM class, default) or `sql` (raw `.sql`). */
   readonly output: OutputFormat;
+  /**
+   * `generate` only: compose TypeORM's own schema diff (tables, columns, indexes) with the
+   * TimescaleDB layer into ONE migration, via `generateComposedMigration`. Reads the live database.
+   */
+  readonly withTypeorm: boolean;
+  /**
+   * `generate --with-typeorm` only: refuse instead of removing a TypeORM statement that targets a
+   * TimescaleDB-owned object (`mode: 'strict'`).
+   */
+  readonly strict: boolean;
 }
 
 export const USAGE = `Usage: typeorm-timescaledb <command> -d <datasource>
 
 Commands:
   generate   Generate a TimescaleDB migration from your @Hypertable entities
+             (--with-typeorm: one migration for TypeORM's tables AND the TimescaleDB layer)
   run        Apply pending migrations
   revert     Revert the last applied migration
   status     Show whether migrations are pending
@@ -88,6 +99,10 @@ Options:
   -o, --outDir <dir>        Output dir for 'generate'/'pull' (default: migrations)
   -n, --name <name>         Migration class-name prefix for 'generate'/'pull'
       --output <ts|sql>     Emit format for 'generate'/'pull' (default: ts)
+      --with-typeorm        'generate': also include TypeORM's own schema diff, composed with
+                            the TimescaleDB layer into one migration (reads the live database)
+      --strict              'generate --with-typeorm': refuse, instead of removing, a TypeORM
+                            statement that targets a TimescaleDB-owned object
       --apply               'push': actually converge the database (default: preview only)
       --allow-drops         'push': also apply reversible policy removals
       --allow-refused       'push': also apply steps classified refuse-by-default
@@ -133,8 +148,13 @@ export function isOptionLike(token: string | undefined): boolean {
 
 /** Flags that take NO value. Listing them explicitly stops the value-flag loop from consuming the
  * following token (`--apply -d ds.ts` must not read `-d` as the value of `--apply`). */
-export const BOOLEAN_FLAGS: Record<string, 'apply' | 'allowDrops' | 'allowRefused'> = {
+export const BOOLEAN_FLAGS: Record<
+  string,
+  'apply' | 'allowDrops' | 'allowRefused' | 'withTypeorm' | 'strict'
+> = {
   '--apply': 'apply',
+  '--with-typeorm': 'withTypeorm',
+  '--strict': 'strict',
   '--allow-drops': 'allowDrops',
   '--allowDrops': 'allowDrops',
   '--allow-refused': 'allowRefused',
@@ -170,7 +190,13 @@ export function parseArgs(argv: readonly string[], config: TimescaleConfig = {})
     output?: string;
     continuousAggregateRecreate?: string;
   } = {};
-  const flags = { apply: false, allowDrops: false, allowRefused: false };
+  const flags = {
+    apply: false,
+    allowDrops: false,
+    allowRefused: false,
+    withTypeorm: false,
+    strict: false,
+  };
 
   for (let i = 0; i < rest.length; i++) {
     const token = rest[i];
@@ -272,9 +298,26 @@ export function parseArgs(argv: readonly string[], config: TimescaleConfig = {})
     }
   }
 
+  // `--with-typeorm` changes what `generate` reads (the live database) and writes; accepting it on
+  // another verb and doing nothing is the silent drop the flags above already refuse. The config key
+  // is NOT rejected on other verbs, for the reason the file-location flags explain: a project file
+  // applies to whichever verb runs.
+  if (flags.withTypeorm && command !== 'generate') {
+    throw new CliError(`Option --with-typeorm is only valid for 'generate'.\n\n${USAGE}`);
+  }
+  const withTypeorm = command === 'generate' && (flags.withTypeorm || config.withTypeorm === true);
+  if (flags.strict && !withTypeorm) {
+    throw new CliError(
+      `Option --strict is only valid for 'generate --with-typeorm' (it decides what happens to a ` +
+        `TypeORM statement, and only --with-typeorm reads TypeORM's diff).\n\n${USAGE}`,
+    );
+  }
+
   return {
     command,
     dataSource,
+    withTypeorm,
+    strict: flags.strict,
     outDir: values.outDir ?? config.outDir ?? 'migrations',
     apply: flags.apply,
     allowDrops: flags.allowDrops,

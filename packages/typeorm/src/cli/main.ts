@@ -3,6 +3,7 @@
 // loading any user DataSource/entities (their app entrypoint may import it elsewhere).
 import 'reflect-metadata';
 import {
+  generateComposedMigrationFile,
   generateMigrationFile,
   revertMigrationCommand,
   runMigrationsCommand,
@@ -48,6 +49,25 @@ async function main(argv: readonly string[]): Promise<void> {
   try {
     switch (args.command) {
       case 'generate': {
+        if (args.withTypeorm) {
+          const composed = await generateComposedMigrationFile(
+            dataSource,
+            {
+              outDir: args.outDir,
+              ...(args.name !== undefined && { name: args.name }),
+              output: args.output,
+              strict: args.strict,
+              ...caggs,
+            },
+            logger,
+          );
+          logger.log(
+            composed === null
+              ? 'Nothing to generate: neither TypeORM nor the TimescaleDB layer has a change.'
+              : `Generated migration: ${composed.paths.join(', ')}`,
+          );
+          break;
+        }
         const result = generateMigrationFile(dataSource, {
           outDir: args.outDir,
           ...(args.name !== undefined && { name: args.name }),

@@ -1,4 +1,5 @@
 export {
+  generateComposedMigrationFile,
   generateMigrationFile,
   runMigrationsCommand,
   revertMigrationCommand,
@@ -18,6 +19,7 @@ export type {
   Logger,
   FileWriter,
   GenerateFileOptions,
+  GenerateComposedFileOptions,
   PushOutcome,
   PullOutcome,
   PullFileOptions,

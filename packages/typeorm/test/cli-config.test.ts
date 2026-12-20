@@ -435,3 +435,37 @@ describe('the pre-scan shares the ARITY RULE with parseArgs, not just the tables
     expect(isOptionLike(undefined)).toBe(false);
   });
 });
+
+describe('loadConfigFile — withTypeorm (#292)', () => {
+  it('accepts a boolean withTypeorm, and keeps it through path resolution', () => {
+    const d = dir();
+    writeConfig(d, { dataSource: 'ds.ts', withTypeorm: true });
+    expect(loadConfigFile(join(d, CONFIG_FILENAME))).toEqual({
+      dataSource: 'ds.ts',
+      withTypeorm: true,
+    });
+    expect(resolveConfig(['generate'], d)).toEqual({
+      dataSource: join(d, 'ds.ts'),
+      withTypeorm: true,
+    });
+    expect(loadConfigFile(writeConfig(dir(), { withTypeorm: false }))).toEqual({
+      withTypeorm: false,
+    });
+  });
+
+  it.each([
+    ['"true"', 'true'],
+    ['1', 1],
+    ['null', null],
+  ])('rejects a non-boolean withTypeorm (%s)', (_label, value) => {
+    expect(() => loadConfigFile(writeConfig(dir(), { withTypeorm: value }))).toThrow(
+      /"withTypeorm" .* must be true or false/,
+    );
+  });
+
+  it('still rejects a boolean for a string key', () => {
+    expect(() => loadConfigFile(writeConfig(dir(), { output: true }))).toThrow(
+      /"output" .* must be a string/,
+    );
+  });
+});

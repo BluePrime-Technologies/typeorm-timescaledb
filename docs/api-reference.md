@@ -742,6 +742,30 @@ The CLI is exposed through the package binary. It supports:
 
 - `generate` — write a new additive/desired-state migration file from your
   `@Hypertable` entities (`--output ts|sql`, default `ts`).
+  - `--with-typeorm` — write ONE migration holding TypeORM's own schema diff
+    (tables, columns, indexes) followed by the TimescaleDB layer, through
+    [`generateComposedMigration`](#migration-engine). Unlike plain `generate`
+    it reads the live database, so a later run contains only the change; a run
+    with no change in either half writes nothing. Every TypeORM statement it
+    removes (for example the `DROP INDEX` of the time index
+    `create_hypertable()` makes) is printed with its reason. A statement that
+    cannot run in a transaction (`CREATE INDEX CONCURRENTLY`) is reported in
+    `.ts` output, with the `migrationsTransactionMode: 'none'` setting it needs;
+    `--output sql` refuses it instead, because each `.sql` file is wrapped in
+    `BEGIN`/`COMMIT` — no DataSource setting changes that. With
+    `--output sql` it writes `{timestamp}-{name}.sql` (up) and
+    `{timestamp}-{name}.sql.down` (rollback) — one direction per file, because a
+    plain SQL runner would run a down section straight after up, and a rollback
+    name that does not end in `.sql`, so a `migrations/*.sql` deploy loop never
+    runs it (apply it explicitly, e.g. `psql -f …sql.down`). It never
+    overwrites an existing migration file. `--output sql` refuses, writing
+    nothing, on two kinds of statement: one carrying bound parameters (a
+    `@ViewEntity`; use `--output ts`) and one that cannot run in a transaction
+    (above). Also settable as
+    `"withTypeorm": true` in `timescaledb.config.json`.
+  - `--strict` (with `--with-typeorm` only) — refuse, instead of removing, a
+    TypeORM statement that targets a TimescaleDB-owned object
+    (`mode: 'strict'`).
 - `run` — apply pending migrations through TypeORM's
   `DataSource.runMigrations()`.
 - `revert` — revert the most recently applied migration.

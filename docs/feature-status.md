@@ -205,6 +205,10 @@ ranges over shorthand wording.
 
 The following items are product direction, not shipped functionality:
 
+- One migration for TypeORM's tables and the TimescaleDB layer (#235):
+  `generateComposedMigration` and `generate --with-typeorm` / `--strict`. Merged
+  on `main` for the next release; not in any published version yet. Converting
+  a table that already holds rows is not supported (#290).
 - Continuous aggregates — `@RollupColumn` ergonomic sugar (and an avg-rollup helper) for
   hierarchical CAGGs is still planned. (Hierarchical rollups already work today via
   `@AggregateColumn`, e.g. `{ fn: 'sum', column: 'sum_v' }`; `@RollupColumn` would only add
