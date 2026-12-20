@@ -30,6 +30,7 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { lexer } from 'marked';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const readRepo = (rel) => readFileSync(join(root, rel), 'utf8');
@@ -151,163 +152,80 @@ const claim = (source, required = false) => ({
 });
 
 /**
- * The Markdown a READER sees: HTML comments and fenced code blocks removed. A claim hidden in
- * `<!-- ## What's in 0.9.x -->` or shown inside a code example is not a claim the page makes, and it
- * must not satisfy (or fail) the gate.
+ * The Markdown a READER sees: HTML (comments included), fenced and indented code blocks, and inline
+ * code spans removed. A claim hidden in `<!-- ## What's in 0.9.x -->` or shown inside a code example
+ * is not a claim the page makes, and it must not satisfy (or fail) the gate.
+ *
+ * Block and inline structure come from a real CommonMark parser (`marked`). A hand-rolled scanner
+ * kept leaking edge cases — code spans across list items, indented code on a list marker line,
+ * backtick fences with backticks in the info string — each a way for code to pass as a claim.
+ *
+ * The result keeps the SOURCE spelling of everything visible (`**`, `[x]`, escapes) because the
+ * claim patterns match Markdown syntax (`\*\*Works today`), and puts each heading at the start of a
+ * line as `## text` so heading-anchored patterns still work. List-item and blockquote content is
+ * prefixed (`- `, `> `), so a heading nested in either is not a top-level heading.
  */
 export function visibleMarkdown(text) {
-  // One pass that tracks fences AND HTML comments together, so neither can swallow the other: a
-  // literal `<!--` inside a fenced HTML example is code, not the start of a comment, and a fence
-  // marker inside a comment is hidden text, not a fence. Line endings are normalized first — a CRLF
-  // checkout must not turn every closing fence into "not a closer".
-  //
-  // Fences per CommonMark: an opening run of >= 3 backticks or tildes (indented <= 3 spaces) is
-  // closed only by a run of the SAME character at least as long, with nothing but spaces after it.
-  // An unclosed fence or comment runs to the end of the document.
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  return renderBlocks(lexer(text.replace(/\r\n?/g, '\n'))).join('\n');
+}
+
+/** @returns {string[]} visible lines of a block-token list */
+function renderBlocks(tokens) {
   const out = [];
-  let fence; // { ch, len } while inside a fenced block
-  let inComment = false;
-  // Indented code block: a line indented 4+ columns past the current container's content column,
-  // after a blank line (indented code cannot interrupt a paragraph). Inside a list item the
-  // container is the item's content column, so `- item` + blank + 6-space line is code, while a
-  // 4-space line is the item's continuation paragraph.
-  let inIndentedCode = false;
-  let codeBase = 0;
-  let previousBlank = true;
-  let listContent; // content column of the innermost open list item, or undefined
-  // A code span may run across lines of one paragraph: { closeLine, closeOffset } while inside one.
-  let span;
-  for (let i = 0; i < lines.length; i++) {
-    const rawLine = lines[i];
-    let line = rawLine;
-    if (span !== undefined) {
-      if (i < span.closeLine) {
-        out.push('');
-        continue;
-      }
-      line = rawLine.slice(span.closeOffset);
-      span = undefined;
-      previousBlank = false;
-    } else if (fence !== undefined) {
-      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(rawLine);
-      if (close !== null && close[1][0] === fence.ch && close[1].length >= fence.len) {
-        fence = undefined;
-      }
-      continue;
-    } else if (!inComment) {
-      const blank = rawLine.trim() === '';
-      if (!blank) {
-        const indent = indentWidth(rawLine);
-        if (inIndentedCode && indent >= codeBase + 4) {
-          previousBlank = false;
-          continue;
+  for (const t of tokens) {
+    switch (t.type) {
+      case 'code':
+      case 'html':
+      case 'space':
+      case 'hr':
+      case 'def':
+        break;
+      case 'heading':
+        out.push(`${'#'.repeat(t.depth)} ${renderInline(t.tokens)}`);
+        break;
+      case 'paragraph':
+      case 'text':
+        out.push(...(t.tokens ? renderInline(t.tokens) : t.raw).split('\n'));
+        break;
+      case 'list':
+        for (const item of t.items) out.push(...prefixed('- ', renderBlocks(item.tokens)));
+        break;
+      case 'blockquote':
+        out.push(...prefixed('> ', renderBlocks(t.tokens)));
+        break;
+      case 'table':
+        for (const row of [t.header, ...t.rows]) {
+          out.push(row.map((cell) => renderInline(cell.tokens)).join(' | '));
         }
-        inIndentedCode = false;
-        // A list item ends at a blank line followed by a line indented less than its content.
-        if (listContent !== undefined && previousBlank && indent < listContent) {
-          listContent = undefined;
-        }
-        const base = listContent ?? 0;
-        const item = listItemContent(rawLine);
-        if (previousBlank && indent >= base + 4) {
-          inIndentedCode = true;
-          codeBase = base;
-          previousBlank = false;
-          continue;
-        }
-        if (item !== undefined && indent < base + 4) listContent = item;
-      }
-      previousBlank = blank;
+        break;
+      default:
+        if (Array.isArray(t.tokens)) out.push(...renderBlocks(t.tokens));
     }
-    // A fence opens only on a line that starts outside a comment and outside a code span; the
-    // whole line (info string included — a `<!--` there is code) is then hidden.
-    const open = inComment || line !== rawLine ? null : /^ {0,3}(`{3,}|~{3,})/.exec(rawLine);
-    if (open !== null && !(open[1][0] === '`' && rawLine.slice(open[0].length).includes('`'))) {
-      fence = { ch: open[1][0], len: open[1].length };
-      inIndentedCode = false;
-      continue;
-    }
-    let visible = '';
-    while (line.length > 0) {
-      if (inComment) {
-        const close = line.indexOf('-->');
-        if (close === -1) {
-          line = '';
-        } else {
-          line = line.slice(close + 3);
-          inComment = false;
-        }
-        continue;
-      }
-      // Whichever comes first: a code span (dropped — code is not a claim, and a `<!--` inside one
-      // is not a comment) or a comment opener. A backtick run with no matching run in the rest of
-      // its paragraph is literal.
-      const tick = /`+/.exec(line);
-      const comment = line.indexOf('<!--');
-      if (tick !== null && (comment === -1 || tick.index < comment)) {
-        const after = line.slice(tick.index + tick[0].length);
-        const closerRe = new RegExp(`(?<!\`)${tick[0]}(?!\`)`);
-        const closer = closerRe.exec(after);
-        visible += line.slice(0, tick.index);
-        if (closer !== null) {
-          line = after.slice(closer.index + tick[0].length);
-          continue;
-        }
-        const ahead = findSpanCloser(lines, i + 1, closerRe);
-        if (ahead === undefined) {
-          visible += tick[0];
-          line = after;
-        } else {
-          span = { closeLine: ahead.line, closeOffset: ahead.offset + tick[0].length };
-          line = '';
-        }
-      } else if (comment !== -1) {
-        visible += line.slice(0, comment);
-        line = line.slice(comment + 4);
-        inComment = true;
-      } else {
-        visible += line;
-        line = '';
-      }
-    }
-    out.push(visible);
   }
-  return out.join('\n');
+  return out;
 }
 
-/** Leading indentation in columns, tabs advancing to the next multiple of four (CommonMark). */
-function indentWidth(line) {
-  let col = 0;
-  for (const ch of line) {
-    if (ch === ' ') col += 1;
-    else if (ch === '\t') col += 4 - (col % 4);
-    else break;
-  }
-  return col;
+const prefixed = (prefix, lines) => lines.map((l) => prefix + l);
+
+/** Inline tokens back to their source text, minus code spans and inline HTML. */
+function renderInline(tokens) {
+  return tokens.map(inlineVisible).join('');
 }
 
-/** The content column of a list item line (`- x`, `1. x`), or undefined if it is not one. */
-function listItemContent(line) {
-  const m = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+|$)/.exec(line);
-  if (m === null) return undefined;
-  const markerEnd = indentWidth(m[1]) + m[2].length;
-  const gap = m[3].length;
-  // 1–4 spaces after the marker set the content column; 5+ means 1 space then indented code.
-  return markerEnd + (gap >= 1 && gap <= 4 ? gap : 1);
-}
-
-/**
- * The closing backtick run of a code span that opened on an earlier line, searched through the
- * rest of its paragraph (it ends at a blank line or a fence). Returns { line, offset } or undefined.
- */
-function findSpanCloser(lines, from, closerRe) {
-  for (let j = from; j < lines.length; j++) {
-    if (lines[j].trim() === '' || /^ {0,3}(`{3,}|~{3,})/.test(lines[j])) return undefined;
-    const m = closerRe.exec(lines[j]);
-    if (m !== null) return { line: j, offset: m.index };
+function inlineVisible(t) {
+  if (t.type === 'codespan' || t.type === 'html') return '';
+  if (!Array.isArray(t.tokens) || t.tokens.length === 0) return t.raw;
+  // A container (strong, em, link, del): keep its own delimiters from `raw`, replace each child's
+  // span of `raw` by that child's visible text.
+  let out = '';
+  let cursor = 0;
+  for (const child of t.tokens) {
+    const at = t.raw.indexOf(child.raw, cursor);
+    if (at === -1) return renderInline(t.tokens); // raw not reconstructible: children alone
+    out += t.raw.slice(cursor, at) + inlineVisible(child);
+    cursor = at + child.raw.length;
   }
-  return undefined;
+  return out + t.raw.slice(cursor);
 }
 
 /**

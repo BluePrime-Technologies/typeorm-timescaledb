@@ -303,6 +303,45 @@ describe('checkVersionClaims', () => {
     expect(overview('A ` tick\n```\ncode\n```\nthe current release line (0.9.x)\n')).toEqual([]);
   });
 
+  it('block boundaries and fence rules from CommonMark, not a line scanner (confirmation round)', () => {
+    const overview = (body) => run('0.9.0', pages('0.9.0', { 'docs/overview.md': body }));
+    // A code span cannot cross list items: the stale claim in the middle item is visible prose.
+    const f = overview(
+      '- stray `\n- current release line (0.8.x)\n- `end\n\ncurrent release line (0.9.x)\n',
+    );
+    expect(has(f, 'docs/overview.md: presents another line as current')).toBe(true);
+    // Five+ spaces after a list marker start indented code on the marker line itself.
+    expect(
+      has(
+        overview('-     current release line (0.9.x)\n'),
+        'docs/overview.md: makes no current-line claim for 0.9.x',
+      ),
+    ).toBe(true);
+    // A ``` line with backticks in its info string is not a fence, so it closes the span.
+    expect(
+      has(
+        overview('Example: ```the\ncurrent release line (0.9.x)\n``` end`more`\n'),
+        'docs/overview.md: makes no current-line claim for 0.9.x',
+      ),
+    ).toBe(true);
+  });
+
+  it('keeps Markdown syntax the claim patterns match: strong markers and linked headings', () => {
+    const readme = (body) => run('0.9.0', pages('0.9.0', { 'README.md': body }));
+    expect(readme("## What's in 0.9.x\n\n**Works today (0.9.x)** — x\n")).toEqual([]);
+    const f = readme("## What's in 0.9.x\n\n**Works today (0.8.x)** — x\n");
+    expect(has(f, 'README.md: presents another line as current')).toBe(true);
+    // A heading nested in a list item or a quote is not a top-level heading claim.
+    expect(has(readme("## What's in 0.9.x\n\n- ## What's in 0.7.x\n"), 'another line')).toBe(false);
+    const cl = run(
+      '0.9.0',
+      pages('0.9.0', {
+        'CHANGELOG.md': '## [0.9.0] - 2026-12-20\n\n[0.9.0]: https://example.test\n',
+      }),
+    );
+    expect(cl).toEqual([]);
+  });
+
   it('indentation inside a list is measured from the item content column', () => {
     const overview = (body) => run('0.9.0', pages('0.9.0', { 'docs/overview.md': body }));
     const missing = 'docs/overview.md: makes no current-line claim for 0.9.x';
