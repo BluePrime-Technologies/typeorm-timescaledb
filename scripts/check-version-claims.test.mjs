@@ -326,86 +326,90 @@ describe('checkVersionClaims', () => {
     ).toBe(true);
   });
 
-  it('HTML: comments hidden, tags stripped quote-aware, all other text visible (conservative)', () => {
+  it('HTML is never interpreted: a stale claim anywhere in HTML fails (stale view keeps it verbatim)', () => {
     const overview = (body) => run('0.9.0', pages('0.9.0', { 'docs/overview.md': body }));
     const stale = 'docs/overview.md: presents another line as current';
     const ok = 'current release line (0.9.x)\n';
     const X = 'current release line (0.8.x)';
-    // Displayed HTML text is a claim a reader sees (second confirmation round).
-    expect(has(overview(`<p>${X}</p>\n\n${ok}`), stale)).toBe(true);
-    expect(has(overview(`Text <span>${X}</span>\n\n${ok}`), stale)).toBe(true);
-    // A custom element is not <code>: its text stays visible (third round, false PASS before).
-    expect(has(overview(`<div><code-sample>${X}</code-sample></div>\n\n${ok}`), stale)).toBe(true);
-    // Comments, block and inline, are the only HTML that hides text.
-    for (const hidden of [
-      `<!-- ${X} -->`,
+    // Every HTML case raised across the review rounds, each hiding a stale claim some way.
+    for (const html of [
+      `<p>${X}</p>`,
+      `Text <span>${X}</span>`,
+      `<div><code-sample>${X}</code-sample></div>`,
+      `<div title="<!--">${X}</div>`, // seventh round: `<!--` inside an attribute
+      `<div title="<script>">${X}</div>`,
+      `Text <a href="x<style>">${X}</a>`,
+      `<p title="a > ${X}">OK</p>`, // even inside an attribute value
+      `<!-- ${X} -->`, // even inside a comment
       `a <!-- ${X} --> b`,
-      `<div>\n<!--\n${X}\n-->\nok\n</div>`,
-    ]) {
-      expect(overview(`${hidden}\n\n${ok}`), hidden).toEqual([]);
-    }
-    // Attribute values never leak, even with a quoted `>` (third round, false FAIL before).
-    expect(overview(`<p title="a > ${X}">OK</p>\n\n${ok}`)).toEqual([]);
-    expect(overview(`<p data-x='a > ${X}'>OK</p>\n\n${ok}`)).toEqual([]);
-  });
-
-  it('HTML code-like elements are NOT hidden: a stale claim there fails, by design', () => {
-    // A false FAIL is safe for a release gate (reword, or use a Markdown fence); a false PASS is
-    // not. These pin that deliberate choice, including the two third-round cases (nested inline
-    // <code>, and <pre> split by blank lines across HTML blocks).
-    const overview = (body) => run('0.9.0', pages('0.9.0', { 'docs/overview.md': body }));
-    const stale = 'docs/overview.md: presents another line as current';
-    const ok = 'current release line (0.9.x)\n';
-    const X = 'current release line (0.8.x)';
-    for (const shown of [
-      `**Text <code>${X}</code>**`,
-      `<div>\n<pre>\n\n${X}\n\n</pre>\n</div>`,
       `<pre>\n${X}\n</pre>`,
+      `<div>\n<pre>\n\n${X}\n\n</pre>\n</div>`,
       `Text <code>${X}</code> end`,
+      `**Text <code>${X}</code>**`,
+      `<script>var s = "${X}";</script>`,
+      `<style>/* ${X} */</style>`,
+      `Text <script>*a</script>b* ${X}`,
+      `<div><scripté-x>${X}</scripté-x></div>`,
+      `<café-x title="${X}">ok</café-x>`,
+      `Text \\<script> ${X}`, // escaped Markdown is prose
+      `Text &lt;script&gt; ${X}`,
     ]) {
-      expect(has(overview(`${shown}\n\n${ok}`), stale), shown).toBe(true);
+      expect(has(overview(`${ok}\n${html}\n`), stale), html).toBe(true);
     }
-    // The Markdown equivalents ARE hidden — the documented way to show an old version as code.
-    expect(overview(`Text \`${X}\` end\n\n${ok}`)).toEqual([]);
-    expect(overview(`\`\`\`\n${X}\n\`\`\`\n\n${ok}`)).toEqual([]);
+    // Markdown code IS hidden from the stale view — the way to show an old version as code.
+    expect(overview(`${ok}\nText \`${X}\` end\n`)).toEqual([]);
+    expect(overview(`${ok}\n\`\`\`\n${X}\n\`\`\`\n`)).toEqual([]);
   });
 
-  it('refuses any page containing <script or <style, wherever it appears', () => {
+  it('a required current claim must be in Markdown prose: HTML never satisfies it', () => {
     const overview = (body) => run('0.9.0', pages('0.9.0', { 'docs/overview.md': body }));
-    const ok = 'current release line (0.9.x)\n';
+    const missing = 'docs/overview.md: makes no current-line claim for 0.9.x';
     const C = 'current release line (0.9.x)';
-    const X = 'current release line (0.8.x)';
-    const refused = (f, line) =>
-      f.some((m) => m.startsWith(`docs/overview.md:${line}: contains <script or <style — refused`));
-    const cases = [
-      // Earlier rounds' hidden-claim inputs, and Codex's sixth-round inputs.
-      [`<script>var s = "${C}";</script>\n`, 1],
-      [`<style>/* ${C} */</style>\n`, 1],
-      [`${ok}\nText <script>*a</script>b* ${X}\n`, 3],
-      [`${ok}\n<div><scripté-x>${X}</scripté-x></div>\n`, 3],
-      [`<div title="<script>">${X}</div>\n\n${ok}`, 1],
-      // Escaped, entity-free, in code, uppercase: all refused — no hidden channel at all.
-      [`${ok}\nText \\<script> ${X}\n`, 3],
-      [`${ok}\nUse \`<style>\` for that.\n`, 3],
-      [`${ok}\n\`\`\`html\n<Script src="x"></Script>\n\`\`\`\n`, 4],
-      [`${ok}\n<STYLE>p{}</STYLE>\n`, 3],
-    ];
-    for (const [body, line] of cases) {
-      expect(refused(overview(body), line), body).toBe(true);
+    for (const html of [
+      `<p>${C}</p>`,
+      `Text <span>${C}</span>`,
+      `<div title="${C}">ok</div>`,
+      `<!-- ${C} -->`,
+      `<pre>${C}</pre>`,
+      `Text <code>${C}</code>`,
+      `<script>var s = "${C}";</script>`,
+      `<style>/* ${C} */</style>`,
+      `<SCRIPT type="a>b">${C}</SCRIPT>`,
+      `**a <style>${C}</style> b**`,
+      `<div>\n<script>\n${C}\n</script>\n</div>`,
+    ]) {
+      expect(has(overview(`${html}\n`), missing), html).toBe(true);
     }
-    // Every offending line is named.
-    const f = overview(`<style>\n${ok}<script>\n`);
-    expect(f.some((m) => m.startsWith('docs/overview.md:1,3: contains <script or <style'))).toBe(
+    // Markdown prose next to HTML still counts, and an escaped tag is prose too.
+    expect(overview(`<div>x</div>\n\n${C}\n`)).toEqual([]);
+    expect(overview(`Text \\<script> ${C}\n`)).toEqual([]);
+    // Seventh round: `<café-x …>` is NOT an HTML tag under CommonMark (tag names are ASCII), so it is
+    // literal prose — rendered as visible text, claim included — and counts like any prose.
+    expect(overview(`<café-x title="${C}">ok</café-x>\n`)).toEqual([]);
+    // …but a paragraph containing inline HTML does not count at all: the text between inline tags
+    // cannot be told apart from them. Put the claim in its own paragraph.
+    expect(has(overview(`**${C}** <span>x</span>\n`), missing)).toBe(true);
+    expect(overview(`**${C}**\n\n<span>x</span>\n`)).toEqual([]);
+    // A heading claim inside an HTML block is not a heading in prose.
+    const r = run('0.9.0', pages('0.9.0', { 'README.md': "<div>\n## What's in 0.9.x\n</div>\n" }));
+    expect(has(r, 'README.md: makes no current-line claim for 0.9.x')).toBe(true);
+  });
+
+  it('"Shipped in" headings: newest in prose must be current, and HTML cannot hold a newer one', () => {
+    const fs = (body) => run('0.9.0', pages('0.9.0', { 'docs/feature-status.md': body }));
+    const base =
+      'the current published release line (0.9.x)\n\n## Shipped in 0.9.x\n\n## Shipped in 0.8.0\n';
+    expect(fs(base)).toEqual([]);
+    const newer = fs(`${base}\n<div>\n## Shipped in 0.12.0\n</div>\n`);
+    expect(has(newer, 'docs/feature-status.md: its newest "Shipped in" heading is 0.12')).toBe(
       true,
     );
-    // Entity text is not the tag, and neither is prose about scripts.
-    expect(overview(`${ok}\nText &lt;script&gt; and a script tag.\n`)).toEqual([]);
-    // Other pages are checked too.
-    const r = run(
-      '0.9.0',
-      pages('0.9.0', { 'README.md': "## What's in 0.9.x\n<style></style>\n" }),
+    const onlyHtml = fs(
+      'the current published release line (0.9.x)\n\n<div>\n## Shipped in 0.9.x\n</div>\n\n## Shipped in 0.8.0\n',
     );
-    expect(r.some((m) => m.startsWith('README.md:2: contains <script or <style'))).toBe(true);
+    expect(has(onlyHtml, 'docs/feature-status.md: its newest "Shipped in" heading is 0.8')).toBe(
+      true,
+    );
   });
 
   it('keeps Markdown syntax the claim patterns match: strong markers and linked headings', () => {

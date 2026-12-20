@@ -152,47 +152,51 @@ const claim = (source, required = false) => ({
 });
 
 /**
- * The Markdown a READER sees: HTML comments, fenced and indented code blocks, and inline code spans
- * removed; HTML tags stripped to the text around them. A claim hidden in
- * `<!-- ## What's in 0.9.x -->` or shown inside a Markdown code example is not a claim the page
- * makes, and it must not satisfy (or fail) the gate.
+ * Two views of a Markdown page, built from a real CommonMark parser's tokens (`marked`) with NO HTML
+ * interpretation at all:
  *
- * HTML is handled CONSERVATIVELY, on purpose: only comments are hidden, and every other piece of
- * text inside HTML counts as visible — including the contents of `<pre>` and `<code>`. Tracking which
- * HTML element hides what (custom elements like `<code-sample>`, nesting across Markdown containers,
- * `<pre>` split by blank lines into separate HTML blocks, end tags inside emphasis) kept producing
- * edge cases in both directions. For a release gate the two directions are not equal: a false FAIL
- * costs the author a rewording or a switch to a Markdown code fence; a false PASS ships a stale
- * claim. So a stale version inside HTML code fails the gate, by design — put code examples in
- * Markdown fences or code spans, which ARE hidden. (A current claim inside HTML `<pre>` does satisfy
- * the gate: a browser displays that text.) Tags are stripped with a quote-aware pattern, so
- * attribute values (`title="a > b"`) never leak into the visible text.
+ * - `stale` — what must NOT carry an old release line: everything except Markdown code (fenced and
+ *   indented blocks, inline code spans). HTML is kept VERBATIM — tags, attributes, comments, script
+ *   and style contents alike — so nothing inside HTML can hide a stale claim.
+ * - `current` — what a REQUIRED current claim must appear in: Markdown prose only. Every HTML block
+ *   is removed, and so is every paragraph, heading or table cell that contains any inline HTML (the
+ *   text between inline tags is not separable from them), so nothing in or near HTML can satisfy a
+ *   requirement.
  *
- * `<script>` and `<style>` are the one place HTML text is never displayed, so they would be a channel
- * for a hidden claim either way. Rather than model them, {@link checkVersionClaims} REFUSES any
- * checked Markdown page whose raw text contains `<script` or `<style` anywhere (any case, escaped or
- * inside code included): these pages have no legitimate need for either.
+ * Why no HTML parsing: seven review rounds each found another way an HTML model leaked — custom
+ * elements, quoted `>` / `<!--` / `<script>` in attributes, end tags inside emphasis, non-ASCII tag
+ * names, `<pre>` split across HTML blocks, script/style. Taking HTML verbatim for the stale check and
+ * dropping it for the current check makes both directions fail-safe with nothing to model, so the
+ * earlier comment stripper, tag stripper and `<script>`/`<style>` refusal are gone. The price: a
+ * stale version anywhere in HTML (even an attribute or comment) fails the gate, and a current claim
+ * must be written in Markdown, not HTML. Markdown code spans and fences ARE hidden from both views —
+ * use them to show an old version as code.
  *
- * Block and inline structure come from a real CommonMark parser (`marked`). A hand-rolled scanner
- * kept leaking edge cases — code spans across list items, indented code on a list marker line,
- * backtick fences with backticks in the info string — each a way for code to pass as a claim.
+ * The parser fixes the Markdown structure: code spans cannot cross list items, indented code on a
+ * list marker line is code, a backtick "fence" with backticks in its info string is not a fence.
+ * Each view keeps the SOURCE spelling of prose (`**`, `[x]`, escapes) because the claim patterns
+ * match Markdown syntax (`\*\*Works today`), and puts each heading at the start of a line as
+ * `## text` so heading-anchored patterns still work. List-item and blockquote content is prefixed
+ * (`- `, `> `), so a heading nested in either is not a top-level heading.
  *
- * The result keeps the SOURCE spelling of everything visible (`**`, `[x]`, escapes) because the
- * claim patterns match Markdown syntax (`\*\*Works today`), and puts each heading at the start of a
- * line as `## text` so heading-anchored patterns still work. List-item and blockquote content is
- * prefixed (`- `, `> `), so a heading nested in either is not a top-level heading.
+ * @param {string} text
+ * @returns {{ stale: string, current: string }}
  */
-export function visibleMarkdown(text) {
-  return renderBlocks(lexer(text.replace(/\r\n?/g, '\n'))).join('\n');
+export function markdownViews(text) {
+  const tokens = lexer(text.replace(/\r\n?/g, '\n'));
+  return {
+    stale: renderBlocks(tokens, true).join('\n'),
+    current: renderBlocks(tokens, false).join('\n'),
+  };
 }
 
-/** @returns {string[]} visible lines of a block-token list */
-function renderBlocks(tokens) {
+/** @returns {string[]} lines of a block-token list; `keepHtml` selects the view */
+function renderBlocks(tokens, keepHtml) {
   const out = [];
   for (const t of tokens) {
     switch (t.type) {
       case 'html':
-        out.push(...htmlVisible(t.raw).split('\n'));
+        if (keepHtml) out.push(...t.raw.split('\n'));
         break;
       case 'code':
       case 'space':
@@ -200,25 +204,27 @@ function renderBlocks(tokens) {
       case 'def':
         break;
       case 'heading':
-        out.push(`${'#'.repeat(t.depth)} ${renderInline(t.tokens)}`);
+        out.push(`${'#'.repeat(t.depth)} ${renderInline(t.tokens, keepHtml)}`);
         break;
       case 'paragraph':
       case 'text':
-        out.push(...(t.tokens ? renderInline(t.tokens) : t.raw).split('\n'));
+        out.push(...(t.tokens ? renderInline(t.tokens, keepHtml) : t.raw).split('\n'));
         break;
       case 'list':
-        for (const item of t.items) out.push(...prefixed('- ', renderBlocks(item.tokens)));
+        for (const item of t.items) {
+          out.push(...prefixed('- ', renderBlocks(item.tokens, keepHtml)));
+        }
         break;
       case 'blockquote':
-        out.push(...prefixed('> ', renderBlocks(t.tokens)));
+        out.push(...prefixed('> ', renderBlocks(t.tokens, keepHtml)));
         break;
       case 'table':
         for (const row of [t.header, ...t.rows]) {
-          out.push(row.map((cell) => renderInline(cell.tokens)).join(' | '));
+          out.push(row.map((cell) => renderInline(cell.tokens, keepHtml)).join(' | '));
         }
         break;
       default:
-        if (Array.isArray(t.tokens)) out.push(...renderBlocks(t.tokens));
+        if (Array.isArray(t.tokens)) out.push(...renderBlocks(t.tokens, keepHtml));
     }
   }
   return out;
@@ -226,52 +232,36 @@ function renderBlocks(tokens) {
 
 const prefixed = (prefix, lines) => lines.map((l) => prefix + l);
 
-/** Inline tokens back to their source text, minus code spans; inline HTML reduced to its text. */
-function renderInline(tokens) {
-  return tokens.map(inlineVisible).join('');
+/**
+ * Inline tokens back to their source text, minus code spans; inline HTML per the view. Inline HTML
+ * arrives as separate TAG tokens with the text between them as ordinary text tokens, so dropping
+ * only the tags would let `<script>claim</script>` (or any element) satisfy a requirement. The
+ * `current` view therefore drops the WHOLE inline run — paragraph, heading or table cell — that
+ * contains any inline HTML: a required claim must sit in a run with no HTML in it.
+ */
+function renderInline(tokens, keepHtml) {
+  if (!keepHtml && containsHtml(tokens)) return '';
+  return tokens.map((t) => inlineText(t, keepHtml)).join('');
 }
 
-/**
- * One HTML tag, attributes included. Quote-aware: a `>` inside a quoted attribute value does not end
- * the tag, so attribute text never reaches the visible output.
- */
-const HTML_TAG =
-  /<\/?[A-Za-z][\w:.-]*(?:\s+[^\s"'>\/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/g;
+const containsHtml = (tokens) =>
+  tokens.some((t) => t.type === 'html' || (Array.isArray(t.tokens) && containsHtml(t.tokens)));
 
-/**
- * The text an HTML fragment shows, conservatively: comments removed (an unclosed one runs to the end
- * of the fragment), tags stripped, EVERYTHING else kept — see {@link visibleMarkdown}.
- */
-export function htmlVisible(html) {
-  return html.replace(/<!--[\s\S]*?(?:-->|$)/g, '').replace(HTML_TAG, '');
-}
-
-function inlineVisible(t) {
+function inlineText(t, keepHtml) {
   if (t.type === 'codespan') return '';
-  if (t.type === 'html') return htmlVisible(t.raw);
+  if (t.type === 'html') return keepHtml ? t.raw : '';
   if (!Array.isArray(t.tokens) || t.tokens.length === 0) return t.raw;
   // A container (strong, em, link, del): keep its own delimiters from `raw`, replace each child's
-  // span of `raw` by that child's visible text.
+  // span of `raw` by that child's text in this view.
   let out = '';
   let cursor = 0;
   for (const child of t.tokens) {
     const at = t.raw.indexOf(child.raw, cursor);
-    if (at === -1) return renderInline(t.tokens); // raw not reconstructible: children alone
-    out += t.raw.slice(cursor, at) + inlineVisible(child);
+    if (at === -1) return renderInline(t.tokens, keepHtml); // raw not reconstructible: children
+    out += t.raw.slice(cursor, at) + inlineText(child, keepHtml);
     cursor = at + child.raw.length;
   }
   return out + t.raw.slice(cursor);
-}
-
-/**
- * 1-based line numbers of every line whose raw text contains `<script` or `<style` (any case,
- * any position — escaped, in code, or in an attribute alike). See {@link visibleMarkdown}.
- */
-export function scriptOrStyleLines(text) {
-  return text
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .flatMap((line, i) => (/<(?:script|style)/i.test(line) ? [i + 1] : []));
 }
 
 /**
@@ -342,27 +332,22 @@ export function checkVersionClaims({ version, read, surfaces = surfacesFor(versi
       continue;
     }
 
-    const visible = surface.file.endsWith('.md') ? visibleMarkdown(text) : text;
-
-    if (surface.file.endsWith('.md')) {
-      const refused = scriptOrStyleLines(text);
-      if (refused.length > 0) {
-        failures.push(
-          `${surface.file}:${refused.join(',')}: contains <script or <style — refused. A version-claim ` +
-            'page must not embed either: their text is never displayed, so it could hide or fake a ' +
-            'release claim. Remove it from this page.',
-        );
-      }
-    }
+    // Stale claims are looked for in everything but Markdown code (HTML verbatim); required claims
+    // must be in Markdown prose (HTML dropped). See markdownViews.
+    const { stale, current } = surface.file.endsWith('.md')
+      ? markdownViews(text)
+      : { stale: text, current: text };
 
     for (const { pattern, required } of surface.claims ?? []) {
-      const named = [...visible.matchAll(pattern)].map((m) => m.groups.line);
-      if (required && !named.includes(line)) {
+      const inProse = [...current.matchAll(pattern)].map((m) => m.groups.line);
+      if (required && !inProse.includes(line)) {
         failures.push(
-          `${surface.file}: makes no current-line claim for ${line}.x (expected ${pattern.source}) — ` +
-            `it cannot be describing what ${version} ships`,
+          `${surface.file}: makes no current-line claim for ${line}.x in Markdown prose (expected ` +
+            `${pattern.source}; text inside HTML does not count) — it cannot be describing what ` +
+            `${version} ships`,
         );
       }
+      const named = [...stale.matchAll(pattern)].map((m) => m.groups.line);
       const other = [...new Set(named.filter((l) => l !== line))];
       if (other.length > 0) {
         failures.push(
@@ -373,27 +358,34 @@ export function checkVersionClaims({ version, read, surfaces = surfacesFor(versi
     }
 
     if (surface.newestHeading !== undefined) {
-      const lines = [...visible.matchAll(surface.newestHeading)].flatMap((m) => {
-        const token = m[1];
-        const xLine = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.x$/.exec(token);
-        if (xLine !== null) return [[Number(xLine[1]), Number(xLine[2])]];
-        try {
-          const h = parseVersion(token);
-          return [[h.major, h.minor]];
-        } catch {
-          return []; // not a version heading
+      // The newest heading in prose must be the current line, AND no heading anywhere outside
+      // Markdown code (HTML included) may name a newer or other line as the newest.
+      const newestIn = (view) =>
+        [...view.matchAll(surface.newestHeading)]
+          .flatMap((m) => {
+            const token = m[1];
+            const xLine = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.x$/.exec(token);
+            if (xLine !== null) return [[Number(xLine[1]), Number(xLine[2])]];
+            try {
+              const h = parseVersion(token);
+              return [[h.major, h.minor]];
+            } catch {
+              return []; // not a version heading
+            }
+          })
+          .sort((a, b) => b[0] - a[0] || b[1] - a[1])[0];
+      for (const newest of [newestIn(current), newestIn(stale)]) {
+        if (newest === undefined || newest[0] !== v.major || newest[1] !== v.minor) {
+          failures.push(
+            `${surface.file}: its newest "Shipped in" heading is ${newest ? newest.join('.') : 'missing'}, ` +
+              `not the current line ${line}`,
+          );
+          break;
         }
-      });
-      const newest = lines.sort((a, b) => b[0] - a[0] || b[1] - a[1])[0];
-      if (newest === undefined || newest[0] !== v.major || newest[1] !== v.minor) {
-        failures.push(
-          `${surface.file}: its newest "Shipped in" heading is ${newest ? newest.join('.') : 'missing'}, ` +
-            `not the current line ${line}`,
-        );
       }
     }
 
-    if (surface.requireHeading && !surface.requireHeading.test(visible)) {
+    if (surface.requireHeading && !surface.requireHeading.test(current)) {
       failures.push(
         `${surface.file}: has no "## [${version}]" entry for the version being released`,
       );
