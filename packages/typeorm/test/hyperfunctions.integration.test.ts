@@ -41,6 +41,15 @@ Hypertable({ chunkInterval: '1 day' })(Reading);
 TimeColumn()(Reading.prototype, 'time');
 HypertablePrimaryKey()(Reading.prototype, 'time');
 
+// #299: the @TimeColumn PROPERTY differs from its DB column (`@Column({ name })`).
+class RenamedReading {}
+Entity('renamed_reading')(RenamedReading);
+PrimaryColumn({ type: 'timestamptz', name: 'recorded_at' })(RenamedReading.prototype, 'observedAt');
+Column({ type: 'double precision', name: 'reading_value' })(RenamedReading.prototype, 'value');
+Hypertable({ chunkInterval: '1 day' })(RenamedReading);
+TimeColumn()(RenamedReading.prototype, 'observedAt');
+HypertablePrimaryKey()(RenamedReading.prototype, 'observedAt');
+
 // Known dataset across two hourly buckets and two sensors.
 //   bucket 00:00 → (10,'a'),(20,'a'),(30,'b')   count 3 sum 60 avg 20 min 10 max 30 first 10 last 30
 //   bucket 01:00 → (40,'a'),(50,'b')            count 2 sum 90 avg 45 min 40 max 50 first 40 last 50
@@ -84,11 +93,12 @@ describe.skipIf(!IMAGE)('M2.0 hyperfunctions against real TimescaleDB', () => {
       username: 'postgres',
       password: 'test',
       database: 'test',
-      entities: [Reading as EntityClass],
+      entities: [Reading as EntityClass, RenamedReading as EntityClass],
       synchronize: false,
     });
     await ds.initialize();
     await ds.query(`DROP TABLE IF EXISTS "reading" CASCADE`);
+    await ds.query(`DROP TABLE IF EXISTS "renamed_reading" CASCADE`);
     await ds.synchronize();
     const qr = ds.createQueryRunner();
     try {
@@ -104,6 +114,10 @@ describe.skipIf(!IMAGE)('M2.0 hyperfunctions against real TimescaleDB', () => {
         sensorId,
         value,
       ]);
+      await ds.query(
+        `INSERT INTO "renamed_reading"("recorded_at","reading_value") VALUES ($1,$2)`,
+        [time, value],
+      );
     }
   }, 180_000);
 
@@ -350,5 +364,58 @@ describe.skipIf(!IMAGE)('M2.0 hyperfunctions against real TimescaleDB', () => {
         range: { from: '2024-01-01T04:00:00Z', to: '2024-01-01T00:00:00Z' },
       }),
     ).toThrowError(TimescaleError);
+  });
+
+  it('getTimeBucket buckets on the DB column of a renamed default time property (#299)', async () => {
+    const repo = createTimescale(ds).getRepository(RenamedReading);
+    const rows = await repo.getTimeBucket({
+      interval: '1 hour',
+      metrics: [
+        { alias: 'n', fn: 'count' },
+        { alias: 'total', fn: 'sum', column: 'value' },
+      ],
+      order: 'ASC',
+    });
+    expect(rows.map((r) => [toNumber(r.n), toNumber(r.total)])).toEqual([
+      [3, 60],
+      [2, 90],
+    ]);
+  });
+
+  it('a withRepository() copy runs its hyperfunctions INSIDE the transaction (#299)', async () => {
+    const repo = createTimescale(ds).getRepository(Reading);
+    const count = async (r: typeof repo): Promise<number> => {
+      const rows = await r.getTimeBucket({
+        interval: '1 day',
+        metrics: [{ alias: 'n', fn: 'count' }],
+      });
+      return rows.reduce((sum, row) => sum + (toNumber(row.n) ?? 0), 0);
+    };
+    const before = await count(repo);
+
+    const rollback = new Error('rollback');
+    let insideTx: number | undefined;
+    await expect(
+      ds.transaction(async (manager) => {
+        await manager.query(`INSERT INTO "reading"("time","sensorId","value") VALUES ($1,$2,$3)`, [
+          '2024-01-01T02:30:00Z',
+          'tx',
+          99,
+        ]);
+        const txRepo = manager.withRepository(repo);
+        // Uncommitted: visible only through the transaction's own connection.
+        insideTx = await count(txRepo);
+        // The query-builder escape hatch must follow the receiver too.
+        const raw = await txRepo
+          .timescaleQueryBuilder('r')
+          .queryBuilder.select('count(*)', 'n')
+          .getRawOne<{ n: string }>();
+        expect(Number(raw?.n)).toBe(before + 1);
+        throw rollback;
+      }),
+    ).rejects.toBe(rollback);
+
+    expect(insideTx).toBe(before + 1);
+    expect(await count(repo)).toBe(before); // rolled back; the outer repo never saw it
   });
 });

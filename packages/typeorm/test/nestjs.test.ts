@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 import { describe, expect, it } from 'vitest';
 import { Test } from '@nestjs/testing';
-import { Injectable, Module } from '@nestjs/common';
+import { Injectable, Module, Optional } from '@nestjs/common';
 import { DataSource, Repository } from 'typeorm';
 import { Hypertable, TimeColumn, HypertablePrimaryKey, TimescaleErrorCode } from '../src/index.js';
 import {
@@ -10,7 +10,7 @@ import {
   getTimescaleContextToken,
 } from '../src/nestjs/index.js';
 import { TimescaleBootstrap } from '../src/nestjs/timescale.module.js';
-import { getTimescaleBootstrapToken } from '../src/nestjs/tokens.js';
+import { getTimescaleBootstrapToken, InjectTimescaleRepository } from '../src/nestjs/tokens.js';
 import type { TimescaleContext } from '../src/index.js';
 
 class Metric {}
@@ -291,5 +291,140 @@ describe('TimescaleModule.forRootAsync', () => {
     const ctxB = ref.get<TimescaleContext>(getTimescaleContextToken('b'), { strict: false });
     expect(ctxA.dataSource).toBe(dsA);
     expect(ctxB.dataSource).toBe(dsB);
+  });
+});
+
+describe('TimescaleModule — #299 regressions', () => {
+  it('forFeature next to forRoot works with the DEFAULT scope (no global flag)', async () => {
+    const { ds } = stubDataSource(inSync);
+    const ref = await Test.createTestingModule({
+      imports: [
+        TimescaleModule.forRoot({ dataSource: ds, assert: false }),
+        TimescaleModule.forFeature([Metric]),
+      ],
+    }).compile();
+    expect(ref.get(getTimescaleRepositoryToken(Metric), { strict: false })).toBeInstanceOf(
+      Repository,
+    );
+  });
+
+  it('forFeature in another module works with the DEFAULT scope of forRootAsync', async () => {
+    const { ds } = stubDataSource(inSync);
+    @Module({ imports: [TimescaleModule.forFeature([Metric])] })
+    class FeatureModule {}
+    const ref = await Test.createTestingModule({
+      imports: [
+        TimescaleModule.forRootAsync({ useFactory: () => ({ dataSource: ds, assert: false }) }),
+        FeatureModule,
+      ],
+    }).compile();
+    expect(ref.get(getTimescaleRepositoryToken(Metric), { strict: false })).toBeInstanceOf(
+      Repository,
+    );
+  });
+
+  it('global: false really scopes the context — forFeature cannot resolve it', async () => {
+    const { ds } = stubDataSource(inSync);
+    await expect(
+      Test.createTestingModule({
+        imports: [
+          TimescaleModule.forRoot({ dataSource: ds, assert: false, global: false }),
+          TimescaleModule.forFeature([Metric]),
+        ],
+      }).compile(),
+    ).rejects.toThrow(/TimescaleContext:default/);
+  });
+
+  it('forFeature over a no-op context resolves undefined instead of crashing the boot', async () => {
+    @Injectable()
+    class UsesRepo {
+      constructor(
+        @Optional()
+        @InjectTimescaleRepository(Metric)
+        readonly repo: Repository<Metric> | undefined,
+      ) {}
+    }
+    @Module({ imports: [TimescaleModule.forFeature([Metric])], providers: [UsesRepo] })
+    class FeatureModule {}
+    const ref = await Test.createTestingModule({
+      imports: [TimescaleModule.forRootAsync({ useFactory: () => undefined }), FeatureModule],
+    }).compile();
+    expect(ref.get(getTimescaleRepositoryToken(Metric), { strict: false })).toBeUndefined();
+    expect(ref.get(UsesRepo, { strict: false }).repo).toBeUndefined();
+    await expect(ref.init()).resolves.toBeDefined();
+    await ref.close();
+  });
+
+  it('rejects a forRootAsync factory result whose name disagrees with the registered one', async () => {
+    const { ds } = stubDataSource(inSync);
+    await expect(
+      Test.createTestingModule({
+        imports: [
+          TimescaleModule.forRootAsync({
+            useFactory: () => ({ dataSource: ds, name: 'timeseries', assert: false }),
+          }),
+        ],
+      }).compile(),
+    ).rejects.toMatchObject({
+      code: TimescaleErrorCode.INVALID_ARGUMENT,
+      message: expect.stringMatching(/returned name 'timeseries'.*registered as 'default'/s),
+    });
+  });
+
+  it('rejects a forRootAsync factory result whose global disagrees', async () => {
+    const { ds } = stubDataSource(inSync);
+    await expect(
+      Test.createTestingModule({
+        imports: [
+          TimescaleModule.forRootAsync({
+            useFactory: () => ({ dataSource: ds, global: false, assert: false }),
+          }),
+        ],
+      }).compile(),
+    ).rejects.toThrow(/returned global: false/);
+  });
+
+  it('the documented form — name on the async options — registers under that name', async () => {
+    const { ds } = stubDataSource(inSync);
+    const ref = await Test.createTestingModule({
+      imports: [
+        TimescaleModule.forRootAsync({
+          name: 'timeseries',
+          useFactory: () => ({ dataSource: ds, assert: false }),
+        }),
+        TimescaleModule.forFeature([Metric], 'timeseries'),
+      ],
+    }).compile();
+    expect(
+      ref.get<TimescaleContext>(getTimescaleContextToken('timeseries'), { strict: false })
+        .dataSource,
+    ).toBe(ds);
+    expect(
+      ref.get(getTimescaleRepositoryToken(Metric, 'timeseries'), { strict: false }),
+    ).toBeInstanceOf(Repository);
+  });
+
+  it('passes continuousAggregates to the boot-time check', async () => {
+    const { ContinuousAggregate, BucketColumn, AggregateColumn } = await import('../src/index.js');
+    class MetricHourly {}
+    ContinuousAggregate({ name: 'metric_hourly', source: Metric, bucket: '1 hour' })(MetricHourly);
+    BucketColumn()(MetricHourly.prototype, 'bucket');
+    AggregateColumn({ fn: 'count' })(MetricHourly.prototype, 'n');
+
+    const { ds, queries } = stubDataSource(inSync);
+    const ref = await Test.createTestingModule({
+      imports: [
+        TimescaleModule.forRoot({
+          dataSource: ds,
+          assert: 'warn',
+          logger: () => undefined,
+          continuousAggregates: [MetricHourly],
+        }),
+      ],
+    }).compile();
+    const boot = ref.get<TimescaleBootstrap>(getTimescaleBootstrapToken(), { strict: false });
+    const drift = await boot.onApplicationBootstrap();
+    expect(drift).toBeUndefined();
+    expect(queries.some((q) => q.includes('continuous_aggregates'))).toBe(true);
   });
 });

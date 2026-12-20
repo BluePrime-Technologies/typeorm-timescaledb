@@ -5,13 +5,19 @@ import type { HypertableOptions, TimescaleEntityMetadata } from '@blueprime/time
 type Ctor = abstract new (...args: never[]) => unknown;
 
 /**
- * Module-private metadata store, keyed by the entity **constructor**.
+ * Metadata store, keyed by the entity **constructor**.
  *
  * Deliberately a `WeakMap` — NOT TypeORM's global metadata args storage, NOT
  * `Reflect.defineMetadata`, and NEVER a prototype mutation. This is the rule that
  * makes the predecessor's "import patches `DataSource.prototype` globally" bug
  * structurally impossible here, and it lets entity metadata be garbage-collected
  * with the class.
+ *
+ * The WeakMaps live in ONE process-wide registry ({@link metadataRegistry}), not in this module's
+ * scope. The package ships separate ESM and CommonJS builds, and a process can load both: the CLI
+ * bin is ESM, while a CommonJS project's entity file `require`s the CJS build. With module-scoped
+ * maps the decorators wrote into the CJS copy and the CLI read the empty ESM copy — `check`, `push`
+ * and `generate` silently saw no hypertables (#299).
  */
 interface MutableEntityMeta {
   /** True only once `@Hypertable` has run on this constructor (a stray `@TimeColumn` is not enough). */
@@ -21,7 +27,34 @@ interface MutableEntityMeta {
   primaryKeyColumns: string[];
 }
 
-const store = new WeakMap<object, MutableEntityMeta>();
+/**
+ * The process-wide registry shared by every loaded copy of this package. One non-enumerable,
+ * `Symbol.for`-keyed property on `globalThis` — the only global this package defines, and it holds
+ * nothing but these two WeakMaps (still keyed by constructor, still collectable). The `v1` suffix is
+ * the SHAPE version: a future incompatible layout must use a new key rather than read this one.
+ */
+const REGISTRY_KEY = Symbol.for('typeorm-timescaledb.metadata.v1');
+
+interface MetadataRegistry {
+  readonly entities: WeakMap<object, MutableEntityMeta>;
+  readonly caggs: WeakMap<object, MutableCaggMeta>;
+}
+
+function metadataRegistry(): MetadataRegistry {
+  const host = globalThis as unknown as Record<symbol, MetadataRegistry | undefined>;
+  const existing = host[REGISTRY_KEY];
+  if (existing !== undefined) return existing;
+  const created: MetadataRegistry = { entities: new WeakMap(), caggs: new WeakMap() };
+  Object.defineProperty(globalThis, REGISTRY_KEY, {
+    value: created,
+    enumerable: false,
+    writable: false,
+    configurable: false,
+  });
+  return created;
+}
+
+const store = metadataRegistry().entities;
 
 function ensure(ctor: object): MutableEntityMeta {
   let meta = store.get(ctor);
@@ -97,14 +130,20 @@ export function hasTimescaleMetadata(ctor: Ctor): boolean {
  *
  * Only enforced when the entity HAS a primary key — a hypertable with no unique constraint is legal
  * (TimescaleDB just needs any unique/primary key to contain every partitioning column). Compares
- * property names (both sides are entity property names, before the DB-name mapping).
+ * PHYSICAL columns: pass the partitioning columns already mapped to DB names. Comparing property
+ * names was wrong for embedded columns — a top-level `time` and a primary embedded `audit.time`
+ * share the property name `time`, so the check passed while the hypertable was partitioned on the
+ * non-key column (#299). `databaseName` falls back to `propertyName` for partial metadata shapes.
  *
  * @throws {TimescaleError} `TSDB_INVALID_HYPERTABLE_PK` if the PK omits a partitioning column.
  */
 export function assertTypeOrmPrimaryKeyIncludesPartitioning(
   em: {
     readonly tableName: string;
-    readonly primaryColumns?: ReadonlyArray<{ readonly propertyName: string }>;
+    readonly primaryColumns?: ReadonlyArray<{
+      readonly propertyName: string;
+      readonly databaseName?: string;
+    }>;
   },
   partitioningColumns: readonly string[],
 ): void {
@@ -112,7 +151,7 @@ export function assertTypeOrmPrimaryKeyIncludesPartitioning(
   // shapes that don't (→ treat as no PK, i.e. no enforcement — never crash on partial metadata).
   const columns = em.primaryColumns ?? [];
   if (columns.length === 0) return; // no PK constraint → create_hypertable is unconstrained
-  const pk = new Set(columns.map((c) => c.propertyName));
+  const pk = new Set(columns.map((c) => c.databaseName ?? c.propertyName));
   const missing = partitioningColumns.filter((c) => !pk.has(c));
   if (missing.length > 0) {
     throw new TimescaleError(
@@ -124,8 +163,8 @@ export function assertTypeOrmPrimaryKeyIncludesPartitioning(
 }
 
 // ---------------------------------------------------------------------------
-// Continuous-aggregate metadata (M2.5b) — a separate WeakMap store, same rules:
-// keyed by the entity constructor, never a prototype / global mutation.
+// Continuous-aggregate metadata (M2.5b) — a separate WeakMap in the same shared registry, same
+// rules: keyed by the entity constructor, never a prototype mutation.
 // ---------------------------------------------------------------------------
 
 /** One aggregate output column of a continuous aggregate. */
@@ -196,7 +235,7 @@ interface MutableCaggMeta {
   refresh?: CaggRefreshPolicy;
 }
 
-const caggStore = new WeakMap<object, MutableCaggMeta>();
+const caggStore = metadataRegistry().caggs;
 
 function ensureCagg(ctor: object): MutableCaggMeta {
   let meta = caggStore.get(ctor);

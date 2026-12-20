@@ -128,7 +128,7 @@ export interface LoadedDataSourceModule {
  * `continuousAggregates` export.
  *
  * The convention exists because continuous aggregates **cannot be discovered**: their metadata
- * lives in a module-private WeakMap and the classes are not TypeORM entities, so nothing on the
+ * lives in a WeakMap keyed by class and the classes are not TypeORM entities, so nothing on the
  * DataSource can reach them. Exporting the array is the smallest thing a user can do to make
  * `check`/`push` see them, and it mirrors how the DataSource itself is exported.
  *

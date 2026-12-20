@@ -12,6 +12,8 @@ import {
   getTimescaleMetadata,
   type ContinuousAggregateMeta,
 } from '../decorators/index.js';
+import { defaultSchemaOf } from './default-schema.js';
+import { propertyToColumn } from './column-map.js';
 
 type Ctor = abstract new (...args: never[]) => unknown;
 
@@ -187,13 +189,13 @@ function resolveOne(dataSource: DataSource, caggCtor: Ctor): ResolvedCagg {
     }
     // Group/aggregate columns + the time column reference SOURCE columns — resolve
     // property -> databaseName via the source entity (honours @Column({ name })).
-    const srcDb = new Map<string, string>(
-      (sourceEm.columns ?? []).map((c) => [c.propertyName, c.databaseName]),
-    );
-    srcToDb = (property) => srcDb.get(property) ?? property;
+    srcToDb = propertyToColumn(sourceEm.columns, sourceEm.tableName);
     srcTimeProp = meta.timeColumn ?? sourceHt.timeColumn ?? sourceHt.options.timeColumn;
-    sourceRef = sourceEm.schema ? `${sourceEm.schema}.${sourceEm.tableName}` : sourceEm.tableName;
-    qualifiedSource = `${sourceEm.schema ?? 'public'}.${sourceEm.tableName}`;
+    // The source TABLE lives where TypeORM created it: its schema, else the connection's search
+    // schema (#289). Qualified explicitly because the SQL builder pins a bare name to `public` —
+    // so for a `public` search schema this renders byte-identically to the old bare name.
+    qualifiedSource = `${sourceEm.schema ?? defaultSchemaOf(dataSource)}.${sourceEm.tableName}`;
+    sourceRef = qualifiedSource;
     sourceLabel = sourceEm.tableName;
   }
 

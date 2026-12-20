@@ -329,12 +329,32 @@ export async function introspect(
       // Enriched read first; the public-view-only fallback if the internal catalog has moved.
       // `degradedCaggRead` changes how hierarchy and refresh are resolved below, because the
       // fallback carries different columns — it does not change what is reported.
+      //
+      // The enriched read runs under a SAVEPOINT. Without one, a failed CAGGS_SQL aborts the whole
+      // transaction, so the fallback could never succeed — it always died with 25P02 ("current
+      // transaction is aborted") and the bare catch had thrown away the real cause (#299).
       let caggRows: CaggRow[];
       let degradedCaggRead = false;
+      await runner.query('SAVEPOINT tsdb_introspect_caggs');
       try {
         caggRows = await runner.query(CAGGS_SQL);
-      } catch {
-        caggRows = await runner.query(CAGGS_FALLBACK_SQL);
+        await runner.query('RELEASE SAVEPOINT tsdb_introspect_caggs');
+      } catch (enrichedError) {
+        await runner.query('ROLLBACK TO SAVEPOINT tsdb_introspect_caggs');
+        try {
+          caggRows = await runner.query(CAGGS_FALLBACK_SQL);
+        } catch (fallbackError) {
+          throw new TimescaleError(
+            TimescaleErrorCode.INVALID_ARGUMENT,
+            `could not read continuous aggregates: the catalog query failed ` +
+              `(${errorMessage(enrichedError)}) and so did the public-view fallback ` +
+              `(${errorMessage(fallbackError)})`,
+            {
+              enrichedError: errorMessage(enrichedError),
+              fallbackError: errorMessage(fallbackError),
+            },
+          );
+        }
         degradedCaggRead = true;
       }
 
@@ -454,4 +474,8 @@ export async function introspect(
   } finally {
     await runner.release();
   }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

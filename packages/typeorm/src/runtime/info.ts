@@ -1,5 +1,6 @@
 import type { DataSource } from 'typeorm';
 import { TimescaleError, TimescaleErrorCode } from '@blueprime/timescaledb-core';
+import { defaultSchemaOf } from './default-schema.js';
 
 /**
  * Typed, read-only accessors over `timescaledb_information.*` — hypertables, chunks,
@@ -42,9 +43,9 @@ function splitQualified(table: string): { schema?: string; name: string } {
 /**
  * Resolve the schema a `hypertable` filter should be scoped to. An UNQUALIFIED name must never widen
  * to "every schema": in a schema-per-tenant layout two tenants each own a `metrics` hypertable, and
- * an unscoped predicate would return the other tenant's rows. Mirrors the migration generator's rule
- * — an unqualified name resolves against the DataSource's configured schema, falling back to
- * `public` — so results are deterministic rather than `search_path`-dependent.
+ * an unscoped predicate would return the other tenant's rows. An unqualified name resolves the way
+ * PostgreSQL resolves the entity's own DDL: the DataSource's configured schema, else the
+ * connection's search schema, else `public` (see `defaultSchemaOf`, #289).
  */
 function resolveFilterSchema(
   dataSource: DataSource,
@@ -52,8 +53,7 @@ function resolveFilterSchema(
 ): { schema: string; name: string } {
   const { schema, name } = splitQualified(table);
   if (schema !== undefined) return { schema, name };
-  const configured = (dataSource.options as { schema?: string }).schema;
-  return { schema: configured ?? 'public', name };
+  return { schema: defaultSchemaOf(dataSource), name };
 }
 
 // ---------------------------------------------------------------------------

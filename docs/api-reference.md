@@ -251,8 +251,15 @@ T-Digest percentiles, and DataSource-wide operational introspection (see
 ### `repo.getTimeBucket(options)`
 
 Typed `time_bucket` convenience method. It resolves entity property names to DB
-columns, validates supported aggregate names, binds range values as parameters,
-and returns raw rows.
+columns — including the entity's default `@TimeColumn` — validates supported
+aggregate names, binds range values as parameters, and returns raw rows. `origin`
+and gap-fill bounds are refused on a time column that is `timestamp` without time
+zone (including a `Date` property with no explicit type), because PostgreSQL would
+reinterpret every value in the session time zone.
+
+All repository helpers run against the repository they are called on, so a copy
+made with `manager.withRepository(repo)` inside a transaction queries through that
+transaction.
 
 Related exported types:
 
@@ -833,8 +840,7 @@ interface PlanMigrationOptions {
   deliberately with `push --apply --allow-refused`); an existing hypertable
   with two indexes of the auto-index shape that no entity declares; an index
   or `@Unique` constraint declared under an auto index's name when TypeORM's
-  diff would change or collide with it; a schema-less hypertable entity on a
-  connection whose search schema is not `public` (#289); the auto indexes
+  diff would change or collide with it; the auto indexes
   changing while it runs; a hypertable whose table neither exists nor is
   created by TypeORM's diff (typically `@Entity({ synchronize: false })`); an
   ordinary table to convert that already holds rows, or that is declaratively
@@ -880,7 +886,8 @@ interface ComposeOptions {
   readonly mode?: 'filter' | 'strict'; // default 'filter'
   readonly continuousAggregates?: ReadonlyArray<abstract new (...args: never[]) => unknown>;
   // default: the connection's search schema (current_schema()), then the
-  // DataSource's `schema` option, then 'public'
+  // DataSource's `schema` option, then 'public'. When the driver exposes a
+  // search schema, an override that disagrees with it is refused.
   readonly defaultSchema?: string;
 }
 
@@ -989,9 +996,16 @@ import { TimescaleModule } from 'typeorm-timescaledb/nestjs';
 ```
 
 - `TimescaleModule.forRoot(options)` registers a DataSource-scoped Timescale
-  context.
+  context. It is global by default (`global: true`); `global: false` scopes it to
+  the importing module, where `forFeature` cannot reach it. `continuousAggregates`
+  adds `@ContinuousAggregate` classes to the boot-time drift check.
+- `TimescaleModule.forRootAsync(options)` is the async form. `name` and `global`
+  go on these options, not in the `useFactory` result (a disagreeing factory
+  result is rejected at startup). A factory resolving `undefined` registers a
+  no-op context.
 - `TimescaleModule.forFeature(entities, name?)` registers one
-  `TimescaleRepository` provider per `@Hypertable` entity class.
+  `TimescaleRepository` provider per `@Hypertable` entity class. Over a no-op
+  context each provider resolves `undefined` (inject it `@Optional()`).
 - `InjectTimescaleRepository(entity, name?)` injects a Timescale repository.
 - `InjectTimescaleContext(name?)` injects the DataSource-scoped Timescale context.
 - `getTimescaleRepositoryToken(entity, name?)` returns a repository provider token.

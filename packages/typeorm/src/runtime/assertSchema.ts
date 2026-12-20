@@ -19,6 +19,8 @@ import {
   getContinuousAggregateMeta,
   assertTypeOrmPrimaryKeyIncludesPartitioning,
 } from '../decorators/index.js';
+import { defaultSchemaOf } from './default-schema.js';
+import { propertyToColumn } from './column-map.js';
 
 type Ctor = abstract new (...args: never[]) => unknown;
 
@@ -165,21 +167,19 @@ export async function assertSchema(
     if (!meta) continue;
     validateHypertableMetadata(meta, em.tableName);
 
-    const dbColumn = new Map<string, string>(
-      (em.columns ?? []).map((c) => [c.propertyName, c.databaseName]),
-    );
-    const toDb = (property: string): string => dbColumn.get(property) ?? property;
+    const toDb = propertyToColumn(em.columns, em.tableName);
 
     const timeColumn = meta.timeColumn ?? meta.options.timeColumn;
     if (timeColumn === undefined) continue; // validateHypertableMetadata already guarantees this
     // A plain TypeORM @PrimaryColumn key that omits a partitioning column is caught here at boot,
-    // not at first write with a raw Postgres error (partitioning columns are property names).
+    // not at first write with a raw Postgres error. Compared as PHYSICAL columns (#299).
     assertTypeOrmPrimaryKeyIncludesPartitioning(em, [
-      timeColumn,
-      ...(meta.options.spacePartition ? [meta.options.spacePartition.column] : []),
+      toDb(timeColumn),
+      ...(meta.options.spacePartition ? [toDb(meta.options.spacePartition.column)] : []),
     ]);
 
-    const schema = em.schema ?? 'public';
+    // Where TypeORM really created a schema-less entity: the search schema, not an assumed public.
+    const schema = em.schema ?? defaultSchemaOf(dataSource);
     const expected: ExpectedHypertable = {
       table: `${schema}.${em.tableName}`,
       timeColumn: toDb(timeColumn),

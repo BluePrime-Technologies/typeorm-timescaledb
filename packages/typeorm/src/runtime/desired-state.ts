@@ -13,6 +13,8 @@ import {
 } from '@blueprime/timescaledb-core';
 import { getTimescaleMetadata, hasTimescaleMetadata } from '../decorators/index.js';
 import { resolveContinuousAggregates } from './cagg-resolve.js';
+import { defaultSchemaOf } from './default-schema.js';
+import { propertyToColumn } from './column-map.js';
 
 type Ctor = abstract new (...args: never[]) => unknown;
 
@@ -76,6 +78,7 @@ export function compileDesiredState(
     );
   }
 
+  const defaultSchema = defaultSchemaOf(dataSource);
   const entities = dataSource.entityMetadatas
     .filter((em) => typeof em.target === 'function' && hasTimescaleMetadata(em.target as Ctor))
     .sort((a, b) => a.tableName.localeCompare(b.tableName));
@@ -105,13 +108,12 @@ export function compileDesiredState(
     // Decorators capture the entity PROPERTY name; the IR carries the physical column, so the diff
     // compares against introspect()'s catalog names. Falls back to the name as-is when no column
     // metadata is present (mirrors generate.ts).
-    const dbColumn = new Map<string, string>(
-      (em.columns ?? []).map((c) => [c.propertyName, c.databaseName]),
-    );
-    const toDb = (property: string): string => dbColumn.get(property) ?? property;
+    const toDb = propertyToColumn(em.columns, em.tableName);
 
-    // Always schema-qualify (default public) so desired state compares directly to introspect().
-    const table = `${em.schema ?? 'public'}.${em.tableName}`;
+    // Always schema-qualify so desired state compares directly to introspect(). A schema-less
+    // entity lives where TypeORM actually creates it — the connection's search schema — not in an
+    // assumed `public` (#289).
+    const table = `${em.schema ?? defaultSchema}.${em.tableName}`;
     const space = meta.options.spacePartition;
 
     // Time dimension first, then space — the order introspect() reports (and the M4.0 round-trip asserts).

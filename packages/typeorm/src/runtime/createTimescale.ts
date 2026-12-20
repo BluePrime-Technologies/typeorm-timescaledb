@@ -303,7 +303,7 @@ export function createTimescale(dataSource: DataSource): TimescaleContext {
 
       const repo = dataSource.getRepository<T>(entity);
       // validateHypertableMetadata guarantees a time column exists (from @TimeColumn
-      // or options.timeColumn) — resolve it for the time_bucket convenience.
+      // or options.timeColumn). It is the PROPERTY name; every helper maps it to the DB column.
       const timeColumn = meta.timeColumn ?? meta.options.timeColumn;
       if (timeColumn === undefined) {
         throw new TimescaleError(
@@ -318,84 +318,98 @@ export function createTimescale(dataSource: DataSource): TimescaleContext {
       // plain `getRepository(Entity)`. Object.create keeps the cached repo untouched
       // (the wrapper inherits its methods via the prototype chain) — and we still
       // never touch Repository.prototype.
+      // Every method runs against its RECEIVER, not the repository captured here. TypeORM's
+      // `manager.withRepository(repo)` (the documented way to use a custom repository inside a
+      // transaction) builds a NEW Repository bound to the transaction's manager and copies these own
+      // properties onto it. A method that closed over `repo` kept querying through the ORIGINAL
+      // manager, so a transactional `getTimeBucket` silently ran outside the transaction (#299).
+      // A detached call (`const { getTimeBucket } = repo`) has no usable receiver and falls back
+      // to the captured repository, which is what it always used.
+      const self = (receiver: unknown): Repository<T> =>
+        typeof receiver === 'object' &&
+        receiver !== null &&
+        typeof (receiver as { createQueryBuilder?: unknown }).createQueryBuilder === 'function' &&
+        (receiver as { manager?: unknown }).manager !== undefined
+          ? (receiver as Repository<T>)
+          : repo;
       const augmented = Object.create(repo) as TimescaleRepository<T>;
       return Object.assign(augmented, {
         timescaleMetadata: meta,
         timescaleQueryBuilder(alias = 'e'): TimescaleQueryBuilder<T> {
-          return new TimescaleQueryBuilder<T>(repo.createQueryBuilder(alias));
+          return new TimescaleQueryBuilder<T>(self(this).createQueryBuilder(alias));
         },
         getTimeBucket(options: GetTimeBucketOptions): Promise<TimeBucketRow[]> {
-          return getTimeBucket(repo, timeColumn, options);
+          return getTimeBucket(self(this), timeColumn, options);
         },
         getCandlesticks(options: GetCandlesticksOptions): Promise<Candle[]> {
-          return getCandlesticks(repo, timeColumn, options);
+          return getCandlesticks(self(this), timeColumn, options);
         },
         approxCountDistinct(options: ApproxCountDistinctOptions): Promise<string> {
-          return approxCountDistinct(repo, timeColumn, options);
+          return approxCountDistinct(self(this), timeColumn, options);
         },
         getStats(options: GetStatsOptions): Promise<StatsSummary | null> {
-          return getStats(repo, timeColumn, options);
+          return getStats(self(this), timeColumn, options);
         },
         getRegression(options: GetRegressionOptions): Promise<Regression | null> {
-          return getRegression(repo, timeColumn, options);
+          return getRegression(self(this), timeColumn, options);
         },
         getPercentiles(options: GetPercentilesOptions): Promise<PercentileResult | null> {
-          return getPercentiles(repo, timeColumn, options);
+          return getPercentiles(self(this), timeColumn, options);
         },
         getPercentileRanks(options: GetPercentileRanksOptions): Promise<number[] | null> {
-          return getPercentileRanks(repo, timeColumn, options);
+          return getPercentileRanks(self(this), timeColumn, options);
         },
         getTDigestPercentiles(
           options: GetTDigestPercentilesOptions,
         ): Promise<TDigestResult | null> {
-          return getTDigestPercentiles(repo, timeColumn, options);
+          return getTDigestPercentiles(self(this), timeColumn, options);
         },
         getTDigestPercentileRanks(
           options: GetTDigestPercentileRanksOptions,
         ): Promise<number[] | null> {
-          return getTDigestPercentileRanks(repo, timeColumn, options);
+          return getTDigestPercentileRanks(self(this), timeColumn, options);
         },
         getCounterAgg(options: GetCounterAggOptions): Promise<CounterSummary | null> {
-          return getCounterAgg(repo, timeColumn, options);
+          return getCounterAgg(self(this), timeColumn, options);
         },
         getTimeWeight(options: GetTimeWeightOptions): Promise<TimeWeight | null> {
-          return getTimeWeight(repo, timeColumn, options);
+          return getTimeWeight(self(this), timeColumn, options);
         },
         getStateDurations(options: GetStateDurationsOptions): Promise<StateDuration[]> {
-          return getStateDurations(repo, timeColumn, options);
+          return getStateDurations(self(this), timeColumn, options);
         },
         getStateTimeline(options: GetStateTimelineOptions): Promise<StateInterval[]> {
-          return getStateTimeline(repo, timeColumn, options);
+          return getStateTimeline(self(this), timeColumn, options);
         },
         getStateAt(options: GetStateAtOptions): Promise<string | null> {
-          return getStateAt(repo, timeColumn, options);
+          return getStateAt(self(this), timeColumn, options);
         },
         getStatePeriods(options: GetStatePeriodsOptions): Promise<Period[]> {
-          return getStatePeriods(repo, timeColumn, options);
+          return getStatePeriods(self(this), timeColumn, options);
         },
         getMostCommonValues(options: GetMostCommonValuesOptions): Promise<MostCommonValue[]> {
-          return getMostCommonValues(repo, timeColumn, options);
+          return getMostCommonValues(self(this), timeColumn, options);
         },
         getTopN(options: GetTopNOptions): Promise<string[]> {
-          return getTopN(repo, timeColumn, options);
+          return getTopN(self(this), timeColumn, options);
         },
         getHeartbeatHealth(options: HeartbeatWindow): Promise<HeartbeatHealth | null> {
-          return getHeartbeatHealth(repo, timeColumn, options);
+          return getHeartbeatHealth(self(this), timeColumn, options);
         },
         getLiveRanges(options: HeartbeatWindow): Promise<Period[]> {
-          return getLiveRanges(repo, timeColumn, options);
+          return getLiveRanges(self(this), timeColumn, options);
         },
         getDeadRanges(options: HeartbeatWindow): Promise<Period[]> {
-          return getDeadRanges(repo, timeColumn, options);
+          return getDeadRanges(self(this), timeColumn, options);
         },
         isLiveAt(options: IsLiveAtOptions): Promise<boolean | null> {
-          return isLiveAt(repo, timeColumn, options);
+          return isLiveAt(self(this), timeColumn, options);
         },
         downsampleLTTB(options: DownsampleOptions): Promise<DownsampledPoint[]> {
-          return downsampleLTTB(repo, timeColumn, options);
+          return downsampleLTTB(self(this), timeColumn, options);
         },
         downsampleASAP(options: DownsampleOptions): Promise<DownsampledPoint[]> {
-          return downsampleASAP(repo, timeColumn, options);
+          return downsampleASAP(self(this), timeColumn, options);
         },
       });
     },

@@ -302,6 +302,46 @@ describe.skipIf(!TOOLKIT_IMAGE)('M2.2 toolkit features (toolkit image)', () => {
     expect(s?.skewness).toBeCloseTo(0, 6);
   });
 
+  it('a toolkit helper works inside a transaction on a ONE-connection pool (#299)', async () => {
+    // A fresh DataSource, so the toolkit-presence cache is cold. The transaction holds the only
+    // pooled connection: the presence probe must run ON it, and the helper must see the
+    // transaction's uncommitted row. Before the fix the probe asked the pool for a second
+    // connection and waited until the connection timeout.
+    const opts = ds.options as { host?: string; port?: number };
+    const single = new DataSource({
+      type: 'postgres',
+      host: opts.host,
+      port: opts.port,
+      username: 'postgres',
+      password: 'test',
+      database: 'test',
+      entities: [Reading as EntityClass],
+      poolSize: 1,
+      extra: { connectionTimeoutMillis: 5_000 },
+    });
+    await single.initialize();
+    try {
+      const repo = createTimescale(single).getRepository(Reading);
+      const rollback = new Error('rollback');
+      let inside: number | undefined;
+      await expect(
+        single.transaction(async (manager) => {
+          await manager.query('INSERT INTO "reading"("ts","x","y") VALUES ($1,$2,$3)', [
+            '2024-03-01T00:00:00Z',
+            100,
+            100,
+          ]);
+          inside = (await manager.withRepository(repo).getStats({ valueColumn: 'x' }))?.numVals;
+          throw rollback;
+        }),
+      ).rejects.toBe(rollback);
+      expect(inside).toBe(6); // the 5 committed rows + the uncommitted one
+      expect((await repo.getStats({ valueColumn: 'x' }))?.numVals).toBe(5);
+    } finally {
+      await single.destroy();
+    }
+  }, 60_000);
+
   it('getStats honours the population method and a range filter', async () => {
     const repo = createTimescale(ds).getRepository(Reading);
     // population variance over x = [1..5] is 2 (stddev √2).

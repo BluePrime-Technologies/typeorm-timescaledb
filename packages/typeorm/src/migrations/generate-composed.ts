@@ -8,6 +8,7 @@ import {
   type SchemaStateIR,
 } from '@blueprime/timescaledb-core';
 import { describeOperation } from '../cli/format-plan.js';
+import { connectionSearchSchema } from '../runtime/default-schema.js';
 import { previewPushPlan } from '../runtime/push.js';
 import { readCatalogAutoIndexes } from './auto-indexes.js';
 import { composeMigration, type ComposedMigration } from './compose.js';
@@ -48,7 +49,10 @@ export interface ComposeOptions {
    * The schema an unqualified TypeORM statement resolves to. Default: the connection's search
    * schema (`current_schema()`, which is what Postgres itself resolves an unqualified name against
    * and what TypeORM omits from the SQL it writes), else the DataSource's `schema` option, else
-   * `public`.
+   * `public`. Only meaningful for a driver that does not expose its search schema: when it does,
+   * TypeORM's SQL and the TimescaleDB half are both derived from the real one, so an override that
+   * disagrees with it is refused (it would guard and target a different schema than the statements
+   * actually touch).
    */
   readonly defaultSchema?: string;
 }
@@ -77,7 +81,6 @@ export interface ComposeOptions {
  * - an existing hypertable whose TimescaleDB index cannot be told apart from a user's;
  * - an index or constraint an entity declares under the name of an auto-shaped index, when TypeORM's
  *   diff would change or collide with it;
- * - a schema-less hypertable entity on a connection whose search schema is not `public` (#289);
  * - the auto indexes changing while the migration is being generated;
  * - in `'strict'` mode, any TypeORM statement that targets a TimescaleDB-owned object.
  *
@@ -104,16 +107,11 @@ export async function generateComposedMigration(
     options.continuousAggregates !== undefined
       ? { continuousAggregates: options.continuousAggregates }
       : {};
-  const defaultSchema =
-    options.defaultSchema ??
-    (dataSource.driver as { readonly searchSchema?: string }).searchSchema ??
-    (dataSource.options as { readonly schema?: string }).schema ??
-    'public';
+  const defaultSchema = resolveComposeSchema(dataSource, options.defaultSchema);
 
   // TimescaleDB's half: the same plan `check` shows, so the two can never disagree. Ownership below
   // is derived from the SAME current/desired states the plan came from — one view of the database.
   const { plan, current, desired } = await previewPushPlan(dataSource, caggOption);
-  assertSchemasAgree(dataSource, desired);
   const advisories = plan.advisories ?? [];
 
   const blocking = advisories.filter((a) => a.kind === 'not-expressible');
@@ -293,7 +291,77 @@ export async function generateComposedMigration(
     options.mode ?? 'filter',
   );
   await assertNoExclusionUnderColumnstore(dataSource, composed.up, qualifySql);
-  return advisories.length > 0 ? { ...composed, advisories } : composed;
+  const guarded = withSearchSchemaGuard(composed, defaultSchema);
+  return advisories.length > 0 ? { ...guarded, advisories } : guarded;
+}
+
+/**
+ * The schema unqualified names in this migration resolve to. TypeORM omits the schema from its SQL
+ * exactly when it equals `driver.searchSchema` (`PostgresQueryRunner.escapePath`), and desired state
+ * is compiled from the same connection — so when the driver exposes a search schema, that is the
+ * only correct answer. An explicit `defaultSchema` that disagrees would make the search-schema guard
+ * and the schema-qualified TimescaleDB statements point at a schema the TypeORM half does not
+ * touch; it is refused rather than honoured.
+ */
+function resolveComposeSchema(dataSource: DataSource, override: string | undefined): string {
+  const search = connectionSearchSchema(
+    dataSource,
+    "Create a schema on the connection's search_path, or point search_path at an existing one. " +
+      "The DataSource `schema` option does not help here: TypeORM writes this migration's " +
+      'unqualified SQL relative to the search schema, not to that option.',
+  );
+  if (search !== undefined) {
+    if (override !== undefined && override !== search) {
+      throw new TimescaleError(
+        TimescaleErrorCode.INVALID_ARGUMENT,
+        `defaultSchema "${override}" disagrees with the connection's search schema "${search}". ` +
+          'TypeORM writes unqualified SQL relative to the search schema, so the migration would ' +
+          'alter tables in one schema and convert them in another. Connect with the intended ' +
+          'search_path (or drop the defaultSchema option).',
+        { defaultSchema: override, searchSchema: search },
+      );
+    }
+    return search;
+  }
+  if (override !== undefined && override !== '') return override;
+  const configured = (dataSource.options as { readonly schema?: string }).schema;
+  return configured !== undefined && configured !== '' ? configured : 'public';
+}
+
+/**
+ * Pin a migration generated under a non-`public` search schema to that schema at run time (#289).
+ *
+ * The two halves name a schema-less table differently: TypeORM omits the schema whenever it equals
+ * the connection's search schema (`PostgresQueryRunner.escapePath`), so its `CREATE TABLE "readings"`
+ * lands wherever the RUNNING connection's `search_path` points, while the TimescaleDB half names the
+ * table it was generated for, `"analytics"."readings"`. Run under a different `search_path`, the
+ * table would be created in one schema and converted (or not found) in another. So `up` and `down`
+ * both start by refusing to run under any other `current_schema()`.
+ *
+ * Not emitted for `public`: that output is unchanged from earlier releases (byte-identical), and the
+ * TimescaleDB half has always targeted `public` for schema-less entities. Not emitted for an empty
+ * migration either, so a no-change run still writes nothing.
+ */
+function withSearchSchemaGuard(migration: ComposedMigration, schema: string): ComposedMigration {
+  if (schema === 'public') return migration;
+  const literal = `'${schema.replace(/'/g, "''")}'`;
+  const message = (direction: string): string =>
+    `'This migration was generated for search schema %, but its ${direction} is running with ` +
+    `search schema %. TypeORM''s statements in it use unqualified table names; run it with ` +
+    `search_path = %.'`;
+  let tag = 'tsdb_schema_guard';
+  while (schema.includes(`$${tag}$`)) tag += '_';
+  const guard = (direction: string): { readonly sql: string } => ({
+    sql:
+      `DO $${tag}$ BEGIN IF current_schema() IS DISTINCT FROM ${literal} THEN ` +
+      `RAISE EXCEPTION ${message(direction)}, ${literal}, current_schema(), ${literal}; ` +
+      `END IF; END $${tag}$`,
+  });
+  return {
+    ...migration,
+    up: migration.up.length > 0 ? [guard('up'), ...migration.up] : migration.up,
+    down: migration.down.length > 0 ? [guard('down'), ...migration.down] : migration.down,
+  };
 }
 
 /**
@@ -1301,32 +1369,6 @@ function fingerprint(c: Awaited<ReturnType<typeof readCatalogAutoIndexes>>): str
     .sort()
     .join(';');
   return `${owned}|${[...c.declared].sort().join(',')}`;
-}
-
-/**
- * Refuse where TypeORM and the TimescaleDB half would resolve the same entity to different schemas.
- *
- * TypeORM writes a schema-less entity unqualified, so Postgres puts it in the connection's search
- * schema; desired state currently assumes `public` (#289). With a non-`public` search schema the
- * first half would create `analytics.readings` and the second convert `public.readings` — failing,
- * or converting an unrelated table. Until #289 makes desired state agree, refuse that case.
- */
-function assertSchemasAgree(dataSource: DataSource, desired: SchemaStateIR): void {
-  const search = (dataSource.driver as { readonly searchSchema?: string }).searchSchema;
-  if (search === undefined || search === 'public') return;
-  const hypertables = new Set(desired.hypertables.map((h) => h.table));
-  const divergent = dataSource.entityMetadatas.filter(
-    (m) => m.schema === undefined && hypertables.has(`public.${m.tableName}`),
-  );
-  if (divergent.length === 0) return;
-  throw new TimescaleError(
-    TimescaleErrorCode.INVALID_ARGUMENT,
-    `The connection's search schema is "${search}", so TypeORM would create ` +
-      divergent.map((m) => `"${m.tableName}"`).join(', ') +
-      ` there, but the TimescaleDB layer targets "public" for an entity with no schema (#289). ` +
-      `Set \`schema\` on the entity or the DataSource so both halves agree.`,
-    { searchSchema: search, entities: divergent.map((m) => m.tableName) },
-  );
 }
 
 const IDENT = String.raw`"(?:[^"]|"")*"|[^\s(;,]+`;
