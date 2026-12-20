@@ -103,13 +103,14 @@ ever hit it manually, the fix is the same one-liner, authenticated as the publis
   cross, plus `2.19.0-pg16`, `2.26.0-pg17` and `2.29.1-pg18` legs — and the `test:package-smoke`
   script). Floating `latest-pg17`/`latest-pg18` run only in the weekly scheduled
   `integration-latest` job, which is `continue-on-error`: an early warning, not a merge gate and not
-  a compatibility claim. That script packs and
-  imports every entrypoint of ALL THREE published packages — `@blueprime/cross-store` was absent
-  from it until 0.8.0, so this note previously overstated the coverage it described.
+  a compatibility claim. That script packs and imports every entrypoint of ALL THREE published
+  packages, typechecks a consumer against them, and checks the CLI bin's execute bit. This note
+  overstated that coverage twice before it was true: `@blueprime/cross-store` was absent until
+  0.8.0, and its `./prisma` subpath was only checked for file presence, never imported, until #302.
 - The DEPRECATED Node leg (`^20.19.0`) is certified by the `node-support` CI job rather than the
   unit matrix, which cannot run on Node 20 (vitest 5 requires >=22.12). It installs the real
-  tarballs on Node 20 and on Node 22 and asserts the CLI deprecation notice fires on the former and
-  stays silent on the latter.
+  tarballs of all three packages on Node 20 and on Node 22, imports every entrypoint, and asserts
+  the CLI deprecation notice fires on the former and stays silent on the latter.
 - The release workflows no longer assume the tagged commit passed CI: their `build` jobs re-run
   the CI gates listed above (not the Docker integration matrix). (Adding `publint` and
   `@arethetypeswrong/cli` to catch exports-map regressions the smoke test can miss is a tracked
