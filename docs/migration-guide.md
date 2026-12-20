@@ -157,6 +157,14 @@ Dropping an aggregate the migration did create discards its materialized rows,
 including any whose source chunks a retention policy has dropped since; those
 cannot be recomputed.
 
+Ownership is proven when `up()` runs; `down()` then finds those objects by name,
+as every TypeORM migration's `down()` does. If someone drops an aggregate or
+policy this migration created and puts a different one under the same name
+before you revert, the revert removes the replacement. Revert only against the
+schema the migration left behind. `generate` also refuses an existing hypertable
+partitioned on a different time column than the entity declares, since its
+policies would expire or compress chunks by the wrong timestamp.
+
 That guarantee does **not** extend to TypeORM's half of a `generate --with-typeorm`
 migration. Its `down()` keeps TypeORM's own inverses, so reverting a migration
 that created a table runs `DROP TABLE` — with whatever rows it holds by then —
@@ -476,7 +484,7 @@ export class AddRetention1700000000000 implements MigrationInterface {
   });
 
   up = (qr: QueryRunner) => this.schema.up(qr);
-  down = (qr: QueryRunner) => this.schema.down(qr); // reversible, never destructive
+  down = (qr: QueryRunner) => this.schema.down(qr); // removes the policy up added
 }
 ```
 

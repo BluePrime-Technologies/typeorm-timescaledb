@@ -124,15 +124,38 @@ describe('pullSchema', () => {
     expect(result.migration.up.join('\n')).toContain('create_hypertable');
   });
 
-  it('a pulled baseline stays idempotent, so its down removes no policy (#298)', async () => {
-    // A baseline may run against the very database it was read from: its up skips what is there,
-    // so a down that removed the policies would take objects this migration never created.
+  it('a pulled baseline keeps its POLICY statements idempotent, so its down removes no policy (#298)', async () => {
+    // Its policy statements skip what is there, so a down that removed them would take objects
+    // this migration never created. (Aggregates are different: see the next test.)
     introspectMock.mockResolvedValue(FULL_IR);
     const { migration } = await pullSchema(fakeDataSource, { timestamp: 1_760_000_000_000 });
     expect(migration.ownership).toBe('unproven');
     expect(migration.up.join('\n')).not.toContain('if_not_exists => FALSE');
     expect(migration.down.join('\n')).not.toMatch(/remove_\w+_policy/);
     expect(migration.down.join('\n')).toContain('not removing the retention policy on %');
+  });
+
+  it('reproduces an aggregate with a strict raw CREATE, and its down never drops it', async () => {
+    introspectMock.mockResolvedValue({
+      ...FULL_IR,
+      continuousAggregates: [
+        {
+          viewName: 'public.metrics_hourly',
+          source: 'public.metrics',
+          hierarchical: false,
+          materializedOnly: true,
+          definition:
+            "SELECT time_bucket('1 hour'::interval, metrics.ts) AS bucket, count(*) AS n FROM metrics GROUP BY (time_bucket('1 hour'::interval, metrics.ts))",
+        },
+      ],
+    } satisfies SchemaStateIR);
+    const { migration } = await pullSchema(fakeDataSource, { timestamp: 1_760_000_000_000 });
+    const create = migration.up.find((s) => s.startsWith('CREATE MATERIALIZED VIEW'));
+    // Strict: replaying the baseline against the database it was read from FAILS on the aggregate
+    // rather than skipping it — the baseline is not fully idempotent.
+    expect(create).toBeDefined();
+    expect(create).not.toContain('IF NOT EXISTS');
+    expect(migration.down.join('\n')).not.toContain('DROP MATERIALIZED VIEW');
   });
 
   it('classifies every step (safety comes from the operation, not the caller)', async () => {

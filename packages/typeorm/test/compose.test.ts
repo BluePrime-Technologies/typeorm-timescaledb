@@ -219,6 +219,13 @@ describe('review findings (#242)', () => {
     }
 
     const sql = renderComposedMigrationSql(composed);
+    // Both directions carry the psql invocation guidance: without ON_ERROR_STOP a failed,
+    // rolled-back section still exits 0.
+    for (const section of ['up', 'down'] as const) {
+      expect(renderComposedMigrationSql(composed, { section })).toContain(
+        'psql -v ON_ERROR_STOP=1 -f <file>',
+      );
+    }
     // Everything before the first executable line must be commented. `-- Up` is no longer a
     // marker (each artifact is one direction now), so the body starts at BEGIN;.
     const header = sql.slice(0, sql.indexOf('BEGIN;'));
