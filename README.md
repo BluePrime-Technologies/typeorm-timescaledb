@@ -2,15 +2,15 @@
 
 > A pre-1.0, multi-DataSource-safe [TimescaleDB](https://www.tigerdata.com/) integration for [TypeORM](https://typeorm.io/) — define hypertables, columnstore, and retention as typed entities, and generate/apply reviewable migrations for them.
 
-**The vision:** every TimescaleDB capability expressed through typed ORM constructs, so you never hand-write TimescaleDB SQL. **0.2.x** introduced the query layer (time buckets, gap-filling, candlesticks); **0.3.0** expanded the stable `timescaledb_toolkit` aggregate coverage; **0.4.0** completes continuous aggregates (typed decorators, refresh policies, hierarchical, drift) and adds downsampling, informational views + jobs, and T-Digest percentiles; **0.5.0** adds async/deferred NestJS configuration (`forRootAsync`) and a fail-fast TimescaleDB-presence check; **0.6.0** ships the **migration engine** — it reads your live database, diffs it against your entities, and converges it, with every step safety-classified; **0.7.0** turns that engine into one-command verbs (`push` / `pull` / `mix`), adds continuous aggregates to the diff, a decompress→alter→recompress planner, a static plan linter, and a config file — on top of a full correctness and safety audit.
+**The vision:** every TimescaleDB capability expressed through typed ORM constructs, so you never hand-write TimescaleDB SQL. **0.2.x** introduced the query layer (time buckets, gap-filling, candlesticks); **0.3.0** expanded the stable `timescaledb_toolkit` aggregate coverage; **0.4.0** completes continuous aggregates (typed decorators, refresh policies, hierarchical, drift) and adds downsampling, informational views + jobs, and T-Digest percentiles; **0.5.0** adds async/deferred NestJS configuration (`forRootAsync`) and a fail-fast TimescaleDB-presence check; **0.6.0** ships the **migration engine** — it reads your live database, diffs it against your entities, and converges it, with every step safety-classified; **0.7.0** turns that engine into one-command verbs (`push` / `pull` / `mix`), adds continuous aggregates to the diff (additively: missing aggregates and refresh policies), a recompression planner for chunks compressed under an older columnstore layout, a static plan linter, and a config file — on top of a full correctness and safety audit; **0.8.0** compares an existing aggregate's definition structurally, reports a drifted one as drift, and can recreate it behind an explicit opt-in.
 
 ## Status and scope
 
 `typeorm-timescaledb` is an actively maintained **pre-1.0** package for TypeORM users who want typed TimescaleDB hypertables, columnstore, retention, reviewable migrations, DataSource-scoped repositories, drift detection, NestJS integration, a typed hyperfunction query layer, and stable toolkit aggregate helpers.
 
-It is **not** a complete TimescaleDB abstraction yet. Experimental (non-stable) toolkit aggregates and structural diffing of continuous aggregates are planned but not shipped. (Continuous aggregates and stable Toolkit aggregates including T-Digest shipped in 0.4.0; the migration engine shipped in 0.6.0, and the `push`/`pull`/`mix` verbs plus CAGG diffing in 0.7.0 — see below.)
+It is **not** a complete TimescaleDB abstraction yet. Experimental (non-stable) toolkit aggregates are planned but not shipped. (Continuous aggregates and stable Toolkit aggregates including T-Digest shipped in 0.4.0; the migration engine shipped in 0.6.0; the `push`/`pull`/`mix` verbs plus additive CAGG diffing in 0.7.0; structural detection of a drifted CAGG definition, with an opt-in recreate, in 0.8.0 — see below.)
 
-**What the engine does and does not change for you:** it auto-diffs compression/retention thresholds, the chunk interval, the columnstore segment-by/order-by configuration, and renames — and, only when you opt in, removes a retention or compression policy (reversibly). It never emits a destructive change: dropping a hypertable or disabling a columnstore is always yours to write by hand, and a space-dimension divergence is reported as an error rather than silently ignored. The base `CREATE TABLE` remains TypeORM's responsibility; this package adds the TimescaleDB layer on top.
+**What the engine does and does not change for you:** it auto-diffs compression/retention thresholds, the chunk interval, a declared columnstore segment-by/order-by configuration (clearing one is not reconciled), and renames — and, only when you opt in, removes a retention or compression policy (reversibly). It never drops a hypertable or disables a columnstore — those are always yours to write by hand — and a space-dimension divergence is reported as an error rather than silently ignored. The one destructive step it can emit is recreating a continuous aggregate whose definition drifted (DROP + CREATE, which discards its materialized rows), and only when asked (`--cagg-recreate apply`); `push` then still refuses to run it without `--allow-refused`, while a migration generated from that plan (`planToMigration`) contains the DROP and must be reviewed. The base `CREATE TABLE` remains TypeORM's responsibility; this package adds the TimescaleDB layer on top.
 
 ## Why this exists
 
@@ -27,7 +27,7 @@ npm install typeorm-timescaledb typeorm pg reflect-metadata
 ```
 
 Ships **dual ESM + CJS** with full type definitions. Requires **TimescaleDB ≥ 2.18**, TypeORM `^0.3.20 || ^1.0.0`, Node `^20.19.0 || >=22.12.0`.
-Node 20 is **deprecated** (end of life 2026-04-30) and support is removed in 0.9.0; the CLI warns when it runs on it.
+Node 20 is **deprecated** (end of life 2026-04-30) and support is removed in 0.10.0; the CLI warns when it runs on it.
 
 ## Quick start
 
@@ -91,11 +91,13 @@ npx typeorm-timescaledb push -d src/data-source.ts
 npx typeorm-timescaledb push -d src/data-source.ts --apply
 ```
 
-`push` exits **0** when the database already matches (or after converging it) and **2** when it
-found drift and deliberately did not touch anything — so a script can tell "there is drift" apart
-from "the command failed" (**1**). Two further opt-ins, kept separate on purpose because they are
+`push` exits **0** when the database already matches (or after converging it) and **2** when drift
+or follow-up work remains — a preview that changed nothing, or an `--apply` that committed what it
+could but left a held-back step, an inexpressible difference, or chunks to recompress — so a script
+can tell "not converged" apart from "the command failed" (**1**). Two further opt-ins, kept separate on purpose because they are
 different risks: `--allow-drops` also applies the reversible policy _removals_ the diff can emit,
-and `--allow-refused` also applies steps classified `refuse-by-default`.
+and `--allow-refused` permits steps classified `refuse-by-default` — without it, a plan containing one
+is refused as a whole and nothing is applied.
 
 > **TypeScript DataSource?** The CLI uses native `import()`, so a `.ts` `-d` file needs a TypeScript loader. Run it under [`tsx`](https://tsx.is) (`npx tsx node_modules/typeorm-timescaledb/dist/cli/main.js generate -d src/data-source.ts -o src/migrations`) or [`ts-node`](https://typestrong.org/ts-node/) (`node --import ts-node/esm`), or point `-d` at a compiled `.js` DataSource.
 
@@ -114,8 +116,10 @@ await ts.assertSchema(); // fail fast if the live DB drifted from your entities
 `check` is the one-liner for CI. Programmatically, the same engine is three calls — read, diff,
 apply — and every step tells you how risky it is before you run it:
 
-`pushSchema()` is the one-call form of the three-call example below — same preview-by-default
-semantics, same gates:
+`pushSchema()` is the one-call form — preview by default; it also collects declared renames,
+refuses the whole apply if any step is `refuse-by-default` unless `allowRefused: true` (only a
+`'plan'`-mode aggregate recreate is held back while the rest proceeds), and reports what it did not
+compare:
 
 ```ts
 import { pushSchema } from 'typeorm-timescaledb';
@@ -124,11 +128,19 @@ const { plan, applied } = await pushSchema(dataSource); // preview: writes nothi
 await pushSchema(dataSource, { apply: true }); // converge
 ```
 
-Or drive the steps yourself when you want to inspect or filter the plan first:
+Or drive the steps yourself when you want to inspect or filter the plan first. This simplified
+form applies straight away (no preview switch) and passes no `renames`, so a renamed hypertable is
+not recognised as a rename — pass `{ renames: collectRenames(dataSource) }` to
+`diffSchemaState` to match `pushSchema`:
 
 ```ts
-import { introspect, compileDesiredState, applyDirect } from 'typeorm-timescaledb';
-import { diffSchemaState, isEmptyPlan } from '@blueprime/timescaledb-core';
+import {
+  introspect,
+  compileDesiredState,
+  applyDirect,
+  diffSchemaState,
+  isEmptyPlan,
+} from 'typeorm-timescaledb';
 
 const plan = diffSchemaState(await introspect(dataSource), compileDesiredState(dataSource));
 
@@ -207,7 +219,7 @@ boot-time drift check) for environments where TimescaleDB isn't configured — m
 - **The whole documented engine workflow imports from this one package** — `diffSchemaState`,
   `compilePlan`, `classifyOperation`, `isEmptyPlan`, `ANALYZERS` and their types were previously
   reachable only through an undeclared transitive dependency.
-- **Node 20 is deprecated** (EOL 2026-04-30), still supported, removed in 0.9.0.
+- **Node 20 is deprecated** (EOL 2026-04-30), still supported, removed in 0.10.0.
 
 **Works today (0.8.x):**
 
@@ -233,8 +245,9 @@ boot-time drift check) for environments where TimescaleDB isn't configured — m
     **not** configurable — a file committed to the repo must never pre-authorise a destructive run.
   - **Continuous aggregates in the diff** → CAGGs are compiled into the desired state and diffed
     additively, and `check`/`push` refuse to be quiet about what they did not compare.
-  - **Recompress planner** → a columnstore change on compressed chunks is planned as
-    decompress → alter → recompress rather than silently applying to future chunks only.
+  - **Recompress planner** → the columnstore `ALTER` applies to future chunks only, so after it
+    `planRecompression` lists the chunks still compressed under the old layout and
+    `applyRecompression` (explicitly confirmed) decompresses and recompresses them.
   - **Plan linter** → `lintPlan(plan)` statically flags destructive and lock-taking steps
     (`TSDB001`…) before anything runs.
 
@@ -256,8 +269,8 @@ The 0.7.0 release makes the migration engine usable in one command and audits ev
 
 **Added:** the **`push`**, **`pull`** and **`mix`** verbs; **`timescaledb.config.json`**;
 **continuous aggregates in the diff** (compiled into the desired state, diffed additively, wired
-into `check`/`push`); a **decompress → alter → recompress planner** for columnstore changes on
-compressed chunks; and a **static plan linter** (`lintPlan`) for destructive and lock-taking steps.
+into `check`/`push`); a **recompression planner** that rewrites chunks still compressed under the old columnstore layout
+after the `ALTER`; and a **static plan linter** (`lintPlan`) for destructive and lock-taking steps.
 
 **Audited:** 41 numbered findings across seven review reports, plus 6 more found by adversarially
 reviewing the fixes. Most were silent wrongness rather than crashes — `diffSchemaState` returning an
@@ -278,7 +291,7 @@ structurally, and converging it is available only behind an explicit opt-in
 (`--cagg-recreate plan|apply`) because it means DROP + CREATE and discards the materialized rows;
 a definition the parser cannot read falls back to `not-compared` rather than guessing; space (hash)
 dimensions cannot be reconciled in place — a divergence is reported as an error naming the required
-manual migration; and a policy's `schedule_interval` is not reproduced by `pull`, because
+manual migration; and a compression or retention policy's `schedule_interval` is not reproduced by `pull`, because
 introspection cannot distinguish a tuned cadence from the engine default it always fills in.
 
 ## 0.6.0 release scope
@@ -313,9 +326,9 @@ operational introspection, and T-Digest percentiles (all listed under **Works to
 above). It builds on the 0.3.0 toolkit-aggregate helpers (stats/regression, UddSketch
 percentiles, counters, time-weight, state tracking, MCV/top-N, heartbeat/liveness).
 
-**Migration model (important):** `generate` emits an **additive / desired-state** migration — the full hypertable setup, idempotently (`if_not_exists`). Separately, the **migration engine** (`check`, `introspect` + `diffSchemaState`, `applyDirect`) reconciles a live database against your entities and _does_ auto-diff altered configuration: compression/retention thresholds, the chunk interval, the columnstore segment-by/order-by, and renames — plus, behind `allowDrops`, reversible policy removals. What still needs a hand-written migration: dropping a hypertable or disabling a columnstore (never auto-generated), adding/removing/re-partitioning a space dimension, and structural changes to continuous aggregates. (The base `CREATE TABLE` is TypeORM's job — via `synchronize` or its own migration; this package adds the TimescaleDB layer on top.)
+**Migration model (important):** `generate` emits an **additive / desired-state** migration — the full hypertable setup, idempotently (`if_not_exists`). Separately, the **migration engine** (`check`, `introspect` + `diffSchemaState`, `applyDirect`) reconciles a live database against your entities and _does_ auto-diff altered configuration: compression/retention thresholds, the chunk interval, the columnstore segment-by/order-by, and renames — plus, behind `allowDrops`, reversible policy removals. What still needs a hand-written migration: dropping a hypertable or disabling a columnstore (never auto-generated), adding/removing/re-partitioning a space dimension, and a non-destructive change to a continuous aggregate's definition (a drifted definition is detected; converging it is an opt-in DROP + CREATE that discards materialized rows). (The base `CREATE TABLE` is TypeORM's job — via `synchronize` or its own migration; this package adds the TimescaleDB layer on top.)
 
-**Not yet (planned):** `@RollupColumn` sugar for hierarchical rollups (expressible today via `@AggregateColumn`), the still-`toolkit_experimental` aggregates (`gauge_agg`/`freq_agg`/`compact_state_agg`), stable Toolkit aggregates not listed above, structural diffing of continuous aggregates, in-place reconciliation of space dimensions, and the one-command `push`/`pull`/`sync` verbs. **Unsupported by design:** automatic destructive migrations — dropping a hypertable or disabling a columnstore is never generated for you.
+**Not yet (planned):** `@RollupColumn` sugar for hierarchical rollups (expressible today via `@AggregateColumn`), the still-`toolkit_experimental` aggregates (`gauge_agg`/`freq_agg`/`compact_state_agg`), stable Toolkit aggregates not listed above, and in-place reconciliation of space dimensions. (The one-command `push`/`pull`/`mix` verbs shipped in 0.7.0 and structural CAGG drift detection in 0.8.0.) **Unsupported by design:** automatic destructive migrations — dropping a hypertable or disabling a columnstore is never generated for you.
 
 ## Design principles
 
