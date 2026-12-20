@@ -52,7 +52,10 @@ and released in lockstep.
   The working tree is snapshotted into a separate temporary repository and every job and cell runs
   in its own fresh clone of it, so the integration job's `pnpm add -D typeorm@<matrix>` no longer
   rewrites both `package.json` files and `pnpm-lock.yaml`, and nothing in your repository — index,
-  refs, stash, config, hooks, worktrees, object store — is written. A mid-job Node switch runs on a
+  refs, stash, config, hooks, worktrees, object store — is written by a step (ci-local's own Node
+  process still honours `NODE_V8_COVERAGE`, so keep that outside the checkout). Each clone is a single
+  parentless commit, as the default shallow `actions/checkout` gives, and any other `fetch-depth` is
+  refused. A mid-job Node switch runs on a
   local Node of that major (nvm or `CI_LOCAL_NODE_<major>`); the container fallback, which could not
   reach Docker or carry the runner's tools, is gone, and a cell without its Node is reported with
   the command to fix it. Matrices follow GitHub's `exclude` / `include` semantics; workflow and job
@@ -60,8 +63,10 @@ and released in lockstep.
   than half-run: reusable workflows, dynamic matrices, `if:`, non-bash shells, non-ubuntu runners,
   non-`matrix` expressions, Node pins finer than a major, `GITHUB_ENV`-style file commands, step
   `continue-on-error`, `timeout-minutes`, sparse checkouts. Steps no longer inherit the checkout's
-  `node_modules/.bin`, npm lifecycle variables or `BASH_ENV`, and Ctrl-C stops the whole process
-  tree. The logic is in `ci-local-lib.mjs`, covered by `ci-local.test.mjs`.
+  `node_modules/.bin` (also when reached through a symlinked path), npm lifecycle variables or
+  `BASH_ENV`; Ctrl-C stops the whole process tree, and a background process a step leaves behind is
+  stopped when its cell ends. `test:node-support` runs its installs asynchronously, so Ctrl-C /
+  SIGTERM reach them and it exits 130 instead of carrying on. The logic is in `ci-local-lib.mjs`, covered by `ci-local.test.mjs`.
 - **Release smoke checks cover what they claim** (#302). `test:package-smoke` imports and
   typechecks `@blueprime/cross-store/prisma` (previously only its files were listed) and checks the
   CLI's execute bit with `accessSync(X_OK)` — the old assertion could not fail. `test:node-support`

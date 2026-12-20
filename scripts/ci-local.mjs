@@ -35,7 +35,10 @@
  * `NODE_V8_COVERAGE`, `GIT_TRACE*`. A sparse (skip-worktree) checkout is refused. Everything lives
  * under one temporary directory (CI_LOCAL_WORKDIR, which must be outside the repository) that is
  * removed on exit, failure or Ctrl-C; Ctrl-C stops the step's whole process group, escalating to
- * SIGKILL after 5s, before anything is removed. Trust boundary: the steps are the workflow's own
+ * SIGKILL after 5s, before anything is removed; a background process a step leaves behind is
+ * stopped the same way when its cell ends, as the runner's orphan clean-up does. The steps never see
+ * NODE_V8_COVERAGE, but ci-local is itself a Node program and, like any, writes its OWN coverage
+ * wherever that variable points — keep it outside the checkout. Trust boundary: the steps are the workflow's own
  * shell commands and run as you — this isolates the checkout, it is not a sandbox.
  *
  * RUNTIMES. A `setup-node` that switches Node mid-job is honoured by running the following steps on
@@ -278,7 +281,6 @@ function snapshotWorkingTree() {
       'the checkout has skip-worktree (sparse) entries; ci-local needs a full checkout',
     );
   }
-  const head = git(['rev-parse', 'HEAD'], { cwd: repoRoot });
   // The developer's INDEX, read (never written): it says which paths are tracked — including a
   // file force-added past .gitignore, which a HEAD-based index would treat as ignored and drop.
   const staged = git(['ls-files', '--stage', '-z'], { cwd: repoRoot });
@@ -319,8 +321,8 @@ function snapshotWorkingTree() {
       'commit-tree',
       '--no-gpg-sign',
       tree,
-      '-p',
-      head,
+      // No parent: actions/checkout's default `fetch-depth: 1` gives the job a single commit with
+      // no reachable history, so `git rev-parse HEAD^` must fail here as it does there.
       '-m',
       'ci-local snapshot',
     ],
@@ -389,6 +391,19 @@ async function reapGroup(pid, graceMs = 5000) {
   }
   while (groupAlive(pid)) await new Promise((r) => setTimeout(r, 20));
 }
+/** SIGTERM, then (after the grace period) SIGKILL, every step group of a cell still alive. */
+async function reapOrphans(groups) {
+  const alive = groups.filter(groupAlive);
+  for (const pid of alive) {
+    try {
+      process.kill(-pid, 'SIGTERM');
+    } catch {
+      // gone between the check and the signal
+    }
+  }
+  await Promise.all(alive.map((pid) => reapGroup(pid)));
+  return alive.length;
+}
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     interrupted = true;
@@ -442,6 +457,7 @@ function runStep(ws, st) {
       detached: true, // its own process group, so stopStep reaches every descendant
     });
     currentChild = child;
+    if (child.pid) ws.groups.push(child.pid);
     child.on('error', () => done({ ok: false, ms: Date.now() - started }));
     child.on('close', async (code) => {
       currentChild = undefined;
@@ -507,7 +523,7 @@ try {
         continue;
       }
       if (label) console.log(`\u001b[2m  cell ${label}\u001b[0m`);
-      const ws = createWorkspace(snap);
+      const ws = { ...createWorkspace(snap), groups: [] };
       try {
         for (const st of plan.steps) {
           const where = st.binDir ? ` (node ${st.runtime}, ${st.binDir})` : '';
@@ -522,6 +538,15 @@ try {
           }
         }
       } finally {
+        // As the runner's "Cleaning up orphan processes" at the end of a job: a step may leave a
+        // background process (`server &`) for later steps, but none may outlive the cell and keep
+        // running against — or writing into — a workspace that is about to be deleted.
+        const orphans = await reapOrphans(ws.groups);
+        if (orphans > 0) {
+          console.log(
+            `\u001b[2m  stopped ${orphans} background process group(s) left by the cell\u001b[0m`,
+          );
+        }
         rmSync(ws.dir, { recursive: true, force: true });
         rmSync(ws.tmp, { recursive: true, force: true });
       }

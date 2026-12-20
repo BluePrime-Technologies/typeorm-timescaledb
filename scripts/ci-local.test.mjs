@@ -8,6 +8,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,6 +16,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  canonicalPath,
   classifyJobs,
   exitCodeFor,
   expandMatrix,
@@ -304,6 +306,7 @@ describe('findUncoverable', () => {
       'k: defaults.run.shell python',
       'l: its matrix is not a literal mapping (a dynamic matrix?)',
       'm: actions/checkout with "repository:"',
+      'm: actions/checkout with fetch-depth: 0 (only 1 is reproduced)',
       'n: runs-on "macos-latest" is not an ubuntu-* runner',
       'o: step "echo v=1 >> "$GITHUB_ENV"" uses a workflow file command (GITHUB_ENV etc.)',
       'o: step "false" has a run: that is not a string',
@@ -311,6 +314,29 @@ describe('findUncoverable', () => {
       'p: step "x" has continue-on-error',
       'p: step "x" has timeout-minutes',
     ]);
+  });
+});
+
+describe('actions/checkout fetch-depth', () => {
+  const wf = (withInputs) => ({
+    jobs: {
+      a: {
+        'runs-on': 'ubuntu-latest',
+        steps: [{ uses: 'actions/checkout@v4', with: withInputs }, { run: 'x' }],
+      },
+    },
+  });
+  it('accepts the default depth, which is what the parentless snapshot reproduces', () => {
+    expect(findUncoverable(wf(undefined))).toEqual([]);
+    expect(findUncoverable(wf({ 'fetch-depth': 1 }))).toEqual([]);
+    expect(findUncoverable(wf({ 'fetch-depth': '1' }))).toEqual([]);
+  });
+  it('refuses any other depth: full or deeper history is not reproduced', () => {
+    for (const depth of [0, '0', 2, 50]) {
+      expect(findUncoverable(wf({ 'fetch-depth': depth }))).toEqual([
+        `a: actions/checkout with fetch-depth: ${depth} (only 1 is reproduced)`,
+      ]);
+    }
   });
 });
 
@@ -426,7 +452,40 @@ describe('planCell', () => {
   });
 });
 
+describe('canonicalPath', () => {
+  it('resolves symlinks, through the nearest existing ancestor for a missing tail', () => {
+    const real = realpathSync(mkdtempSync(join(tmpdir(), 'ci-local-canon-')));
+    const link = `${real}-link`;
+    symlinkSync(real, link);
+    try {
+      expect(canonicalPath(link)).toBe(real);
+      expect(canonicalPath(join(link, 'not', 'yet'))).toBe(join(real, 'not', 'yet'));
+    } finally {
+      rmSync(link, { force: true });
+      rmSync(real, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('stepBaseEnv', () => {
+  it('drops a PATH entry that reaches the checkout through a symlink', () => {
+    const real = realpathSync(mkdtempSync(join(tmpdir(), 'ci-local-symrepo-')));
+    const link = `${real}-link`;
+    symlinkSync(real, link);
+    try {
+      const env = stepBaseEnv(
+        {
+          PATH: [join(link, 'node_modules/.bin'), join(link, 'missing/bin'), '/usr/bin'].join(':'),
+        },
+        { gitLocalVars: [], repoRoot: real },
+      );
+      expect(env.PATH).toBe('/usr/bin');
+    } finally {
+      rmSync(link, { force: true });
+      rmSync(real, { recursive: true, force: true });
+    }
+  });
+
   it('strips everything that points back at the checkout or an outer runner', () => {
     const env = stepBaseEnv(
       {
@@ -851,6 +910,44 @@ if git push origin pushed-by-cell 2>/dev/null; then exit 1; fi`,
     expect(runCli(dir).status).toBe(2);
     expect(runCli(fixture(oneJob('true')), ['--ful-matrix']).status).toBe(2);
   });
+
+  it('checks out a single commit with no history, as the default shallow checkout does', () => {
+    const dir = fixture(oneJob('if git rev-parse -q --verify HEAD^ >/dev/null; then exit 1; fi'));
+    gitIn(dir, 'commit', '-q', '--allow-empty', '-m', 'second');
+    const r = runCli(dir);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+  });
+
+  for (const outcome of ['passes', 'fails']) {
+    it(`stops a background process a step left behind when the cell ${outcome}`, async () => {
+      const pidFile = join(tmp('ci-local-bgpid-'), 'pid');
+      // Backgrounded, ignoring SIGTERM, and detached from the step's stdio: only the cell-end
+      // reaping (SIGTERM, then SIGKILL after the grace period) can stop it.
+      const dir = fixture(
+        oneJob(
+          `sh -c 'trap "" TERM; echo $$ > "${pidFile}"; while :; do sleep 1; done' >/dev/null 2>&1 &
+while ! test -s "${pidFile}"; do sleep 0.05; done
+${outcome === 'passes' ? 'true' : 'exit 4'}`,
+        ),
+      );
+      const work = tmp('ci-local-work-');
+      const r = runCli(dir, [], { CI_LOCAL_WORKDIR: work });
+      expect(r.status, r.stdout + r.stderr).toBe(outcome === 'passes' ? 0 : 1);
+      expect(r.stdout).toMatch(/stopped 1 background process group/);
+      const pid = Number(readFileSync(pidFile, 'utf8'));
+      let alive = true;
+      for (let i = 0; i < 40 && alive; i++) {
+        try {
+          process.kill(pid, 0);
+          await new Promise((res) => setTimeout(res, 50));
+        } catch {
+          alive = false;
+        }
+      }
+      expect(alive).toBe(false);
+      expect(readdirSync(work)).toEqual([]);
+    }, 30_000);
+  }
 
   for (const sig of ['SIGINT', 'SIGTERM']) {
     it(`stops the step's whole process tree and cleans up on ${sig}`, async () => {

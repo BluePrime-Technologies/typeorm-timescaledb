@@ -3,8 +3,8 @@
  * so it can be unit-tested (`ci-local.test.mjs`). The CLI in `ci-local.mjs` owns the side effects:
  * reading the workflow, building the throwaway checkouts, and running the steps.
  */
-import { existsSync, readdirSync } from 'node:fs';
-import { delimiter, join, resolve, sep } from 'node:path';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
+import { basename, delimiter, dirname, join, resolve, sep } from 'node:path';
 
 /** `${{ matrix.x }}` — the only expression this script can evaluate. */
 const MATRIX_EXPR = /\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}/g;
@@ -228,6 +228,14 @@ export function findUncoverable(wf, currentMajor = '22') {
         for (const input of Object.keys(isMapping(st.with) ? st.with : {})) {
           if (!allowed.includes(input)) problems.push(`${name}: ${action} with "${input}:"`);
         }
+        // The checkout is reproduced as a single parentless commit — what the default shallow
+        // `fetch-depth: 1` gives. Any other depth means history a step may rely on (or must not).
+        const depth = isMapping(st.with) ? st.with['fetch-depth'] : undefined;
+        if (action === 'actions/checkout' && depth !== undefined && String(depth) !== '1') {
+          problems.push(
+            `${name}: actions/checkout with fetch-depth: ${depth} (only 1 is reproduced)`,
+          );
+        }
       }
       if ('continue-on-error' in st) {
         problems.push(`${name}: step "${label}" has continue-on-error`);
@@ -367,6 +375,25 @@ export const STEP_ENV_DROP =
   /^(npm_.*|INIT_CWD|PNPM_SCRIPT_SRC_DIR|GITHUB_.*|RUNNER_.*|BASH_ENV|ENV|NODE_V8_COVERAGE|GIT_TRACE.*)$/i;
 
 /** True if `p` is `root` or inside it (both absolute). */
+/**
+ * `p` with every symlink resolved, so a path can be compared with a canonical root. A path that does
+ * not exist (yet) is resolved through its nearest existing ancestor.
+ */
+export function canonicalPath(p) {
+  let head = resolve(p);
+  const rest = [];
+  for (;;) {
+    try {
+      return join(realpathSync(head), ...rest);
+    } catch {
+      const parent = dirname(head);
+      if (parent === head) return resolve(p);
+      rest.unshift(basename(head));
+      head = parent;
+    }
+  }
+}
+
 export const isWithin = (p, root) =>
   p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
 
@@ -383,8 +410,12 @@ export function stepBaseEnv(env, { gitLocalVars, repoRoot }) {
     if (STEP_ENV_DROP.test(k)) delete out[k];
   }
   if (typeof out.PATH === 'string') {
+    // Compared both as written and canonicalized: `/tmp/x/node_modules/.bin` IS the checkout's when
+    // /tmp is a symlink to the real parent of `repoRoot` (itself canonical), as on macOS.
     out.PATH = out.PATH.split(delimiter)
-      .filter((p) => p !== '' && !isWithin(resolve(p), repoRoot))
+      .filter(
+        (p) => p !== '' && !isWithin(resolve(p), repoRoot) && !isWithin(canonicalPath(p), repoRoot),
+      )
       .join(delimiter);
   }
   return out;
