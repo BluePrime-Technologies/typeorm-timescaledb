@@ -152,10 +152,21 @@ const claim = (source, required = false) => ({
 });
 
 /**
- * The Markdown a READER sees: HTML comments, fenced and indented code blocks, inline code spans and
- * the contents of `<pre>`/`<code>`/`<script>`/`<style>`/`<textarea>` removed, and HTML tags stripped
- * to the text they display (`<p>current release line (0.8.x)</p>` is a claim a reader sees). A claim hidden in `<!-- ## What's in 0.9.x -->` or shown inside a code example
- * is not a claim the page makes, and it must not satisfy (or fail) the gate.
+ * The Markdown a READER sees: HTML comments, fenced and indented code blocks, and inline code spans
+ * removed; HTML tags stripped to the text around them. A claim hidden in
+ * `<!-- ## What's in 0.9.x -->` or shown inside a Markdown code example is not a claim the page
+ * makes, and it must not satisfy (or fail) the gate.
+ *
+ * HTML is handled CONSERVATIVELY, on purpose: only comments are hidden, and every other piece of
+ * text inside HTML counts as visible — including the contents of `<pre>`, `<code>`, `<script>` and
+ * `<style>`. Tracking which HTML element hides what (custom elements like `<code-sample>`, nesting
+ * across Markdown containers, `<pre>` split by blank lines into separate HTML blocks) kept producing
+ * edge cases in both directions. For a release gate the two directions are not equal: a false FAIL
+ * costs the author a rewording or a switch to a Markdown code fence; a false PASS ships a stale
+ * claim. So a stale version inside HTML code fails the gate, by design — put code examples in
+ * Markdown fences or code spans, which ARE hidden. Tags are stripped with a quote-aware pattern, so
+ * attribute values (`title="a > b"`) never leak into the visible text. (The same rule lets a current
+ * claim inside HTML `<pre>` satisfy the gate; a browser displays that text, so the page does make it.)
  *
  * Block and inline structure come from a real CommonMark parser (`marked`). A hand-rolled scanner
  * kept leaking edge cases — code spans across list items, indented code on a list marker line,
@@ -210,50 +221,24 @@ function renderBlocks(tokens) {
 
 const prefixed = (prefix, lines) => lines.map((l) => prefix + l);
 
-/**
- * Inline tokens back to their source text, minus code spans and comments; inline HTML tags are
- * stripped, and everything between an opening and closing code-like element is hidden.
- */
+/** Inline tokens back to their source text, minus code spans; inline HTML reduced to its text. */
 function renderInline(tokens) {
-  let out = '';
-  let hiddenUntil; // closing tag name while inside an inline <code>/<pre>/…
-  for (const t of tokens) {
-    if (t.type === 'html') {
-      const tag = /^<(\/?)([A-Za-z][\w-]*)/.exec(t.raw);
-      if (hiddenUntil !== undefined) {
-        if (tag !== null && tag[1] === '/' && tag[2].toLowerCase() === hiddenUntil) {
-          hiddenUntil = undefined;
-        }
-        continue;
-      }
-      if (tag !== null && tag[1] === '' && HIDDEN_ELEMENTS.has(tag[2].toLowerCase())) {
-        // `<code>x</code>` in ONE token hides x; a lone opener hides tokens until its closer.
-        const visible = htmlVisible(t.raw);
-        if (!new RegExp(`</${tag[2]}\\s*>`, 'i').test(t.raw)) hiddenUntil = tag[2].toLowerCase();
-        out += visible;
-        continue;
-      }
-      out += htmlVisible(t.raw);
-      continue;
-    }
-    if (hiddenUntil !== undefined) continue;
-    out += inlineVisible(t);
-  }
-  return out;
+  return tokens.map(inlineVisible).join('');
 }
 
-/** Elements whose contents are code or not displayed as prose. */
-const HIDDEN_ELEMENTS = new Set(['pre', 'code', 'script', 'style', 'textarea']);
+/**
+ * One HTML tag, attributes included. Quote-aware: a `>` inside a quoted attribute value does not end
+ * the tag, so attribute text never reaches the visible output.
+ */
+const HTML_TAG =
+  /<\/?[A-Za-z][\w:.-]*(?:\s+[^\s"'>\/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/g;
 
 /**
- * The text an HTML fragment displays: comments and hidden elements' contents removed (an unclosed one
- * runs to the end of the fragment), remaining tags stripped. Entities are left as written.
+ * The text an HTML fragment shows, conservatively: comments removed (an unclosed one runs to the end
+ * of the fragment), tags stripped, EVERYTHING else kept — see {@link visibleMarkdown}.
  */
 export function htmlVisible(html) {
-  return html
-    .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
-    .replace(/<(pre|code|script|style|textarea)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
-    .replace(/<\/?[A-Za-z][^>]*>/g, '');
+  return html.replace(/<!--[\s\S]*?(?:-->|$)/g, '').replace(HTML_TAG, '');
 }
 
 function inlineVisible(t) {

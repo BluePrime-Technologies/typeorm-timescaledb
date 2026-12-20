@@ -326,34 +326,50 @@ describe('checkVersionClaims', () => {
     ).toBe(true);
   });
 
-  it('visible text inside HTML counts; comments and code-like elements do not', () => {
+  it('HTML: comments hidden, tags stripped quote-aware, all other text visible (conservative)', () => {
     const overview = (body) => run('0.9.0', pages('0.9.0', { 'docs/overview.md': body }));
     const stale = 'docs/overview.md: presents another line as current';
     const ok = 'current release line (0.9.x)\n';
-    // Second confirmation round: an HTML block's displayed text is a claim a reader sees.
-    expect(has(overview(`<p>current release line (0.8.x)</p>\n\n${ok}`), stale)).toBe(true);
-    expect(has(overview(`Text <span>current release line (0.8.x)</span>\n\n${ok}`), stale)).toBe(
-      true,
-    );
-    // Hidden: comments (block and inline), <pre>/<code>/<script>/<style> contents.
+    const X = 'current release line (0.8.x)';
+    // Displayed HTML text is a claim a reader sees (second confirmation round).
+    expect(has(overview(`<p>${X}</p>\n\n${ok}`), stale)).toBe(true);
+    expect(has(overview(`Text <span>${X}</span>\n\n${ok}`), stale)).toBe(true);
+    // A custom element is not <code>: its text stays visible (third round, false PASS before).
+    expect(has(overview(`<div><code-sample>${X}</code-sample></div>\n\n${ok}`), stale)).toBe(true);
+    // Comments, block and inline, are the only HTML that hides text.
     for (const hidden of [
-      '<!-- current release line (0.8.x) -->',
-      'a <!-- current release line (0.8.x) --> b',
-      '<pre>\ncurrent release line (0.8.x)\n</pre>',
-      'Text <code>current release line (0.8.x)</code> end',
-      '<div>\n<!--\ncurrent release line (0.8.x)\n-->\nok\n</div>',
-      '<script>var s = "current release line (0.8.x)";</script>',
-      '<style>/* current release line (0.8.x) */</style>',
+      `<!-- ${X} -->`,
+      `a <!-- ${X} --> b`,
+      `<div>\n<!--\n${X}\n-->\nok\n</div>`,
     ]) {
       expect(overview(`${hidden}\n\n${ok}`), hidden).toEqual([]);
     }
-    // A claim shown only inside hidden HTML does not satisfy the gate either.
-    expect(
-      has(
-        overview('<pre>current release line (0.9.x)</pre>\n'),
-        'docs/overview.md: makes no current-line claim for 0.9.x',
-      ),
-    ).toBe(true);
+    // Attribute values never leak, even with a quoted `>` (third round, false FAIL before).
+    expect(overview(`<p title="a > ${X}">OK</p>\n\n${ok}`)).toEqual([]);
+    expect(overview(`<p data-x='a > ${X}'>OK</p>\n\n${ok}`)).toEqual([]);
+  });
+
+  it('HTML code-like elements are NOT hidden: a stale claim there fails, by design', () => {
+    // A false FAIL is safe for a release gate (reword, or use a Markdown fence); a false PASS is
+    // not. These pin that deliberate choice, including the two third-round cases (nested inline
+    // <code>, and <pre> split by blank lines across HTML blocks).
+    const overview = (body) => run('0.9.0', pages('0.9.0', { 'docs/overview.md': body }));
+    const stale = 'docs/overview.md: presents another line as current';
+    const ok = 'current release line (0.9.x)\n';
+    const X = 'current release line (0.8.x)';
+    for (const shown of [
+      `**Text <code>${X}</code>**`,
+      `<div>\n<pre>\n\n${X}\n\n</pre>\n</div>`,
+      `<pre>\n${X}\n</pre>`,
+      `Text <code>${X}</code> end`,
+      `<script>var s = "${X}";</script>`,
+      `<style>/* ${X} */</style>`,
+    ]) {
+      expect(has(overview(`${shown}\n\n${ok}`), stale), shown).toBe(true);
+    }
+    // The Markdown equivalents ARE hidden — the documented way to show an old version as code.
+    expect(overview(`Text \`${X}\` end\n\n${ok}`)).toEqual([]);
+    expect(overview(`\`\`\`\n${X}\n\`\`\`\n\n${ok}`)).toEqual([]);
   });
 
   it('keeps Markdown syntax the claim patterns match: strong markers and linked headings', () => {
