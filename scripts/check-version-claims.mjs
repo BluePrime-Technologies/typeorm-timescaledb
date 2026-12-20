@@ -164,37 +164,70 @@ export function visibleMarkdown(text) {
   // Fences per CommonMark: an opening run of >= 3 backticks or tildes (indented <= 3 spaces) is
   // closed only by a run of the SAME character at least as long, with nothing but spaces after it.
   // An unclosed fence or comment runs to the end of the document.
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
   const out = [];
   let fence; // { ch, len } while inside a fenced block
   let inComment = false;
-  // Indented code block: a line indented 4+ spaces (or a tab) after a blank line, unless the last
-  // non-indented line was a list item (then it is the item's continuation, not code).
+  // Indented code block: a line indented 4+ columns past the current container's content column,
+  // after a blank line (indented code cannot interrupt a paragraph). Inside a list item the
+  // container is the item's content column, so `- item` + blank + 6-space line is code, while a
+  // 4-space line is the item's continuation paragraph.
   let inIndentedCode = false;
+  let codeBase = 0;
   let previousBlank = true;
-  let inList = false;
-  for (const rawLine of text.replace(/\r\n?/g, '\n').split('\n')) {
-    if (fence !== undefined) {
+  let listContent; // content column of the innermost open list item, or undefined
+  // A code span may run across lines of one paragraph: { closeLine, closeOffset } while inside one.
+  let span;
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    let line = rawLine;
+    if (span !== undefined) {
+      if (i < span.closeLine) {
+        out.push('');
+        continue;
+      }
+      line = rawLine.slice(span.closeOffset);
+      span = undefined;
+      previousBlank = false;
+    } else if (fence !== undefined) {
       const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(rawLine);
       if (close !== null && close[1][0] === fence.ch && close[1].length >= fence.len) {
         fence = undefined;
       }
       continue;
-    }
-    if (!inComment) {
+    } else if (!inComment) {
       const blank = rawLine.trim() === '';
-      const indented = /^(?: {4}|\t)/.test(rawLine);
-      if (!blank && !indented) {
+      if (!blank) {
+        const indent = indentWidth(rawLine);
+        if (inIndentedCode && indent >= codeBase + 4) {
+          previousBlank = false;
+          continue;
+        }
         inIndentedCode = false;
-        inList =
-          /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/.test(rawLine) || (inList && !previousBlank);
-      } else if (indented && !blank && previousBlank && !inList) {
-        inIndentedCode = true;
+        // A list item ends at a blank line followed by a line indented less than its content.
+        if (listContent !== undefined && previousBlank && indent < listContent) {
+          listContent = undefined;
+        }
+        const base = listContent ?? 0;
+        const item = listItemContent(rawLine);
+        if (previousBlank && indent >= base + 4) {
+          inIndentedCode = true;
+          codeBase = base;
+          previousBlank = false;
+          continue;
+        }
+        if (item !== undefined && indent < base + 4) listContent = item;
       }
       previousBlank = blank;
-      if (inIndentedCode && !blank) continue;
     }
-    const startedInComment = inComment;
-    let line = rawLine;
+    // A fence opens only on a line that starts outside a comment and outside a code span; the
+    // whole line (info string included — a `<!--` there is code) is then hidden.
+    const open = inComment || line !== rawLine ? null : /^ {0,3}(`{3,}|~{3,})/.exec(rawLine);
+    if (open !== null && !(open[1][0] === '`' && rawLine.slice(open[0].length).includes('`'))) {
+      fence = { ch: open[1][0], len: open[1].length };
+      inIndentedCode = false;
+      continue;
+    }
     let visible = '';
     while (line.length > 0) {
       if (inComment) {
@@ -208,18 +241,26 @@ export function visibleMarkdown(text) {
         continue;
       }
       // Whichever comes first: a code span (dropped — code is not a claim, and a `<!--` inside one
-      // is not a comment) or a comment opener. A backtick run with no matching run is literal.
+      // is not a comment) or a comment opener. A backtick run with no matching run in the rest of
+      // its paragraph is literal.
       const tick = /`+/.exec(line);
       const comment = line.indexOf('<!--');
       if (tick !== null && (comment === -1 || tick.index < comment)) {
         const after = line.slice(tick.index + tick[0].length);
-        const closer = new RegExp(`(?<!\`)${tick[0]}(?!\`)`).exec(after);
+        const closerRe = new RegExp(`(?<!\`)${tick[0]}(?!\`)`);
+        const closer = closerRe.exec(after);
         visible += line.slice(0, tick.index);
-        if (closer === null) {
+        if (closer !== null) {
+          line = after.slice(closer.index + tick[0].length);
+          continue;
+        }
+        const ahead = findSpanCloser(lines, i + 1, closerRe);
+        if (ahead === undefined) {
           visible += tick[0];
           line = after;
         } else {
-          line = after.slice(closer.index + tick[0].length);
+          span = { closeLine: ahead.line, closeOffset: ahead.offset + tick[0].length };
+          line = '';
         }
       } else if (comment !== -1) {
         visible += line.slice(0, comment);
@@ -230,16 +271,43 @@ export function visibleMarkdown(text) {
         line = '';
       }
     }
-    // A fence opens only on a line that starts outside a comment.
-    const open = startedInComment ? null : /^ {0,3}(`{3,}|~{3,})/.exec(rawLine);
-    if (open !== null && !(open[1][0] === '`' && rawLine.slice(open[0].length).includes('`'))) {
-      inComment = false; // a `<!--` in the info string is code, not a comment
-      fence = { ch: open[1][0], len: open[1].length };
-      continue;
-    }
     out.push(visible);
   }
   return out.join('\n');
+}
+
+/** Leading indentation in columns, tabs advancing to the next multiple of four (CommonMark). */
+function indentWidth(line) {
+  let col = 0;
+  for (const ch of line) {
+    if (ch === ' ') col += 1;
+    else if (ch === '\t') col += 4 - (col % 4);
+    else break;
+  }
+  return col;
+}
+
+/** The content column of a list item line (`- x`, `1. x`), or undefined if it is not one. */
+function listItemContent(line) {
+  const m = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+|$)/.exec(line);
+  if (m === null) return undefined;
+  const markerEnd = indentWidth(m[1]) + m[2].length;
+  const gap = m[3].length;
+  // 1–4 spaces after the marker set the content column; 5+ means 1 space then indented code.
+  return markerEnd + (gap >= 1 && gap <= 4 ? gap : 1);
+}
+
+/**
+ * The closing backtick run of a code span that opened on an earlier line, searched through the
+ * rest of its paragraph (it ends at a blank line or a fence). Returns { line, offset } or undefined.
+ */
+function findSpanCloser(lines, from, closerRe) {
+  for (let j = from; j < lines.length; j++) {
+    if (lines[j].trim() === '' || /^ {0,3}(`{3,}|~{3,})/.test(lines[j])) return undefined;
+    const m = closerRe.exec(lines[j]);
+    if (m !== null) return { line: j, offset: m.index };
+  }
+  return undefined;
 }
 
 /**

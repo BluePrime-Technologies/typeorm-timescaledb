@@ -145,11 +145,14 @@ export interface DiffOptions {
   readonly continuousAggregateRecreate?: 'advise' | 'plan' | 'apply';
   /**
    * Opt-in to emitting DROP operations for objects present in `current` but absent from `desired`.
-   * Default `false` (drops are never emitted, so omitting a decorator option is not silently
-   * destructive). When `true`, the diff emits only the SAFE, reversible removals — `removeRetentionPolicy`
+   * Default `false` (policy removals are never emitted, so omitting a decorator option is not
+   * silently destructive; changing a declared policy's threshold still replaces it via an `alter*`
+   * step, which this flag does not gate). When `true`, the diff emits only the SAFE, reversible removals — `removeRetentionPolicy`
    * / `removeCompressionPolicy` (removing a background job deletes no data; `down` re-adds it). Truly
    * destructive drops (dropping a hypertable, disabling a columnstore) are still NOT emitted — they need
-   * an explicit destructive opt-in and an irreversible-op design (a follow-up beyond M4.2).
+   * an explicit destructive opt-in and an irreversible-op design (a follow-up beyond M4.2). A
+   * continuous-aggregate recreate (DROP + CREATE of the view) is NOT governed by this flag: it is
+   * the separate {@link DiffOptions.continuousAggregateRecreate} opt-in.
    */
   readonly allowDrops?: boolean;
 }

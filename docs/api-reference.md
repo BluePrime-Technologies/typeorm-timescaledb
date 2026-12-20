@@ -606,9 +606,10 @@ function classifyOperation(operation: Operation): OperationSafety; // typeorm-ti
 - **`online-safe`** — applies without rewriting data or a notable lock, and is
   cleanly reversible (e.g. adding/removing a policy, a chunk-interval change, a
   rename).
-- **`needs-recompress`** — not data-losing, but applying requires
-  decompressing/recompressing existing chunks (a columnstore segment-by/order-by
-  change).
+- **`needs-recompress`** — not data-losing; applying changes the catalog at once
+  and affects only future chunks, so existing compressed chunks keep the old
+  layout until a separate decompress/recompress rewrites them (a columnstore
+  segment-by/order-by change).
 - **`one-way`** — safe to apply but not cleanly reversible; `down()` is a
   non-destructive notice rather than a true undo (hypertable conversion,
   enabling the columnstore, creating a continuous aggregate).
@@ -671,7 +672,8 @@ below.
   `statements` that ran, and `heldBack` (steps not applied, each with a
   reason). `applied === false` covers "preview", "already converged" and "every
   step was held back"; `isEmptyPlan(plan)`, the advisories (above) and
-  `heldBack` tell them apart.
+  `heldBack` tell them apart, together with whether you passed `apply` (an empty
+  plan returns the same result either way).
 - `pullSchema(dataSource, options?): Promise<PullResult>` — read-only: reproduce
   the live database's TimescaleDB layer as a migration, ignoring your entity
   decorators entirely (for adopting a schema nobody modelled in code). Returns

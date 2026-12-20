@@ -287,6 +287,45 @@ describe('checkVersionClaims', () => {
     expect(overview('- item\n\n    the current release line (0.9.x) is here\n')).toEqual([]);
   });
 
+  it('a code span that runs across lines of one paragraph is still code', () => {
+    const overview = (body) => run('0.9.0', pages('0.9.0', { 'docs/overview.md': body }));
+    const missing = 'docs/overview.md: makes no current-line claim for 0.9.x';
+    expect(has(overview('Example: `the\ncurrent release line (0.9.x)`\n'), missing)).toBe(true);
+    expect(has(overview('A `span\nover\ncurrent release line (0.9.x) here` ok\n'), missing)).toBe(
+      true,
+    );
+    // Text after the span's closing run is prose again.
+    expect(overview('A `span\nends` then the current release line (0.9.x)\n')).toEqual([]);
+    // An unmatched backtick is literal: a blank line ends the paragraph, so no span opens.
+    expect(overview('A stray ` tick\n\nthe current release line (0.9.x)\n')).toEqual([]);
+    expect(overview('A stray ` tick, the current release line (0.9.x)\n')).toEqual([]);
+    // A fence line cannot close a span opened in a paragraph.
+    expect(overview('A ` tick\n```\ncode\n```\nthe current release line (0.9.x)\n')).toEqual([]);
+  });
+
+  it('indentation inside a list is measured from the item content column', () => {
+    const overview = (body) => run('0.9.0', pages('0.9.0', { 'docs/overview.md': body }));
+    const missing = 'docs/overview.md: makes no current-line claim for 0.9.x';
+    // `- ` puts content at column 2, so 6 spaces after a blank line is indented code in the item.
+    expect(has(overview('- item\n\n      current release line (0.9.x)\n'), missing)).toBe(true);
+    // `1. ` puts content at column 3: 7 spaces is code, 3–6 spaces is the item's paragraph.
+    expect(has(overview('1. item\n\n       current release line (0.9.x)\n'), missing)).toBe(true);
+    expect(overview('1. item\n\n   the current release line (0.9.x)\n')).toEqual([]);
+    // A tab after `- ` content advances to column 4+: two tabs of indent is code.
+    expect(has(overview('- item\n\n\t\t  current release line (0.9.x)\n'), missing)).toBe(true);
+    // Nested item: content column 4, so 8 spaces is code and 4 is prose.
+    expect(has(overview('- a\n  - b\n\n        current release line (0.9.x)\n'), missing)).toBe(
+      true,
+    );
+    expect(overview('- a\n  - b\n\n    the current release line (0.9.x)\n')).toEqual([]);
+    // A lazy continuation line (no blank before it) is paragraph text, however indented.
+    expect(overview('- item\n          the current release line (0.9.x)\n')).toEqual([]);
+    // After the list ends, top-level indented code is code again.
+    expect(has(overview('- item\n\ntext\n\n    current release line (0.9.x)\n'), missing)).toBe(
+      true,
+    );
+  });
+
   it('a `<!--` inside an inline code span does not hide the rest of the page', () => {
     const f = run(
       '0.9.0',

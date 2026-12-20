@@ -212,7 +212,8 @@ export {
   // Half of the documented preview-vs-converged idiom, whose other half (`pushSchema`) is already
   // exported from this package. `PushResult.applied === false` covers "preview", "already converged"
   // and "every step held back"; `isEmptyPlan(plan)`, the blocking (`not-expressible`) advisories and
-  // `heldBack` together tell them apart — `isEmptyPlan` alone ignores advisories.
+  // `heldBack` tell them apart together with the caller's own `apply` flag (an empty plan returns the
+  // same result whether or not `apply` was set) — `isEmptyPlan` alone ignores advisories.
   isEmptyPlan,
   // The rest of the documented migration-engine surface, so the whole
   // introspect -> diff -> classify -> compile -> lint workflow is reachable from the ONE package a

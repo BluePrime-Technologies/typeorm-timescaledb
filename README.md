@@ -96,8 +96,9 @@ or follow-up work remains — a preview that changed nothing, or an `--apply` th
 could but left a held-back step, an inexpressible difference, or chunks to recompress — so a script
 can tell "not converged" apart from "the command failed" (**1**). Two further opt-ins, kept separate on purpose because they are
 different risks: `--allow-drops` also applies the reversible policy _removals_ the diff can emit,
-and `--allow-refused` permits steps classified `refuse-by-default` — without it, a plan containing one
-is refused as a whole and nothing is applied.
+and `--allow-refused` permits steps classified `refuse-by-default` — without it, a plan that still
+contains one is refused as a whole and nothing is applied. (`--cagg-recreate plan` holds its
+continuous-aggregate recreate steps back _before_ that check, so the rest of such a plan applies.)
 
 > **TypeScript DataSource?** The CLI uses native `import()`, so a `.ts` `-d` file needs a TypeScript loader. Run it under [`tsx`](https://tsx.is) (`npx tsx node_modules/typeorm-timescaledb/dist/cli/main.js generate -d src/data-source.ts -o src/migrations`) or [`ts-node`](https://typestrong.org/ts-node/) (`node --import ts-node/esm`), or point `-d` at a compiled `.js` DataSource.
 
@@ -231,7 +232,9 @@ boot-time drift check) for environments where TimescaleDB isn't configured — m
   - `@Hypertable({ renamedFrom })` → a rename resolves to one `ALTER TABLE ... RENAME`, not a
     drop-then-create.
   - **Opt-in guarded drops** (`allowDrops`) → removes a retention/compression policy present in the
-    database but absent from your entities. Reversible; destructive drops are never emitted.
+    database but absent from your entities. Reversible; no option emits a hypertable drop or a
+    columnstore disable. (A continuous-aggregate _recreate_ — DROP + CREATE of the view — is a
+    separate, independent opt-in: `continuousAggregateRecreate` plus `allowRefused`.)
   - **Emitters** → `generate --output <ts|sql>`, `planToMigration(plan)`, `compilePlan(plan)`.
   - **`TimescaleSchemaBuilder`** → a fluent hand-authoring surface that runs inside an ordinary
     TypeORM migration via `queryRunner`, producing SQL byte-identical to the generated path.

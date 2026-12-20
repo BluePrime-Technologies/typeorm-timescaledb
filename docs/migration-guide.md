@@ -363,7 +363,8 @@ gets dropped. In that case `mix` applies what you asked for, says so plainly, an
 
 > **There is no `sync` verb.** `push --apply` _is_ the synchronize mode: it converges the database
 > to your code, refuses `refuse-by-default` steps unless you pass `--allow-refused`, never removes a
-> retention or compression policy without `--allow-drops`, and never recreates a continuous
+> retention or compression policy your code no longer declares without `--allow-drops` (changing a
+> declared policy's threshold still _replaces_ it — remove, then re-add — with no flag), and never recreates a continuous
 > aggregate without `--cagg-recreate apply` as well as `--allow-refused`. A recreate drops the
 > aggregate's refresh job with it and re-attaches only a DECLARED refresh policy — an undeclared one
 > is gone afterwards. A second verb doing the same job would be surface without behaviour.
