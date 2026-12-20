@@ -45,12 +45,10 @@ import { extractCaggFacets, caggFacetsEqual, type CaggFacets } from './cagg-face
  *     and is not compared at all, so a DBA-tuned interval is never reverted by a decorator that
  *     never mentioned chunk sizing.
  *
- * Policy threshold comparison uses the M4.0 normalizers and compares `scheduleInterval` only when the
- * desired side declares one — the engine fills a default the introspected current always carries, so
- * comparing it unconditionally would be false drift (per the S1 characterization tests). So an
- * unchanged schema still yields an **empty plan**. The alter/remove ops it DOES emit carry the
- * current schedule (or the declared one) through, because they remove and re-add the job and would
- * otherwise reset a tuned cadence to the default.
+ * Policy threshold comparison uses the M4.0 normalizers. `scheduleInterval` is compared only when the
+ * DESIRED side sets it: an omitted schedule is unmanaged, because the engine fills a default the
+ * introspected current always carries and comparing against that would be false drift (per the S1
+ * characterization tests). So an unchanged schema still yields an **empty plan**.
  *
  * **Guarded drops (opt-in via `DiffOptions.allowDrops`, default off).** When enabled, the diff emits the
  * SAFE, reversible removals of objects present in `current` but absent from `desired`:
