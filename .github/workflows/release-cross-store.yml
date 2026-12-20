@@ -135,10 +135,31 @@ jobs:
             if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
               echo "::error::expected exactly one $NAME tarball, found: $*"; exit 1
             fi
-            # Every package/package.json entry is printed; a tarball carrying two makes the
-            # concatenation invalid JSON and is refused rather than trusting either copy.
-            GOT=$(tar -xzOf "$1" package/package.json | node -e 'const m=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(m.name+"@"+m.version)') || {
-              echo "::error::$1 has no readable package/package.json"; exit 1
+            # Layout first. npm extracts with the top directory STRIPPED, whatever it is called, so
+            # `other/package.json` after `package/package.json` REPLACES the manifest that gets published
+            # while a reader of `package/package.json` sees the first one (reproduced with npm's own
+            # pacote). Require every entry under `package/`, no duplicate path after normalising,
+            # nothing escaping, and only regular files and directories (no links).
+            if ! tar -tzf "$1" | node -e '
+              const seen = new Set();
+              for (const raw of require("fs").readFileSync(0, "utf8").split("\n")) {
+                if (raw === "") continue;
+                const parts = raw.split("/").filter((p) => p !== "" && p !== ".");
+                const bad = raw.startsWith("/") || parts.includes("..") || parts[0] !== "package";
+                const key = parts.join("/");
+                if (bad || seen.has(key)) { console.error("refused entry: " + JSON.stringify(raw)); process.exit(1); }
+                seen.add(key);
+              }'; then
+              echo "::error::$1 has an entry outside package/, a duplicate path, or an escaping path"; exit 1
+            fi
+            if tar -tvzf "$1" | cut -c1 | grep -qv '^[-d]$'; then
+              echo "::error::$1 contains a link or special file"; exit 1
+            fi
+            # Then the manifest npm itself will publish, read with npm's bundled pacote: the code npm
+            # runs when it publishes a tarball, not a second opinion of what is inside.
+            PACOTE="$(dirname "$(dirname "$(realpath "$(command -v npm)")")")/node_modules/pacote"
+            GOT=$(node -e 'require(process.argv[1]).manifest("file:" + process.argv[2]).then((m) => process.stdout.write(m.name + "@" + m.version), (e) => { console.error(e.message); process.exit(1); })' "$PACOTE" "$1") || {
+              echo "::error::$1 has no manifest npm can read"; exit 1
             }
             if [ "$GOT" != "$NAME@$TAG" ]; then
               echo "::error::$1 contains $GOT, but tag $GITHUB_REF_NAME releases $NAME@$TAG"; exit 1

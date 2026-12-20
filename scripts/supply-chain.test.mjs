@@ -1,5 +1,13 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -211,21 +219,26 @@ describe.each(Object.entries(VERIFY_CASES))('%s publish-side manifest check', (f
   const idx = steps.findIndex((s) => s.id === 'verified');
   const step = steps[idx];
 
-  // Build a tarball laid out the way npm packs one: entries under package/. Every manifest given
-  // is appended as its own package/package.json entry; none at all leaves only package/index.js.
-  const pack = (dir, fileName, manifests) => {
+  // Build a tarball, one archive entry per item, appended in order. A manifest object becomes a
+  // `package/package.json` entry; `{ path, body }` an arbitrary file and `{ path, link }` a symlink.
+  // An empty list leaves only package/index.js.
+  const pack = (dir, fileName, items) => {
     const raw = join(dir, `${fileName}.tar`);
     const srcs = [];
     try {
-      const add = (name, body) => {
+      const add = (item) => {
         const src = mkdtempSync(join(tmpdir(), 'verify-src-'));
         srcs.push(src);
-        mkdirSync(join(src, 'package'));
-        writeFileSync(join(src, 'package', name), body);
-        execFileSync('tar', [srcs.length === 1 ? '-cf' : '-rf', raw, '-C', src, `package/${name}`]);
+        const target = join(src, item.path);
+        mkdirSync(dirname(target), { recursive: true });
+        if (item.link !== undefined) symlinkSync(item.link, target);
+        else writeFileSync(target, item.body);
+        execFileSync('tar', [srcs.length === 1 ? '-cf' : '-rf', raw, '-C', src, item.path]);
       };
-      if (manifests.length === 0) add('index.js', '');
-      for (const m of manifests) add('package.json', JSON.stringify(m));
+      if (items.length === 0) add({ path: 'package/index.js', body: '' });
+      for (const it of items) {
+        add('path' in it ? it : { path: 'package/package.json', body: JSON.stringify(it) });
+      }
       execFileSync('sh', ['-c', 'gzip -c "$1" > "$2"', 'sh', raw, join(dir, fileName)]);
     } finally {
       rmSync(raw, { force: true });
@@ -296,6 +309,54 @@ describe.each(Object.entries(VERIFY_CASES))('%s publish-side manifest check', (f
     expect(
       run({ ...c.good, 'evil-1.0.0.tgz': { name: 'evil', version: '1.0.0' } }).status,
     ).not.toBe(0);
+  });
+
+  // Codex confirmation round (#300): npm extracts with the top directory STRIPPED, so a later
+  // `other/package.json` replaces the manifest npm publishes, while `package/package.json` alone
+  // still read the honest one. Reproduced with npm's bundled pacote before the fix.
+  it.each(['other', 'Package', 'x'])(
+    'refuses a second manifest under a different top-level directory (%s/)',
+    (top) => {
+      const [first, m] = Object.entries(c.good)[0];
+      const evil = {
+        path: `${top}/package.json`,
+        body: JSON.stringify({ ...m, version: '9.0.0' }),
+      };
+      expect(run({ ...c.good, [first]: [m, evil] }).status).not.toBe(0);
+    },
+  );
+
+  it('refuses any entry outside package/, even a harmless-looking one', () => {
+    const [first, m] = Object.entries(c.good)[0];
+    expect(
+      run({ ...c.good, [first]: [m, { path: 'other/README.md', body: 'x' }] }).status,
+    ).not.toBe(0);
+  });
+
+  it('refuses a path that duplicates another only after normalising (./package/…)', () => {
+    const [first, m] = Object.entries(c.good)[0];
+    const dup = {
+      path: './package/package.json',
+      body: JSON.stringify({ ...m, version: '9.0.0' }),
+    };
+    expect(run({ ...c.good, [first]: [m, dup] }).status).not.toBe(0);
+  });
+
+  it('refuses a symlink entry', () => {
+    const [first, m] = Object.entries(c.good)[0];
+    expect(
+      run({ ...c.good, [first]: [m, { path: 'package/README.md', link: '/etc/passwd' }] }).status,
+    ).not.toBe(0);
+  });
+
+  it('still passes a normal multi-file package', () => {
+    const [first, m] = Object.entries(c.good)[0];
+    const files = [
+      m,
+      { path: 'package/dist/index.js', body: '' },
+      { path: 'package/README.md', body: '' },
+    ];
+    expect(run({ ...c.good, [first]: files }).status).toBe(0);
   });
 
   it('refuses a tarball with no package.json, or with two (either could be what npm reads)', () => {

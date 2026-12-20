@@ -43,8 +43,8 @@ Do not publish release copy that presents planned features as shipped functional
    tag is on `main` and matches the package versions, runs the malware guard, then the same gates
    CI runs — format, version claims, lint, build, typecheck, unit tests and the package smoke test
    — and packs the two tarballs. **`publish`** (the only job with `id-token: write`) checks out and
-   installs nothing: it downloads those tarballs, checks each one's packed `name` and `version`
-   against the tag (refusing a missing, extra or mismatched tarball before publishing anything),
+   installs nothing: it downloads those tarballs, checks each one's layout and the `name` and
+   `version` npm will read from it against the tag (refusing a missing, extra or mismatched tarball before publishing anything),
    and `npm publish`es **core first**, then **typeorm-timescaledb**, with provenance. Packing
    rewrites the `workspace:^` core dependency to `^<core version>`.
 
