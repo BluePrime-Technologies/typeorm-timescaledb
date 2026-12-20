@@ -60,6 +60,24 @@ and released in lockstep.
 - **`mix` refuses `-o`/`-n`/`--output` without `--apply`.** A preview writes no file, so the flags
   were accepted and silently did nothing (#298).
 
+- **NestJS: `forRoot`/`forRootAsync` register the context globally by default** (`global: true`),
+  the `@nestjs/typeorm` convention. `forFeature` is always a separate dynamic module and could never
+  resolve a context registered with the old default `global: false` — not even when the two were
+  imported side by side, as the docs showed. `global: false` still scopes the context to the
+  importing module for apps that rely on it. (#299)
+- **NestJS: a `forRootAsync` factory result may no longer carry a disagreeing `name` or
+  `global`.** Both are read from the async options because the DI tokens exist before the factory
+  runs; a factory-returned `name: 'timeseries'` used to be ignored silently, registering the
+  context as `'default'`. It is now rejected at startup with the fix in the message. (#299)
+- **A schema-less entity is targeted in the connection's search schema, not an assumed `public`**
+  — in `check`, `push`, `mix`, `generate`, `assertSchema`, rename resolution and the
+  `listChunks` filter. TypeORM creates such a table in the search schema, so with a non-`public`
+  `search_path` these used to report drift that did not exist or target an unrelated `public`
+  table. Output for a `public` search schema is byte-identical. `generate --with-typeorm` no longer
+  needs to refuse this case: a composed migration generated under a non-`public` search schema
+  starts `up` and `down` with a guard that refuses to run under any other `current_schema()`,
+  because TypeORM's statements in it use unqualified names. (#289, #299)
+
 ### Fixed
 
 - **A `.sql` migration no longer rolls itself back.** `generate`/`pull --output sql` wrote `-- Up` and
@@ -85,6 +103,39 @@ and released in lockstep.
   without re-asserting (and overwriting) its `segmentby`/`orderby` (#298).
 - **A composed migration name that ends in 13 digits keeps them.** Any 13-digit tail was stripped as
   if it were the timestamp; now only the migration's own timestamp is (#298).
+
+- **CommonJS projects were invisible to the CLI.** The package ships ESM and CommonJS builds, and
+  the decorators kept their metadata in a module-scoped map: a CommonJS project's entities
+  (`require`d — the usual NestJS build) wrote into the CJS copy while the ESM CLI read the empty ESM
+  copy, so `check`, `push` and `generate` silently saw no hypertables. Metadata now lives in one
+  process-wide registry, and `instanceof TimescaleError` holds for an error thrown by either copy.
+  (#299)
+- **`getTimeBucket` used the default time column's PROPERTY name as SQL.** Under `@Column({ name })`
+  or a naming strategy the query referenced a column that does not exist (or the wrong one). It now
+  resolves the default exactly like an explicit `timeColumn`. Its refusal of `origin`/gap-fill on a
+  `timestamp without time zone` column now also covers the default column and a `Date` property
+  with no explicit type. (#299)
+- **Repository helpers ran outside the transaction under `manager.withRepository(repo)`.** They
+  captured the original repository, so `txRepo.getTimeBucket(...)` and every other hyperfunction
+  helper queried through the non-transactional manager. They now run against their receiver. (#299)
+- **Toolkit helpers no longer take a second pooled connection inside a transaction.** The
+  toolkit-presence check ran through `dataSource.query()`, so the first toolkit helper called in a
+  transaction waited for another connection and, on a small pool, timed out. It now runs on the
+  calling repository's manager. (#299)
+- **The primary-key check compares physical columns**, so an embedded primary column that shares a
+  property name with the time column no longer satisfies it by name alone. (#299)
+- **NestJS: `forFeature` crashed the boot over a no-op context** (`forRootAsync` factory returning
+  `undefined`). Each repository now resolves `undefined`, as documented. The boot-time drift check
+  can also cover continuous aggregates via a new `continuousAggregates` option. (#299)
+- **`introspect()`'s continuous-aggregate fallback could never run.** The enriched catalog query and
+  its public-view fallback shared one transaction, so a server-side failure aborted it and the
+  fallback always died with `25P02`, while a bare `catch` discarded the real cause. The enriched
+  read now runs under a savepoint; if both fail, the error names both causes. (#299)
+- **An embedded column could hijack a hypertable column.** Property→column maps were keyed by the
+  leaf property name, so an embedded `audit.time` overwrote the top-level `time` and the hypertable
+  was partitioned on `auditTime`. Resolution is now by full property path; a leaf name shared by
+  several embedded columns is refused as ambiguous. (#299)
+- `DesiredStateOptions` (the `compileDesiredState` options type) is exported. (#299)
 - **A collision-suffixed auto index (`readings_time_idx1`) is protected, and the user's index that
   took the plain name is not.** When a user's index already held `<table>_<time>_idx` at conversion
   time, Postgres named TimescaleDB's index `..._idx1`; the composer protected the reconstructed name

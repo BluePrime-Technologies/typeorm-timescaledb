@@ -463,15 +463,64 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     );
   }, 180_000);
 
-  it('refuses when a schema-less entity would land in a non-public search schema (#289)', async () => {
+  it('targets the search schema for a schema-less entity — both halves agree (#289)', async () => {
+    // TypeORM creates a schema-less entity in the connection's search schema. Desired state used
+    // to assume `public`, so the two halves disagreed and this case had to be refused. Now the
+    // TimescaleDB half targets the same schema: deploy, then nothing is left to generate.
     const db = await freshDatabase();
     const setup = await connect(db);
     await setup.query('CREATE SCHEMA analytics');
     await setup.query(`ALTER DATABASE ${db} SET search_path = analytics, public`);
-    const ds = await connect(db, [readingEntity()]);
-    await expect(generate(ds, { continuousAggregates: [] })).rejects.toThrow(
-      /search schema is "analytics"[\s\S]*#289/,
+    await deploy(db, [readingEntity()]);
+
+    const check = await connect(db);
+    const rows = (await check.query(
+      `SELECT hypertable_schema FROM timescaledb_information.hypertables WHERE hypertable_name = 'readings'`,
+    )) as { hypertable_schema: string }[];
+    expect(rows).toEqual([{ hypertable_schema: 'analytics' }]);
+    const strays = (await check.query(
+      `SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'readings'`,
+    )) as unknown[];
+    expect(strays).toEqual([]);
+
+    // Converged: `check`'s view of the world sees no drift on the analytics table.
+    const again = await generate(await connect(db, [readingEntity()]), {
+      continuousAggregates: [],
+    });
+    expect(again.up).toEqual([]);
+  }, 180_000);
+
+  it('a migration generated for a non-public search schema refuses to run under another (#289)', async () => {
+    // TypeORM's half uses unqualified names (it omits the schema that equals the search schema),
+    // the TimescaleDB half is qualified. Under a different search_path the two would split across
+    // schemas, so the migration pins itself to the schema it was generated for.
+    const db = await freshDatabase();
+    const setup = await connect(db);
+    await setup.query('CREATE SCHEMA analytics');
+    await setup.query(`ALTER DATABASE ${db} SET search_path = analytics, public`);
+    const m = await generate(await connect(db, [readingEntity()]), { continuousAggregates: [] });
+    expect(m.up[0]?.sql).toMatch(
+      /^DO \$tsdb_schema_guard\$[\s\S]*current_schema\(\)[\s\S]*'analytics'/,
     );
+    expect(m.down[0]?.sql).toMatch(/^DO \$tsdb_schema_guard\$/);
+
+    await setup.query(`ALTER DATABASE ${db} SET search_path = public`);
+    const runner = await connect(db, [readingEntity()], [await loadRendered(m)]);
+    await expect(runner.runMigrations()).rejects.toThrow(
+      /generated for search schema analytics[\s\S]*running with search schema public/,
+    );
+    // Refused before anything ran: no table in either schema.
+    const tables = (await runner.query(
+      `SELECT table_schema FROM information_schema.tables WHERE table_name = 'readings'`,
+    )) as unknown[];
+    expect(tables).toEqual([]);
+  }, 180_000);
+
+  it('a public search schema gets no guard — output unchanged from earlier releases', async () => {
+    const db = await freshDatabase();
+    const m = await generate(await connect(db, [readingEntity()]), { continuousAggregates: [] });
+    expect(m.up.length).toBeGreaterThan(0);
+    expect([...m.up, ...m.down].some((s) => s.sql.includes('tsdb_schema_guard'))).toBe(false);
   }, 180_000);
 
   it("refuses when the auto index changes between the catalog read and TypeORM's diff", async () => {

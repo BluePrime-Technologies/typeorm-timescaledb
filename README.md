@@ -175,6 +175,7 @@ export class AppModule {}
 ```
 
 Multiple TimescaleDB DataSources? Pass a `name` to `forRoot` / `forFeature` / `@InjectTimescaleRepository`.
+The context is registered globally by default, so `forFeature` works from any module.
 
 Need the `DataSource` resolved asynchronously (e.g. from `ConfigService`)? Use `forRootAsync`:
 

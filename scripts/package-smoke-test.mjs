@@ -244,7 +244,73 @@ try {
     `,
   );
 
+  // Dual-package hazard (#299). The CLI bin is ESM, but a CommonJS project's entity module
+  // `require`s the CJS build, so ONE process holds both copies. Decorator metadata written through
+  // the CJS copy must be visible to the ESM copy the CLI reads — before the shared registry it was
+  // not, and check/push/generate silently saw no hypertables. This drives the same module
+  // graph the bin uses: an ESM caller loading a CommonJS DataSource module, then generating.
+  writeSmokeFile(
+    join(projectDir, 'cjs-datasource.cjs'),
+    `
+      require('reflect-metadata');
+      const { DataSource, Entity, PrimaryColumn, Column } = require('typeorm');
+      const { Hypertable, TimeColumn } = require('typeorm-timescaledb');
+
+      class Reading {}
+      // Decorators applied by hand: what tsc emits for a CommonJS build of a decorated class.
+      Hypertable({ chunkInterval: '1 day' })(Reading);
+      Entity({ name: 'cjs_reading' })(Reading);
+      PrimaryColumn({ type: 'timestamptz' })(Reading.prototype, 'time');
+      TimeColumn()(Reading.prototype, 'time');
+      Column({ type: 'double precision' })(Reading.prototype, 'value');
+
+      module.exports = new DataSource({ type: 'postgres', entities: [Reading] });
+      module.exports.Reading = Reading;
+    `,
+  );
+  writeSmokeFile(
+    join(projectDir, 'dual-package-smoke.mjs'),
+    `
+      import { createRequire } from 'node:module';
+      import { pathToFileURL } from 'node:url';
+      import { resolve } from 'node:path';
+      import * as esm from 'typeorm-timescaledb';
+      import * as esmCore from '@blueprime/timescaledb-core';
+
+      const require = createRequire(import.meta.url);
+      const cjsCore = require('@blueprime/timescaledb-core');
+      if (cjsCore === esmCore || cjsCore.TimescaleError === esmCore.TimescaleError) {
+        throw new Error('expected two distinct copies of core; the smoke is not exercising the hazard');
+      }
+
+      // Loaded exactly as the CLI loads a DataSource module: dynamic import of the file URL.
+      const mod = await import(pathToFileURL(resolve('cjs-datasource.cjs')).href);
+      const ds = mod.default;
+      if (!esm.hasTimescaleMetadata(ds.options.entities[0])) {
+        throw new Error('ESM copy cannot see @Hypertable metadata written by the CJS copy (#299)');
+      }
+      // Build entity metadata without a connection (initialize() would need a database).
+      await ds.buildMetadatas();
+      const migration = esm.generateTimescaleMigration(
+        Object.assign(Object.create(ds), { isInitialized: true }),
+        { timestamp: 1700000000000 },
+      );
+      if (!migration.up.some((sql) => sql.includes('create_hypertable') && sql.includes('cjs_reading'))) {
+        throw new Error('generate from the ESM copy emitted no create_hypertable for a CJS entity (#299)');
+      }
+
+      const thrownByCjs = new cjsCore.TimescaleError(cjsCore.TimescaleErrorCode.INVALID_ARGUMENT, 'x');
+      if (!(thrownByCjs instanceof esmCore.TimescaleError)) {
+        throw new Error('TimescaleError from the CJS copy is not instanceof the ESM class (#299)');
+      }
+      if (new Error('plain') instanceof esmCore.TimescaleError) {
+        throw new Error('a plain Error passed the TimescaleError brand check');
+      }
+    `,
+  );
+
   run('node', ['esm-smoke.mjs'], { cwd: projectDir });
+  run('node', ['dual-package-smoke.mjs'], { cwd: projectDir });
   run('node', ['cjs-smoke.cjs'], { cwd: projectDir });
   run('node', ['cross-store-esm-only.cjs'], { cwd: projectDir });
 
@@ -283,6 +349,8 @@ try {
     'SchemaStateIR',
     'Operation',
     'OperationKind',
+    // #299 — the options compileDesiredState takes (how CAGGs get into the diff).
+    'DesiredStateOptions',
     // M4.5 (#288) — the composed-migration surface.
     'ComposeOptions',
     'ComposedMigration',

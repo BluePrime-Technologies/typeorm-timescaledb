@@ -17,6 +17,8 @@ import {
   assertTypeOrmPrimaryKeyIncludesPartitioning,
 } from '../decorators/index.js';
 import { sectionOf, type RenderSqlOptions } from './compose.js';
+import { propertyToColumn } from '../runtime/column-map.js';
+import { defaultSchemaOf } from '../runtime/default-schema.js';
 
 type Ctor = abstract new (...args: never[]) => unknown;
 
@@ -149,9 +151,11 @@ export function resolveMigrationName(
  * producing a no-op migration.
  *
  * Schema: an entity without an explicit schema (`@Entity({ schema })` or
- * `DataSource` `schema` option) is pinned to `public` so the migration is
- * deterministic rather than `search_path`-dependent. If you use a non-`public`
- * schema, set it explicitly so the generated DDL targets the same tables.
+ * `DataSource` `schema` option) is targeted in the schema TypeORM itself creates it
+ * in — the generating connection's search schema (`public` unless `search_path` says
+ * otherwise). The emitted DDL is always schema-qualified, so it does not depend on the
+ * `search_path` of whoever later runs it; generate from a connection whose search
+ * schema matches the one the migration will run against, or set `schema` explicitly.
  */
 export function generateTimescaleMigration(
   dataSource: DataSource,
@@ -206,20 +210,23 @@ export function generateTimescaleMigration(
     // Decorators capture the entity PROPERTY name; the DDL must reference the physical
     // column. Map property -> databaseName so `@Column({ name })` overrides resolve
     // correctly (falls back to the name as-is when no column metadata is present).
-    const dbColumn = new Map<string, string>(
-      (em.columns ?? []).map((c) => [c.propertyName, c.databaseName]),
-    );
-    const toDb = (property: string): string => dbColumn.get(property) ?? property;
+    const toDb = propertyToColumn(em.columns, em.tableName);
 
-    const table = em.schema ? `${em.schema}.${em.tableName}` : em.tableName;
-    // The catalog key `introspect()` reports, for the ownership lookup. Schema-less entities are
-    // read as `public`, matching `compileDesiredState`.
-    const catalogKey = `${em.schema ?? 'public'}.${em.tableName}`;
+    // A schema-less entity is created by TypeORM in the connection's SEARCH schema, so target that,
+    // not an assumed `public` (#289). The SQL builder pins a bare name to `public`, so for a
+    // `public` search schema this renders exactly what the bare name always did.
+    const table = `${em.schema ?? defaultSchemaOf(dataSource)}.${em.tableName}`;
+    // The catalog key `introspect()` reports, for the ownership lookup — the same schema-qualified
+    // name, so a non-public search schema is matched rather than looked up under `public`.
+    const catalogKey = table;
     const current = existingTables.get(catalogKey);
     const space = meta.options.spacePartition;
     // Catch a plain TypeORM @PrimaryColumn key that omits a partitioning column at codegen time,
-    // not at migration-run time with a raw Postgres error (partitioning columns are property names).
-    assertTypeOrmPrimaryKeyIncludesPartitioning(em, [timeColumn, ...(space ? [space.column] : [])]);
+    // not at migration-run time with a raw Postgres error. Compared as PHYSICAL columns (#299).
+    assertTypeOrmPrimaryKeyIncludesPartitioning(em, [
+      toDb(timeColumn),
+      ...(space ? [toDb(space.column)] : []),
+    ]);
     // Build the per-hypertable operation IR (M4.1), then compile it through the single SQL
     // choke point. Ordering + up/down assembly stay HERE (not in the compile core).
     // Each operation paired with whether `down` may run its inverse (see `ownedDown`).

@@ -8,6 +8,7 @@ import type {
   Type,
 } from '@nestjs/common';
 import type { DataSource, ObjectLiteral } from 'typeorm';
+import { TimescaleError, TimescaleErrorCode } from '@blueprime/timescaledb-core';
 import { createTimescale, type TimescaleContext } from '../runtime/createTimescale.js';
 import {
   DEFAULT_TIMESCALE_NAME,
@@ -29,7 +30,18 @@ export interface TimescaleModuleOptions {
   readonly assert?: 'assert' | 'warn' | false;
   /** Sink for `'warn'`-mode drift. Defaults to the NestJS `Logger`. */
   readonly logger?: (message: string) => void;
-  /** Register as a global module so `forFeature` works without re-importing. */
+  /**
+   * `@ContinuousAggregate` classes the boot-time check should ALSO verify. Continuous aggregates are
+   * not TypeORM entities, so they cannot be discovered from the DataSource — without this the boot
+   * check covers `@Hypertable` entities only (same contract as `assertSchema`).
+   */
+  readonly continuousAggregates?: ReadonlyArray<abstract new (...args: never[]) => unknown>;
+  /**
+   * Register the context globally. **Default `true`**, so `forFeature` (always a separate dynamic
+   * module) can resolve it from any module — the same convention as `@nestjs/typeorm`. Set `false`
+   * only to scope the context to the importing module; `forFeature` and `@InjectTimescaleContext`
+   * then cannot see it from elsewhere.
+   */
   readonly global?: boolean;
 }
 
@@ -42,9 +54,13 @@ export interface TimescaleModuleAsyncOptions<Args extends unknown[] = unknown[]>
   ModuleMetadata,
   'imports'
 > {
-  /** Context name — same as `forRoot`'s `name`. Default `'default'`. */
+  /**
+   * Context name — same as `forRoot`'s `name`. Default `'default'`. It MUST be set here, on the
+   * async options: the DI tokens are created before `useFactory` runs, so a `name` returned BY the
+   * factory cannot rename the context. A factory result whose `name` disagrees is rejected.
+   */
   readonly name?: string;
-  /** Register as a global module so `forFeature` works without re-importing. */
+  /** Same as `forRoot`'s `global` — default `true`. Set here, not in the factory result. */
   readonly global?: boolean;
   /**
    * Resolve the options, typically from an async source (`ConfigService`, a
@@ -79,6 +95,9 @@ export class TimescaleBootstrap implements OnApplicationBootstrap {
       mode: this.options.assert ?? 'assert',
       // route warn-mode drift through Nest's logger by default, not raw console
       logger: this.options.logger ?? ((m) => this.nestLogger.warn(m)),
+      ...(this.options.continuousAggregates !== undefined && {
+        continuousAggregates: this.options.continuousAggregates,
+      }),
     });
   }
 }
@@ -113,7 +132,7 @@ export class TimescaleModule {
     ];
     return {
       module: TimescaleModule,
-      global: options.global ?? false,
+      global: options.global ?? true,
       providers,
       exports: [contextToken],
     };
@@ -139,7 +158,11 @@ export class TimescaleModule {
     const providers: Provider[] = [
       {
         provide: optionsToken,
-        useFactory: options.useFactory,
+        useFactory: async (...args: Args): Promise<TimescaleModuleOptions | undefined> => {
+          const resolved = await options.useFactory(...args);
+          assertFactoryResultAgrees(resolved, name, options.global ?? true);
+          return resolved;
+        },
         inject: options.inject ?? [],
       },
       {
@@ -160,7 +183,7 @@ export class TimescaleModule {
     ];
     return {
       module: TimescaleModule,
-      global: options.global ?? false,
+      global: options.global ?? true,
       imports: options.imports ?? [],
       providers,
       exports: [contextToken],
@@ -169,8 +192,14 @@ export class TimescaleModule {
 
   /**
    * Register one `TimescaleRepository` provider per `@Hypertable` entity class,
-   * injectable with `@InjectTimescaleRepository(Entity, name?)`. Requires the matching
-   * `forRoot` (same module, or imported as `global`). `name` selects which context.
+   * injectable with `@InjectTimescaleRepository(Entity, name?)`. `name` selects which context.
+   *
+   * Requires the matching `forRoot`/`forRootAsync` to be registered **globally** — the default.
+   * `forFeature` is its own dynamic module, so it can never see a context registered with
+   * `global: false`, even when both are imported side by side in one module.
+   *
+   * When the context is a no-op (`forRootAsync`'s factory returned `undefined`), each repository
+   * provider resolves to `undefined` rather than crashing the boot; inject it `@Optional()`.
    */
   static forFeature(
     entities: ReadonlyArray<Type<ObjectLiteral>>,
@@ -179,7 +208,9 @@ export class TimescaleModule {
     const contextToken = getTimescaleContextToken(name);
     const providers: Provider[] = entities.map((entity) => ({
       provide: getTimescaleRepositoryToken(entity, name),
-      useFactory: (context: TimescaleContext) => context.getRepository(entity),
+      // `context` is undefined for a no-op forRootAsync. Calling getRepository on it crashed the
+      // whole application at boot, contradicting the documented `@Optional()` contract (#299).
+      useFactory: (context: TimescaleContext | undefined) => context?.getRepository(entity),
       inject: [contextToken],
     }));
     return {
@@ -187,5 +218,38 @@ export class TimescaleModule {
       providers,
       exports: providers.map((p) => (p as { provide: string }).provide),
     };
+  }
+}
+
+/**
+ * `name` and `global` are read from the forRootAsync OPTIONS, because the DI tokens and the module's
+ * scope are fixed before `useFactory` runs. A factory that also returns them used to be silently
+ * ignored: `name: 'timeseries'` returned by the factory still registered `'default'`, so
+ * `@InjectTimescaleRepository(X, 'timeseries')` failed far from the cause (#299). Reject a
+ * disagreeing value at boot instead; an agreeing (redundant) one is harmless.
+ */
+function assertFactoryResultAgrees(
+  resolved: TimescaleModuleOptions | undefined,
+  name: string,
+  global: boolean,
+): void {
+  if (resolved === undefined) return;
+  if (resolved.name !== undefined && resolved.name !== name) {
+    throw new TimescaleError(
+      TimescaleErrorCode.INVALID_ARGUMENT,
+      `TimescaleModule.forRootAsync: useFactory returned name '${resolved.name}', but the context is ` +
+        `registered as '${name}'. Move name: '${resolved.name}' onto the forRootAsync options ` +
+        `(next to useFactory) — the factory result cannot rename the context.`,
+      { returned: resolved.name, registered: name },
+    );
+  }
+  if (resolved.global !== undefined && resolved.global !== global) {
+    throw new TimescaleError(
+      TimescaleErrorCode.INVALID_ARGUMENT,
+      `TimescaleModule.forRootAsync: useFactory returned global: ${String(resolved.global)}, but the ` +
+        `module is registered with global: ${String(global)}. Set global on the forRootAsync ` +
+        `options — the factory result cannot change the module's scope.`,
+      { returned: resolved.global, registered: global },
+    );
   }
 }

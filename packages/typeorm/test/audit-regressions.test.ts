@@ -219,6 +219,67 @@ describe('runtime + query guards without prior coverage (audit)', () => {
     expect(calls).toBe(2);
   });
 
+  it("probes the toolkit on the CALLER's transaction, not a second pooled connection (#299)", async () => {
+    const { assertToolkit } = await import('../src/query/toolkit.js');
+    let pooled = 0;
+    let onTx = 0;
+    const ds = {
+      query: async () => {
+        pooled++;
+        return [{ '?column?': 1 }];
+      },
+    } as unknown as DataSource;
+    const txManager = {
+      queryRunner: { isTransactionActive: true },
+      query: async () => {
+        onTx++;
+        return [{ '?column?': 1 }];
+      },
+    };
+    await assertToolkit(ds, txManager);
+    expect([pooled, onTx]).toEqual([0, 1]);
+    // success is cached for the DataSource, whichever connection proved it
+    await assertToolkit(ds);
+    await assertToolkit(ds, txManager);
+    expect([pooled, onTx]).toEqual([0, 1]);
+  });
+
+  it('does not share an in-transaction probe with other callers, nor cache its failure', async () => {
+    const { assertToolkit } = await import('../src/query/toolkit.js');
+    let pooled = 0;
+    const ds = {
+      query: async () => {
+        pooled++;
+        return [{ '?column?': 1 }];
+      },
+    } as unknown as DataSource;
+    const abortedTx = {
+      queryRunner: { isTransactionActive: true },
+      query: async () => {
+        throw new Error('current transaction is aborted (25P02)');
+      },
+    };
+    const inTx = assertToolkit(ds, abortedTx);
+    const outside = assertToolkit(ds); // concurrent, NOT joined to the doomed transactional probe
+    await expect(inTx).rejects.toThrow(/25P02/);
+    await expect(outside).resolves.toBeUndefined();
+    expect(pooled).toBe(1);
+  });
+
+  it('a manager outside a transaction still uses the shared, de-duplicated probe', async () => {
+    const { assertToolkit } = await import('../src/query/toolkit.js');
+    let pooled = 0;
+    const ds = {
+      query: async () => {
+        pooled++;
+        return [{ '?column?': 1 }];
+      },
+    } as unknown as DataSource;
+    const plainManager = { queryRunner: undefined, query: async () => [] };
+    await Promise.all([assertToolkit(ds, plainManager), assertToolkit(ds), assertToolkit(ds)]);
+    expect(pooled).toBe(1);
+  });
+
   it('rejects introspect() on an uninitialized DataSource with a typed error', async () => {
     const { introspect } = await import('../src/runtime/introspect.js');
     const ds = { isInitialized: false } as unknown as DataSource;
