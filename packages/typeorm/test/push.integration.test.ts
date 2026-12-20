@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from './support/timescale.js';
 import { Column, DataSource, Entity, PrimaryColumn } from 'typeorm';
 import { isEmptyPlan, diffSchemaState } from '@blueprime/timescaledb-core';
 import {
@@ -12,7 +13,7 @@ import {
   HypertablePrimaryKey,
 } from '../src/index.js';
 
-const IMAGE = process.env.TIMESCALE_IMAGE ?? process.env.TIMESCALE_TOOLKIT_IMAGE;
+const IMAGE = resolveImage('any');
 
 @Entity('pushed')
 class Pushed {
@@ -31,11 +32,7 @@ describe.skipIf(!IMAGE)('M4.4a push — live convergence', () => {
   let ds: DataSource;
 
   beforeAll(async () => {
-    container = await new GenericContainer(IMAGE as string)
-      .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-      .withExposedPorts(5432)
-      .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-      .start();
+    container = await startTimescale(IMAGE as string);
     ds = new DataSource({
       type: 'postgres',
       host: container.getHost(),

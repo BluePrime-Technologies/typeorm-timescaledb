@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from './support/timescale.js';
 import {
   Column,
   DataSource,
@@ -16,7 +17,7 @@ import {
   TimescaleError,
 } from '../src/index.js';
 
-const IMAGE = process.env.TIMESCALE_IMAGE;
+const IMAGE = resolveImage('stock');
 
 // A real hypertable entity, decorated by direct invocation (explicit column types,
 // since there is no compiler-emitted design:type without decorator syntax).
@@ -44,13 +45,7 @@ describe.skipIf(!IMAGE)('TimescaleDB migration integration', () => {
   let ds: DataSource;
 
   beforeAll(async () => {
-    container = await new GenericContainer(IMAGE as string)
-      .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-      .withExposedPorts(5432)
-      // The image logs "ready to accept connections" twice (init bootstrap, then real
-      // start); wait for the 2nd so we don't connect to the throwaway bootstrap instance.
-      .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-      .start();
+    container = await startTimescale(IMAGE as string);
 
     ds = new DataSource({
       type: 'postgres',

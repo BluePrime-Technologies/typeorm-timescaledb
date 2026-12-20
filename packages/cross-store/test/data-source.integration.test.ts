@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from '../../typeorm/test/support/timescale.js';
 import { DataSource } from 'typeorm';
 import {
   ReferenceRegistry,
@@ -18,7 +19,7 @@ import { runAdapterConformance, type ConformanceContext } from './conformance.js
  *
  * Skips unless TIMESCALE_IMAGE is set (Testcontainers boots the image).
  */
-const IMAGE = process.env.TIMESCALE_IMAGE;
+const IMAGE = resolveImage('stock');
 const d = IMAGE ? describe : describe.skip;
 
 const A1 = '11111111-1111-1111-1111-111111111111';
@@ -30,11 +31,7 @@ const CANONICAL = { store: 'canonical', table: 'accounts', column: 'id' };
 const LEDGER = { store: 'canonical', table: 'ledger', column: 'entry' };
 
 async function boot(): Promise<StartedTestContainer> {
-  return new GenericContainer(IMAGE as string)
-    .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-    .withExposedPorts(5432)
-    .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-    .start();
+  return startTimescale(IMAGE as string);
 }
 
 function connect(container: StartedTestContainer): Promise<DataSource> {

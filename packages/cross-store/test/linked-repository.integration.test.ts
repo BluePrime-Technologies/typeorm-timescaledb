@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from '../../typeorm/test/support/timescale.js';
 import { Column, DataSource, Entity, PrimaryColumn } from 'typeorm';
 import { Resolve, ReferenceRegistry, CrossStoreErrorCode } from '../src/index.js';
 import { DataSourceAdapter, createManyResolved, verifyReferences } from '../src/typeorm.js';
@@ -10,7 +11,7 @@ import { DataSourceAdapter, createManyResolved, verifyReferences } from '../src/
  * written. Proves validate-then-write inside the caller's transaction (a dangling reference rolls
  * back the local write) and the verifyReferences reconciliation sweep. Skips unless TIMESCALE_IMAGE.
  */
-const IMAGE = process.env.TIMESCALE_IMAGE;
+const IMAGE = resolveImage('stock');
 const d = IMAGE ? describe : describe.skip;
 
 // The events-store entity: a TypeORM entity that ALSO carries a cross-store @Resolve reference.
@@ -31,11 +32,7 @@ function entry(id: string, accountId: string | null): LedgerRow {
 const ACCOUNTS = { store: 'canonical', table: 'accounts', column: 'id' };
 
 async function boot(): Promise<StartedTestContainer> {
-  return new GenericContainer(IMAGE as string)
-    .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-    .withExposedPorts(5432)
-    .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-    .start();
+  return startTimescale(IMAGE as string);
 }
 
 d('linked-repository write path over two separate instances', () => {

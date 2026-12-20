@@ -14,10 +14,11 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from './support/timescale.js';
 import { DataSource, type MigrationInterface } from 'typeorm';
 
-const IMAGE = process.env.TIMESCALE_IMAGE ?? process.env.TIMESCALE_TOOLKIT_IMAGE;
+const IMAGE = resolveImage('any');
 const PACKAGE = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = join(PACKAGE, 'dist', 'cli', 'main.js');
 
@@ -166,11 +167,7 @@ describe.skipIf(!IMAGE)('generate --with-typeorm — CLI, live (#292)', () => {
     work = mkdtempSync(join(tmp, 'cli-composed-'));
     module = join(work, 'data-source.mjs');
     writeFileSync(module, DATA_SOURCE_MODULE.replace('../../dist/', '../../../dist/'));
-    container = await new GenericContainer(IMAGE as string)
-      .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-      .withExposedPorts(5432)
-      .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-      .start();
+    container = await startTimescale(IMAGE as string);
     admin = await connect('test');
   }, 300_000);
 

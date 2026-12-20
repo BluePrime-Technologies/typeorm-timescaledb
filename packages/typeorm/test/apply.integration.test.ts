@@ -1,13 +1,14 @@
 import 'reflect-metadata';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from './support/timescale.js';
 import { Column, DataSource, Entity, PrimaryColumn } from 'typeorm';
 import { classifyOperation, type Operation, type Plan } from '@blueprime/timescaledb-core';
 import { applyDirect } from '../src/index.js';
 
 // Env-gated (mirrors the other *.integration.test.ts): runs against both
 // timescale/timescaledb:latest-pg17 AND timescale/timescaledb:2.18.0-pg16.
-const IMAGE = process.env.TIMESCALE_IMAGE ?? process.env.TIMESCALE_TOOLKIT_IMAGE;
+const IMAGE = resolveImage('any');
 
 @Entity('sample')
 class Sample {
@@ -43,11 +44,7 @@ describe.skipIf(!IMAGE)('M4.3c applyDirect — live direct sync', () => {
   let ds: DataSource;
 
   beforeAll(async () => {
-    container = await new GenericContainer(IMAGE as string)
-      .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-      .withExposedPorts(5432)
-      .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-      .start();
+    container = await startTimescale(IMAGE as string);
     ds = new DataSource({
       type: 'postgres',
       host: container.getHost(),

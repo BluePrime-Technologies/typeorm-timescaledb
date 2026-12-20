@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from './support/timescale.js';
 import { DataSource } from 'typeorm';
 import {
   intervalsEqual,
@@ -14,7 +15,7 @@ import { introspect } from '../src/index.js';
 
 // Env-gated (mirrors the other *.integration.test.ts): runs only when TIMESCALE_IMAGE is set, so it
 // can be pointed at BOTH timescale/timescaledb:latest-pg17 (2.28.x) AND timescale/timescaledb:2.18.0-pg16.
-const IMAGE = process.env.TIMESCALE_IMAGE ?? process.env.TIMESCALE_TOOLKIT_IMAGE;
+const IMAGE = resolveImage('any');
 
 // ---------------------------------------------------------------------------
 // The H1 round-trip matrix — a diverse, KNOWN desired-state built via raw DDL, then recovered by
@@ -129,11 +130,7 @@ function cagg(ir: SchemaStateIR, viewName: string): ContinuousAggregateState {
 }
 
 async function boot(image: string): Promise<{ container: StartedTestContainer; ds: DataSource }> {
-  const container = await new GenericContainer(image)
-    .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-    .withExposedPorts(5432)
-    .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-    .start();
+  const container = await startTimescale(image);
   const ds = new DataSource({
     type: 'postgres',
     host: container.getHost(),

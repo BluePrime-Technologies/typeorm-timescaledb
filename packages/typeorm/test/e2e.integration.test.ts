@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from './support/timescale.js';
 import {
   Column,
   DataSource,
@@ -28,7 +29,7 @@ type EntityClass = new (...args: never[]) => object;
  * / continuous aggregates are M2 and intentionally not covered here.
  */
 
-const IMAGE = process.env.TIMESCALE_IMAGE;
+const IMAGE = resolveImage('stock');
 const TS = 1700000000000;
 
 // --- Entities (direct-invocation decorators; explicit column types) ---
@@ -89,11 +90,7 @@ describe.skipIf(!IMAGE)('deep E2E against real TimescaleDB', () => {
   let port: number;
 
   beforeAll(async () => {
-    container = await new GenericContainer(IMAGE as string)
-      .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-      .withExposedPorts(5432)
-      .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-      .start();
+    container = await startTimescale(IMAGE as string);
     host = container.getHost();
     port = container.getMappedPort(5432);
 
