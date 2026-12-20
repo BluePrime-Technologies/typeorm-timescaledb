@@ -149,31 +149,85 @@ jobs:
             if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
               echo "::error::expected exactly one $NAME tarball, found: $*"; exit 1
             fi
-            # Layout first. npm extracts with the first path component STRIPPED, whatever it is,
-            # then normalises the rest: `other/package.json` after `package/package.json` REPLACES
-            # the manifest that gets published, and `./package/index.js` lands on the same file as
-            # `package/package/index.js` (both reproduced with npm's own pacote and tar). So every
-            # entry must be literally `package/<canonical path>` — no `./`, empty or `.` segments,
-            # no `..`, no backslash — and the stripped paths must be unique. Links and special
-            # files are refused below.
-            if ! tar -tzf "$1" | node -e '
-              const { posix } = require("path");
+            # Layout first, as an ALLOW-list. npm extracts with the first path component STRIPPED,
+            # whatever it is, then normalises the rest — so `other/package.json`, `./package/x` vs
+            # `package/package/x`, and `package//x` vs `package/x` each made a second entry land on
+            # an already-checked file (all reproduced with npm's own pacote/tar). Rather than
+            # recognise bad shapes one at a time, accept only one: `package/` + segments joined by
+            # single `/`, each non-empty, not `.` or `..`, no backslash or NUL; a single trailing `/`
+            # only on a directory; only regular files and directories; every remainder unique.
+            # The headers are read HERE, raw — name, ustar prefix, pax/GNU long names and typeflag
+            # — because a host `tar -t` listing tidies names and reinterprets types, which is
+            # exactly what this check must not do. Anything it does not understand is refused.
+            if ! node -e '
+              const buf = require("zlib").gunzipSync(require("fs").readFileSync(process.argv[1]));
+              const refuse = (why, what) => {
+                console.error(why + ": " + JSON.stringify(what));
+                process.exit(1);
+              };
+              const str = (b) => {
+                const z = b.indexOf(0);
+                return b.subarray(0, z < 0 ? b.length : z).toString("utf8");
+              };
+              const octal = (b, what) => {
+                const t = str(b).trim();
+                if (!/^[0-7]*$/.test(t)) refuse("bad " + what, t);
+                return t === "" ? 0 : parseInt(t, 8);
+              };
+              const PAX_KEYS = new Set(["path", "mtime", "atime", "ctime", "uid", "gid", "uname", "gname"]);
               const seen = new Set();
-              for (const raw of require("fs").readFileSync(0, "utf8").split("\n")) {
-                if (raw === "") continue;
-                const rest = raw.startsWith("package/") ? raw.slice(8).replace(/\/$/, "") : null;
-                const canonical =
-                  rest !== null && !raw.includes("\\") &&
-                  (rest === "" || (rest === posix.normalize(rest) && !rest.split("/").includes("..")));
-                if (!canonical || seen.has(rest)) {
-                  console.error("refused entry: " + JSON.stringify(raw)); process.exit(1);
+              let off = 0;
+              let longName;
+              for (;;) {
+                if (off + 512 > buf.length) refuse("truncated archive", off);
+                const h = buf.subarray(off, off + 512);
+                if (h.every((b) => b === 0)) break;
+                let sum = 0;
+                for (let k = 0; k < 512; k++) sum += k >= 148 && k < 156 ? 32 : h[k];
+                if (sum !== octal(h.subarray(148, 156), "checksum")) refuse("bad checksum", off);
+                const type = h[156] === 0 ? "0" : String.fromCharCode(h[156]);
+                const size = octal(h.subarray(124, 136), "size");
+                const data = buf.subarray(off + 512, off + 512 + size);
+                off += 512 + Math.ceil(size / 512) * 512;
+                if (type === "x" || type === "L") {
+                  if (longName !== undefined) refuse("stacked extended headers", off);
+                  if (type === "L") {
+                    longName = str(data);
+                    continue;
+                  }
+                  let p = 0;
+                  const text = data.toString("utf8");
+                  while (p < text.length) {
+                    const sp = text.indexOf(" ", p);
+                    const len = parseInt(text.slice(p, sp), 10);
+                    const rec = text.slice(sp + 1, p + len - 1);
+                    const eq = rec.indexOf("=");
+                    const key = rec.slice(0, eq);
+                    if (!PAX_KEYS.has(key)) refuse("unsupported pax key", key);
+                    if (key === "path") longName = rec.slice(eq + 1);
+                    p += len;
+                  }
+                  if (longName === undefined) longName = null;
+                  continue;
                 }
+                const ustar = str(h.subarray(257, 263)) === "ustar";
+                const prefix = ustar ? str(h.subarray(345, 500)) : "";
+                const base = prefix ? prefix + "/" + str(h.subarray(0, 100)) : str(h.subarray(0, 100));
+                const raw = typeof longName === "string" ? longName : base;
+                longName = undefined;
+                if (type !== "0" && type !== "5") refuse("not a regular file or directory (type " + type + ")", raw);
+                if (!raw.startsWith("package/")) refuse("outside package/", raw);
+                let rest = raw.slice("package/".length);
+                if (type === "5" && rest.endsWith("/")) rest = rest.slice(0, -1);
+                const root = type === "5" && rest === "";
+                const ok = rest.split("/").every((g) => g !== "" && g !== "." && g !== ".." && !/[\\\0]/.test(g));
+                if (!root && !ok) refuse("non-canonical path", raw);
+                if (seen.has(rest)) refuse("duplicate path", raw);
                 seen.add(rest);
-              }'; then
-              echo "::error::$1 has an entry that is not a unique canonical package/ path"; exit 1
-            fi
-            if tar -tvzf "$1" | cut -c1 | grep -qv '^[-d]$'; then
-              echo "::error::$1 contains a link or special file"; exit 1
+              }
+              if (longName !== undefined) refuse("extended header with no entry", off);
+            ' "$1"; then
+              echo "::error::$1 has an entry that is not a unique canonical package/ file or directory"; exit 1
             fi
             # Then the manifest npm itself will publish, read with npm's bundled pacote: the code npm
             # runs when it publishes a tarball, not a second opinion of what is inside.

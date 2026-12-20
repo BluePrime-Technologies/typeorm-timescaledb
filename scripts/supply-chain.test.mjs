@@ -11,6 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 
 // Wiring tests for the publish path (#300). The workflows cannot run here, so these pin the
@@ -192,6 +193,35 @@ describe('release-cross-store.yml core pre-check', () => {
 // Codex review (#300): the build job checks the tag against the REPOSITORY manifests before
 // install/build, so a compromised build dependency could still rewrite the packed manifest. The
 // publish job re-checks the tarballs it is about to publish. Run the real step against real tarballs.
+// A minimal ustar writer, so a test controls the RAW entry name byte for byte. Host `tar` tidies
+// names (bsdtar drops a file's trailing slash), which would hide exactly the shapes under test.
+const ustar = (entries) => {
+  const blocks = [];
+  for (const { name, body = '', type = '0' } of entries) {
+    const data = Buffer.from(body);
+    const h = Buffer.alloc(512);
+    h.write(name, 0, 100, 'utf8');
+    h.write(type === '5' ? '0000755\0' : '0000644\0', 100);
+    h.write('0000000\0', 108);
+    h.write('0000000\0', 116);
+    h.write(`${(type === '5' ? 0 : data.length).toString(8).padStart(11, '0')}\0`, 124);
+    h.write('00000000000\0', 136);
+    h.write('        ', 148);
+    h.write(type, 156);
+    h.write('ustar\0', 257);
+    h.write('00', 263);
+    let sum = 0;
+    for (const b of h) sum += b;
+    h.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148);
+    blocks.push(h);
+    if (type !== '5' && data.length > 0) {
+      blocks.push(data, Buffer.alloc((512 - (data.length % 512)) % 512));
+    }
+  }
+  blocks.push(Buffer.alloc(1024));
+  return Buffer.concat(blocks);
+};
+
 const VERIFY_CASES = {
   'release.yml': {
     tag: 'v0.9.0',
@@ -236,7 +266,15 @@ describe.each(Object.entries(VERIFY_CASES))('%s publish-side manifest check', (f
         mkdirSync(join(src, ...literal.slice(0, -1)), { recursive: true });
         if (item.link !== undefined) symlinkSync(item.link, target);
         else writeFileSync(target, item.body);
-        execFileSync('tar', [srcs.length === 1 ? '-cf' : '-rf', raw, '-C', src, item.path]);
+        // COPYFILE_DISABLE: macOS bsdtar would otherwise add AppleDouble `._*` entries and xattr
+        // pax records, which the publish check (rightly) refuses.
+        execFileSync(
+          'tar',
+          ['--no-xattrs', srcs.length === 1 ? '-cf' : '-rf', raw, '-C', src, item.path],
+          {
+            env: { ...process.env, COPYFILE_DISABLE: '1' },
+          },
+        );
       };
       if (items.length === 0) add({ path: 'package/index.js', body: '' });
       for (const it of items) {
@@ -254,7 +292,11 @@ describe.each(Object.entries(VERIFY_CASES))('%s publish-side manifest check', (f
     try {
       mkdirSync(join(dir, 'release-tarballs'));
       for (const [name, manifests] of Object.entries(files)) {
-        pack(join(dir, 'release-tarballs'), name, [manifests].flat());
+        if (manifests?.raw) {
+          writeFileSync(join(dir, 'release-tarballs', name), gzipSync(ustar(manifests.raw)));
+        } else {
+          pack(join(dir, 'release-tarballs'), name, [manifests].flat());
+        }
       }
       const out = join(dir, 'gh-output');
       writeFileSync(out, '');
@@ -371,6 +413,58 @@ describe.each(Object.entries(VERIFY_CASES))('%s publish-side manifest check', (f
     const [first, m] = Object.entries(c.good)[0];
     const items = [m, { path: 'package/package/index.js', body: '' }];
     expect(run({ ...c.good, [first]: items }).status).toBe(0);
+  });
+
+  // Codex third confirmation (#300): `package//index.js` kept a leading `/` in the stripped key, so
+  // it differed from `package/index.js` — but npm's tar strips that slash too, and the second entry
+  // overwrote the first (reproduced). The rule is now an allow-list grammar, tested shape by shape.
+  describe('entry-name grammar (raw ustar names)', () => {
+    const withManifest = (...extra) => {
+      const [first, m] = Object.entries(c.good)[0];
+      return {
+        ...c.good,
+        [first]: { raw: [{ name: 'package/package.json', body: JSON.stringify(m) }, ...extra] },
+      };
+    };
+
+    it('refuses package//index.js next to package/index.js (same file once npm strips)', () => {
+      const r = run(
+        withManifest(
+          { name: 'package/index.js', body: 'honest' },
+          { name: 'package//index.js', body: 'EVIL' },
+        ),
+      );
+      expect(r.status).not.toBe(0);
+    });
+
+    it.each([
+      ['package//x', '0', 'refused'],
+      ['package/x//y', '0', 'refused'],
+      ['package/x/', '0', 'refused'], // a FILE with a trailing slash
+      ['package/x/', '5', 'passed'], // a directory may carry one
+      ['package/x//', '5', 'refused'],
+      ['package/x', '5', 'passed'], // a directory without one is fine too
+      ['package/./x', '0', 'refused'],
+      ['package/x/..', '0', 'refused'],
+      ['package/a\\b', '0', 'refused'],
+      ['./package/x', '0', 'refused'],
+      ['/package/x', '0', 'refused'],
+      ['package', '5', 'refused'],
+      ['package/', '5', 'passed'],
+      ['package/dist/index.js', '0', 'passed'],
+      ['package/x', '1', 'refused'], // hard link
+      ['package/x', '2', 'refused'], // symlink
+    ])('%s (type %s) is %s', (name, type, verdict) => {
+      const r = run(withManifest({ name, type, body: type === '0' ? 'x' : '' }));
+      expect(r.status === 0 ? 'passed' : 'refused').toBe(verdict);
+    });
+
+    it('refuses a file and a directory with the same path', () => {
+      const r = run(
+        withManifest({ name: 'package/x', body: 'x' }, { name: 'package/x/', type: '5' }),
+      );
+      expect(r.status).not.toBe(0);
+    });
   });
 
   it('refuses a symlink entry', () => {
