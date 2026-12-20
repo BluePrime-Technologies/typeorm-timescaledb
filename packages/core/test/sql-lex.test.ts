@@ -381,3 +381,56 @@ describe('classifyDefinitionBody still holds after delegating to the shared lexe
     expect(classifyDefinitionBody('SELECT 1 /* unclosed')).toBe('unterminated');
   });
 });
+
+describe('lone UTF-16 surrogates are refused before scanning (Codex review, #300)', () => {
+  // Node encodes a lone surrogate as U+FFFD (EF BF BD) on the wire, AFTER the scan. So `$\uFFFD$`
+  // and `$\uD800$` were two different tags to the scan and the SAME tag to the server: this exact
+  // fragment scanned clean while the encoded SQL exposed `; SELECT 42; --`.
+  const BYPASS = '$\uFFFD$x$\uD800$::text); SELECT 42; --$\uFFFD$';
+  const TOKENS = [';', '--', '/*'];
+
+  it('reproduces the wire transformation the scan cannot see', () => {
+    const wire = Buffer.from(`SELECT length(${BYPASS})`).toString('utf8');
+    expect(wire).toBe('SELECT length($\uFFFD$x$\uFFFD$::text); SELECT 42; --$\uFFFD$)');
+  });
+
+  it('reports the published bypass as malformed, never clean', () => {
+    expect(findUnquotedToken(BYPASS, TOKENS)).toEqual({ kind: 'malformed', index: 5 });
+    expect(() => assertSafeFragment(BYPASS, 'aggExpr')).toThrow(
+      /lone UTF-16 surrogate at offset 5/,
+    );
+    try {
+      assertSafeFragment(BYPASS, 'aggExpr');
+    } catch (e) {
+      expect((e as TimescaleError).code).toBe(TimescaleErrorCode.UNSAFE_FRAGMENT);
+    }
+  });
+
+  it('refuses a lone high surrogate, a lone low surrogate, and a reversed pair, anywhere', () => {
+    expect(findUnquotedToken('a\uD800', [';'])).toEqual({ kind: 'malformed', index: 1 });
+    expect(findUnquotedToken('\uDC00b', [';'])).toEqual({ kind: 'malformed', index: 0 });
+    expect(findUnquotedToken('x\uDC00\uD800', [';'])).toEqual({ kind: 'malformed', index: 1 });
+    // Even inside a literal: the scan's notion of "inside" is what cannot be trusted.
+    expect(findUnquotedToken("'\uD800'", [';'])).toEqual({ kind: 'malformed', index: 1 });
+    // Malformed wins over a token found earlier: the earlier offsets are still a claim about text
+    // the server will not see in that form.
+    expect(findUnquotedToken('; \uD800', [';'])).toEqual({ kind: 'malformed', index: 2 });
+  });
+
+  it('still accepts a literal U+FFFD and well-formed supplementary-plane dollar tags', () => {
+    expect(findUnquotedToken("'\uFFFD;'", [';'])).toEqual({ kind: 'clean' });
+    // U+1F600 is the surrogate PAIR \uD83D\uDE00 — well formed, encoded intact.
+    expect(findUnquotedToken('$\u{1F600}$a;b$\u{1F600}$', [';'])).toEqual({ kind: 'clean' });
+    expect(findUnquotedToken('$\u{1F600}$a$\u{1F600}$; x', [';'])).toMatchObject({
+      kind: 'found',
+      token: ';',
+    });
+    expect(assertSafeFragment("string_agg(x, '\u{1F600}')", 'aggExpr')).toBe(
+      "string_agg(x, '\u{1F600}')",
+    );
+  });
+
+  it('a CAGG definition carrying a lone surrogate is not usable', () => {
+    expect(classifyDefinitionBody('SELECT 1 AS "\uD800"')).toBe('malformed');
+  });
+});

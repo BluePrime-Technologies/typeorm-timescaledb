@@ -121,12 +121,43 @@ jobs:
           name: cross-store-tarball
           path: release-tarballs
 
+      # The build job checked the tag against the REPOSITORY's package.json files, before install and
+      # build ran. A compromised build dependency could still rewrite a manifest after that check, and
+      # the artifact's file name proves nothing about what is inside it. So check the manifests this
+      # job is about to hand to npm, against the tag, BEFORE publishing anything (#300). The publish
+      # steps then use the path and version verified here instead of re-reading the tarball.
+      - name: Verify the downloaded tarballs are the tagged packages
+        id: verified
+        run: |
+          TAG="${GITHUB_REF_NAME#cross-store-v}"
+          verify() { # <expected package name> <output key> <matching files...>
+            NAME=$1; KEY=$2; shift 2
+            if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+              echo "::error::expected exactly one $NAME tarball, found: $*"; exit 1
+            fi
+            # Every package/package.json entry is printed; a tarball carrying two makes the
+            # concatenation invalid JSON and is refused rather than trusting either copy.
+            GOT=$(tar -xzOf "$1" package/package.json | node -e 'const m=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(m.name+"@"+m.version)') || {
+              echo "::error::$1 has no readable package/package.json"; exit 1
+            }
+            if [ "$GOT" != "$NAME@$TAG" ]; then
+              echo "::error::$1 contains $GOT, but tag $GITHUB_REF_NAME releases $NAME@$TAG"; exit 1
+            fi
+            echo "${KEY}_tgz=$1" >> "$GITHUB_OUTPUT"
+            echo "verified $1 = $GOT"
+          }
+          set -- release-tarballs/*
+          if [ "$#" -ne 1 ]; then
+            echo "::error::expected 1 tarball(s) in the artifact, found $#: $*"; exit 1
+          fi
+          verify @blueprime/cross-store cross_store release-tarballs/blueprime-cross-store-*.tgz
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+
       # cross-store's core dependency is rewritten from the REPO's core version at pack time. If core
       # was bumped on main but not yet released, that range names a core nobody can install, and the
       # published cross-store would be uninstallable. Refuse instead (#300).
       - name: Verify the core range it depends on is installable from npm
         run: |
-          TGZ=$(ls release-tarballs/blueprime-cross-store-*.tgz)
           RANGE=$(tar -xzOf "$TGZ" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).dependencies['@blueprime/timescaledb-core']")
           case "$RANGE" in
             ''|undefined|workspace:*) echo "::error::packed core dependency is '$RANGE' — workspace protocol was not rewritten"; exit 1 ;;
@@ -137,13 +168,13 @@ jobs:
             echo "::error::@blueprime/timescaledb-core@$RANGE is not on npm — release core (the v* tag) first"; exit 1
           fi
           echo "core $RANGE resolves on npm: $FOUND"
+        env:
+          TGZ: ${{ steps.verified.outputs.cross_store_tgz }}
 
       # Idempotent: skips a version already on npm so a half-failed release can be re-run on the same
       # tag. Auth: NPM_TOKEN, or OIDC if unset.
       - name: Publish @blueprime/cross-store
         run: |
-          TGZ=$(ls release-tarballs/blueprime-cross-store-*.tgz)
-          V=$(tar -xzOf "$TGZ" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).version")
           if npm view "@blueprime/cross-store@$V" version >/dev/null 2>&1; then
             echo "cross-store@$V already published — skipping"
           else
@@ -160,3 +191,5 @@ jobs:
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TGZ: ${{ steps.verified.outputs.cross_store_tgz }}
+          V: ${{ steps.verified.outputs.version }}

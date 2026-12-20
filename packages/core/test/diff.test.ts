@@ -1177,6 +1177,28 @@ describe('diffSchemaState — CAGG advisories', () => {
     expect(plan.advisories?.some((a) => a.kind === 'not-expressible')).toBe(true);
   });
 
+  it('treats a refresh schedule of 1 month vs 30 days as a change (structural, Codex review #300)', () => {
+    const at = (scheduleInterval: string) =>
+      withCaggs(
+        cagg({
+          refresh: {
+            kind: 'refresh',
+            startOffset: '1 month',
+            endOffset: '1 hour',
+            scheduleInterval,
+          },
+        }),
+      );
+    // A refresh alter has no operation yet, so a real difference surfaces as not-expressible.
+    const differs = (cur: string, want: string) =>
+      (diffSchemaState(at(cur), at(want)).advisories ?? []).some(
+        (a) => a.kind === 'not-expressible',
+      );
+    expect(differs('1 month', '30 days')).toBe(true);
+    expect(differs('24:00:00', '1 day')).toBe(true);
+    expect(differs('01:00:00', '1 hour')).toBe(false);
+  });
+
   it('throws on an integer-time refresh offset instead of emitting a wrong policy', () => {
     const desired = { kind: 'refresh' as const, startOffset: 1000, scheduleInterval: '1 hour' };
     expect(() => diffSchemaState(withCaggs(), withCaggs(cagg({ refresh: desired })))).toThrow(
@@ -1570,7 +1592,54 @@ describe('policy alter/remove preserve a tuned schedule_interval (#300)', () => 
     const sql = compilePlan(plan);
     expect(sql.up.join('\n')).toContain("schedule_interval => INTERVAL '1 day'");
     expect(sql.down.join('\n')).toContain("schedule_interval => INTERVAL '2 days'");
-    expect(sql.down.join('\n')).not.toMatch(/notice|NOTICE/);
+    expect(sql.down.join('\n')).not.toMatch(/RAISE NOTICE/);
+    // In place, never remove-then-add: a new job would be enabled even if this one was paused.
+    for (const dir of [sql.up, sql.down]) {
+      expect(dir.join('\n')).toContain('PERFORM alter_job(jid, schedule_interval =>');
+      expect(dir.join('\n')).not.toMatch(/remove_retention_policy|add_retention_policy/);
+    }
+  });
+
+  // Codex review (#300): schedules were compared with PG `=`, under which these pairs are equal, so a
+  // declared change with an unchanged threshold produced an EMPTY plan.
+  it.each([
+    ['1 month', '30 days'],
+    ['24:00:00', '1 day'],
+    ['30 days', '1 month'],
+  ])('a schedule-only change %s → %s is planned, not dropped as equal', (cur, want) => {
+    for (const kind of ['retention', 'compression'] as const) {
+      const key = kind === 'retention' ? 'retentionPolicy' : 'compressionPolicy';
+      const plan = diffSchemaState(
+        ir({ ...metric(), [key]: { kind, after: '90 days', scheduleInterval: cur } }),
+        ir({ ...metric(), [key]: { kind, after: '90 days', scheduleInterval: want } }),
+      );
+      expect(ops(plan)).toEqual([
+        expect.objectContaining({
+          from: '90 days',
+          to: '90 days',
+          scheduleInterval: want,
+          fromScheduleInterval: cur,
+        }),
+      ]);
+      const sql = compilePlan(plan);
+      expect(sql.up.join('\n')).toContain(`schedule_interval => INTERVAL '${want}'`);
+      expect(sql.down.join('\n')).toContain(`schedule_interval => INTERVAL '${cur}'`);
+      expect(sql.up.join('\n')).toContain('alter_job');
+    }
+  });
+
+  it('still treats a re-spelled but structurally identical schedule as no change', () => {
+    const plan = diffSchemaState(
+      ir({
+        ...metric(),
+        retentionPolicy: { kind: 'retention', after: '90 days', scheduleInterval: '01:00:00' },
+      }),
+      ir({
+        ...metric(),
+        retentionPolicy: { kind: 'retention', after: '90 days', scheduleInterval: '1 hour' },
+      }),
+    );
+    expect(ops(plan)).toEqual([]);
   });
 
   it('carries fromScheduleInterval only when the schedule TEXT really differs', () => {

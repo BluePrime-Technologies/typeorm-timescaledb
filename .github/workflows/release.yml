@@ -135,13 +135,44 @@ jobs:
           name: release-tarballs
           path: release-tarballs
 
+      # The build job checked the tag against the REPOSITORY's package.json files, before install and
+      # build ran. A compromised build dependency could still rewrite a manifest after that check, and
+      # the artifact's file name proves nothing about what is inside it. So check the manifests this
+      # job is about to hand to npm, against the tag, BEFORE publishing anything (#300). The publish
+      # steps then use the path and version verified here instead of re-reading the tarball.
+      - name: Verify the downloaded tarballs are the tagged packages
+        id: verified
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          verify() { # <expected package name> <output key> <matching files...>
+            NAME=$1; KEY=$2; shift 2
+            if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+              echo "::error::expected exactly one $NAME tarball, found: $*"; exit 1
+            fi
+            # Every package/package.json entry is printed; a tarball carrying two makes the
+            # concatenation invalid JSON and is refused rather than trusting either copy.
+            GOT=$(tar -xzOf "$1" package/package.json | node -e 'const m=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(m.name+"@"+m.version)') || {
+              echo "::error::$1 has no readable package/package.json"; exit 1
+            }
+            if [ "$GOT" != "$NAME@$TAG" ]; then
+              echo "::error::$1 contains $GOT, but tag $GITHUB_REF_NAME releases $NAME@$TAG"; exit 1
+            fi
+            echo "${KEY}_tgz=$1" >> "$GITHUB_OUTPUT"
+            echo "verified $1 = $GOT"
+          }
+          set -- release-tarballs/*
+          if [ "$#" -ne 2 ]; then
+            echo "::error::expected 2 tarball(s) in the artifact, found $#: $*"; exit 1
+          fi
+          verify @blueprime/timescaledb-core core release-tarballs/blueprime-timescaledb-core-*.tgz
+          verify typeorm-timescaledb typeorm release-tarballs/typeorm-timescaledb-*.tgz
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+
       # Publish core first (typeorm-timescaledb depends on it). Each step is idempotent — it skips a
       # version already on npm so a half-failed release can be re-run on the same tag. Auth: the
       # NPM_TOKEN secret, or OIDC trusted publishing if unset.
       - name: Publish @blueprime/timescaledb-core
         run: |
-          TGZ=$(ls release-tarballs/blueprime-timescaledb-core-*.tgz)
-          V=$(tar -xzOf "$TGZ" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).version")
           if npm view "@blueprime/timescaledb-core@$V" version >/dev/null 2>&1; then
             echo "core@$V already published — skipping"
           else
@@ -165,10 +196,10 @@ jobs:
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TGZ: ${{ steps.verified.outputs.core_tgz }}
+          V: ${{ steps.verified.outputs.version }}
       - name: Publish typeorm-timescaledb
         run: |
-          TGZ=$(ls release-tarballs/typeorm-timescaledb-*.tgz)
-          V=$(tar -xzOf "$TGZ" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).version")
           if npm view "typeorm-timescaledb@$V" version >/dev/null 2>&1; then
             echo "typeorm-timescaledb@$V already published — skipping"
           else
@@ -176,3 +207,5 @@ jobs:
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TGZ: ${{ steps.verified.outputs.typeorm_tgz }}
+          V: ${{ steps.verified.outputs.version }}

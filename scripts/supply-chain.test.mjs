@@ -156,7 +156,7 @@ describe('release-cross-store.yml core pre-check', () => {
       tar() { printf '%s' '{"version":"0.3.0","dependencies":{"@blueprime/timescaledb-core":${JSON.stringify(range)}}}'; }
       npm() { printf '%s' ${JSON.stringify(npmOut)}; return ${npmExit}; }
       node() { command node "$@"; }
-      ls() { echo release-tarballs/blueprime-cross-store-0.3.0.tgz; }
+      TGZ=release-tarballs/blueprime-cross-store-0.3.0.tgz
     `;
     try {
       execFileSync('bash', ['-ec', `${stub}\n${script}`], { encoding: 'utf8', stdio: 'pipe' });
@@ -178,6 +178,130 @@ describe('release-cross-store.yml core pre-check', () => {
   it('refuses an un-rewritten workspace specifier', () => {
     expect(runStep('workspace:^', 0, '0.8.0')).toBe('refused');
     expect(runStep('workspace:*', 0, '0.8.0')).toBe('refused');
+  });
+});
+
+// Codex review (#300): the build job checks the tag against the REPOSITORY manifests before
+// install/build, so a compromised build dependency could still rewrite the packed manifest. The
+// publish job re-checks the tarballs it is about to publish. Run the real step against real tarballs.
+const VERIFY_CASES = {
+  'release.yml': {
+    tag: 'v0.9.0',
+    good: {
+      'blueprime-timescaledb-core-0.9.0.tgz': {
+        name: '@blueprime/timescaledb-core',
+        version: '0.9.0',
+      },
+      'typeorm-timescaledb-0.9.0.tgz': { name: 'typeorm-timescaledb', version: '0.9.0' },
+    },
+    outputs: ['core_tgz', 'typeorm_tgz'],
+  },
+  'release-cross-store.yml': {
+    tag: 'cross-store-v0.3.0',
+    good: {
+      'blueprime-cross-store-0.3.0.tgz': { name: '@blueprime/cross-store', version: '0.3.0' },
+    },
+    outputs: ['cross_store_tgz'],
+  },
+};
+
+describe.each(Object.entries(VERIFY_CASES))('%s publish-side manifest check', (file, c) => {
+  const wf = load(file);
+  const steps = wf.jobs.publish.steps;
+  const idx = steps.findIndex((s) => s.id === 'verified');
+  const step = steps[idx];
+
+  // Build a tarball laid out the way npm packs one: entries under package/. Every manifest given
+  // is appended as its own package/package.json entry; none at all leaves only package/index.js.
+  const pack = (dir, fileName, manifests) => {
+    const raw = join(dir, `${fileName}.tar`);
+    const srcs = [];
+    try {
+      const add = (name, body) => {
+        const src = mkdtempSync(join(tmpdir(), 'verify-src-'));
+        srcs.push(src);
+        mkdirSync(join(src, 'package'));
+        writeFileSync(join(src, 'package', name), body);
+        execFileSync('tar', [srcs.length === 1 ? '-cf' : '-rf', raw, '-C', src, `package/${name}`]);
+      };
+      if (manifests.length === 0) add('index.js', '');
+      for (const m of manifests) add('package.json', JSON.stringify(m));
+      execFileSync('sh', ['-c', 'gzip -c "$1" > "$2"', 'sh', raw, join(dir, fileName)]);
+    } finally {
+      rmSync(raw, { force: true });
+      for (const src of srcs) rmSync(src, { recursive: true, force: true });
+    }
+  };
+
+  const run = (files, tag = c.tag) => {
+    const dir = mkdtempSync(join(tmpdir(), 'verify-pub-'));
+    try {
+      mkdirSync(join(dir, 'release-tarballs'));
+      for (const [name, manifests] of Object.entries(files)) {
+        pack(join(dir, 'release-tarballs'), name, [manifests].flat());
+      }
+      const out = join(dir, 'gh-output');
+      writeFileSync(out, '');
+      const r = spawnSync('bash', ['-e', '-c', step.run], {
+        cwd: dir,
+        env: { ...process.env, GITHUB_REF_NAME: tag, GITHUB_OUTPUT: out },
+        encoding: 'utf8',
+      });
+      return { status: r.status, stdout: r.stdout, output: readFileSync(out, 'utf8') };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  it('runs before every publish step, and the publish steps use only its outputs', () => {
+    expect(idx).toBeGreaterThanOrEqual(0);
+    const firstPublish = steps.findIndex((s) => /npm publish/.test(s.run ?? ''));
+    expect(idx).toBeLessThan(firstPublish);
+    for (const s of steps.slice(idx + 1)) {
+      // Nothing after the check re-derives a path or version from the artifact by itself.
+      expect(s.run ?? '').not.toMatch(/\bls release-tarballs|TGZ=\$\(|\bV=\$\(/);
+    }
+    for (const s of steps.filter((x) => /npm publish/.test(x.run ?? ''))) {
+      expect(s.env.TGZ).toMatch(/^\$\{\{ steps\.verified\.outputs\.[a-z_]+_tgz \}\}$/);
+      expect(s.env.V).toBe('${{ steps.verified.outputs.version }}');
+    }
+  });
+
+  it('passes tarballs whose manifests match the tag, and outputs their paths and version', () => {
+    const r = run(c.good);
+    expect(r.status).toBe(0);
+    for (const key of c.outputs)
+      expect(r.output).toMatch(new RegExp(`^${key}=release-tarballs/`, 'm'));
+    expect(r.output).toContain(`version=${c.tag.replace(/^(cross-store-)?v/, '')}`);
+  });
+
+  it('refuses a manifest whose version differs from the tag (e.g. 9.0.0 under v0.9.0)', () => {
+    const [first, m] = Object.entries(c.good)[0];
+    expect(run({ ...c.good, [first]: { ...m, version: '9.0.0' } }).status).not.toBe(0);
+  });
+
+  it('refuses a manifest whose package name was swapped', () => {
+    const [first, m] = Object.entries(c.good)[0];
+    expect(run({ ...c.good, [first]: { ...m, name: 'some-other-package' } }).status).not.toBe(0);
+  });
+
+  it('refuses a tag that does not carry this workflow prefix', () => {
+    expect(run(c.good, 'release-0.9.0').status).not.toBe(0);
+  });
+
+  it('refuses a missing tarball, and an extra unexpected file', () => {
+    const [first] = Object.keys(c.good);
+    const rest = Object.fromEntries(Object.entries(c.good).filter(([k]) => k !== first));
+    expect(run(rest).status).not.toBe(0);
+    expect(
+      run({ ...c.good, 'evil-1.0.0.tgz': { name: 'evil', version: '1.0.0' } }).status,
+    ).not.toBe(0);
+  });
+
+  it('refuses a tarball with no package.json, or with two (either could be what npm reads)', () => {
+    const [first, m] = Object.entries(c.good)[0];
+    expect(run({ ...c.good, [first]: [] }).status).not.toBe(0);
+    expect(run({ ...c.good, [first]: [m, { ...m, version: '9.0.0' }] }).status).not.toBe(0);
   });
 });
 

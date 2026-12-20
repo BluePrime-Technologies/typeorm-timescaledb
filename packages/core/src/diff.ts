@@ -399,9 +399,14 @@ function policyThresholdEqual(current: PolicyState, desired: PolicyState): boole
     // would be permanent false drift; ignoring it entirely would silently miss a deliberately
     // changed cadence the day the decorator surface can express it. Directional check, so argument
     // order matters here (current, desired).
+    //
+    // STRUCTURAL comparison, not PostgreSQL's `=`: `=` says `1 month` = `30 days` and `24:00:00` =
+    // `1 day`, but a job scheduled every calendar month (or every calendar day, across a DST change)
+    // does not run at the same times as one scheduled every 30×24 hours. Comparing with `=` made a
+    // declared schedule change produce an EMPTY plan (Codex review, #300).
     const scheduleEqual =
       desired.scheduleInterval === undefined ||
-      intervalsEqual(current.scheduleInterval, desired.scheduleInterval);
+      intervalsIdentical(current.scheduleInterval, desired.scheduleInterval);
     return (
       intervalsEqual(current.after, desired.after) &&
       intervalsEqual(current.createdBefore, desired.createdBefore) &&
@@ -1131,7 +1136,8 @@ function refreshPolicyEqual(current: RefreshPolicy, desired: RefreshPolicy): boo
   if (!intervalsEqual(current.endOffset, desired.endOffset)) return false;
   if (
     desired.scheduleInterval !== undefined &&
-    !intervalsEqual(current.scheduleInterval, desired.scheduleInterval)
+    // Structural, for the same reason as the hypertable policy comparison above.
+    !intervalsIdentical(current.scheduleInterval, desired.scheduleInterval)
   ) {
     return false;
   }

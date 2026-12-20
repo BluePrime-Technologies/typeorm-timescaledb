@@ -457,3 +457,62 @@ describe('a calendar threshold is never "the same" as a fixed one for safety (#3
     expect(intervalsIdentical('1 month', '30 days')).toBe(false);
   });
 });
+
+describe('policy alters never silently re-enable a paused job (Codex review, #300)', () => {
+  it('a schedule-only alter reschedules the existing job in place with alter_job', () => {
+    for (const [build, proc] of [
+      [alterRetentionPolicySQL, 'policy_retention'],
+      [alterCompressionPolicySQL, 'policy_compression'],
+    ] as const) {
+      const stmt = build({
+        table: 'app.metric',
+        from: '90 days',
+        to: '90 days',
+        scheduleInterval: '6 hours',
+        fromScheduleInterval: '1 day',
+      });
+      expect(stmt.up).toHaveLength(1);
+      expect(stmt.up[0]).toBe(
+        `DO $tsdb_notice$ DECLARE jid integer; BEGIN SELECT job_id INTO jid FROM timescaledb_information.jobs ` +
+          `WHERE proc_name = '${proc}' AND hypertable_schema = 'app' AND hypertable_name = 'metric'; ` +
+          `IF NOT FOUND THEN RAISE EXCEPTION 'timescaledb: no ${proc} job on % to reschedule', '"app"."metric"'; END IF; ` +
+          `PERFORM alter_job(jid, schedule_interval => INTERVAL '6 hours'); END $tsdb_notice$;`,
+      );
+      expect(stmt.down.join('\n')).toContain(
+        "PERFORM alter_job(jid, schedule_interval => INTERVAL '1 day')",
+      );
+      expect([...stmt.up, ...stmt.down].join('\n')).not.toMatch(/remove_|add_/);
+    }
+  });
+
+  it('a threshold alter refuses to replace a paused job, in both directions', () => {
+    const ret = alterRetentionPolicySQL({ table: 'public.m', from: '365 days', to: '90 days' });
+    const comp = alterCompressionPolicySQL({ table: 'public.m', from: '7 days', to: '30 days' });
+    for (const [stmt, proc] of [
+      [ret, 'policy_retention'],
+      [comp, 'policy_compression'],
+    ] as const) {
+      // The guard runs FIRST: before the remove, never after the new (enabled) job exists.
+      expect(stmt.up[0]).toContain(`proc_name = '${proc}'`);
+      expect(stmt.up[0]).toContain('AND NOT scheduled) THEN RAISE EXCEPTION');
+      expect(stmt.up[1]).toMatch(/remove_(retention|columnstore)_policy/);
+      expect(stmt.down[0]).toContain('AND NOT scheduled) THEN RAISE EXCEPTION');
+    }
+  });
+
+  it('a threshold+schedule alter with identical spelling but no schedule still takes the guarded path', () => {
+    const stmt = alterRetentionPolicySQL({ table: 'public.m', from: '90 days', to: '90 days' });
+    expect(stmt.up[0]).toContain('NOT scheduled');
+  });
+
+  it('refuses a schedule-only alter with an invalid schedule at build time', () => {
+    expect(() =>
+      alterRetentionPolicySQL({
+        table: 'public.m',
+        from: '90 days',
+        to: '90 days',
+        scheduleInterval: "1 day'); DROP TABLE x; --",
+      }),
+    ).toThrow();
+  });
+});

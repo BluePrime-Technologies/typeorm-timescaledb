@@ -138,8 +138,9 @@ export function classifyOperation(operation: Operation): OperationSafety {
         return {
           safety: 'online-safe',
           reason:
-            `changes only the retention job's schedule (drop_after stays ${operation.to}) — deletes ` +
-            'nothing and down() restores the previous schedule',
+            `changes only the retention job's schedule (drop_after stays ${operation.to}), in place ` +
+            'with alter_job — the job keeps its id and its paused/enabled state, deletes nothing, ' +
+            'and down() restores the previous schedule',
         };
       }
       if (shortening === true) {

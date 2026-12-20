@@ -49,7 +49,14 @@ and released in lockstep.
   reversible `down` restores the original (new `fromScheduleInterval` on the alter inputs); a
   retention lengthening keeps its non-destructive notice-only `down`. A schedule-only retention
   change — the threshold identical, not merely equal under PostgreSQL `=` (`1 month` ≠ `30 days`,
-  whose current text is now kept) — is `online-safe` and rolled back exactly. (#300)
+  whose current text is now kept) — is `online-safe` and rolled back exactly. It is applied in place
+  with `alter_job`, so the job keeps its id and a paused job stays paused. Declared schedules are
+  compared structurally too: `1 month` → `30 days` or `24:00:00` → `1 day` used to produce an empty
+  plan. (#300)
+- **A threshold alter refuses to replace a paused policy job.** Changing a retention or compression
+  threshold removes and re-adds the job, and the new job is enabled — a retention job paused with
+  `alter_job(…, scheduled => false)` came back and dropped the chunks the pause was holding. The
+  generated SQL now raises an exception first when the job is paused. (#300)
 - **One threshold rule per meaning.** `addRetentionPolicySQL` accepted a zero `dropAfter` (drop
   every chunk on each run) that `alterRetentionPolicySQL` refused, and the alter/remove builders
   refused a zero they had to read back — so such a policy could be installed but never changed or
@@ -64,9 +71,10 @@ and released in lockstep.
   backslash escapes a quote in a plain literal, so `'a\'';DROP TABLE x;--'` is a literal followed by
   a real `;` — demonstrated on a live server — while the scan saw two harmless literals and passed
   it. `findUnquotedToken` (behind `assertSafeFragment` and the continuous-aggregate body check) now
-  scans under both settings and keeps the more alarming result. The cost: text with a backslash
-  before a quote inside a plain literal is refused, since its meaning depends on a setting the
-  library cannot see. (#300)
+  scans under both settings and refuses text that exposes a dangerous token, or ends unterminated,
+  under either reading. The cost: some valid text with a backslash before a quote inside a plain
+  literal is now refused — only where the two readings disagree about it, since its meaning depends
+  on a setting the library cannot see. (#300)
 - **The SQL lexer recognises non-ASCII dollar-quote tags.** PostgreSQL accepts `$é$…$é$` (its
   tag start is `[A-Za-z\200-\377_]`); the ASCII-only pattern missed the tag, opened a `'` literal
   inside it and hid a real separator. (#300)
@@ -74,6 +82,12 @@ and released in lockstep.
   and the continuation keeps the escape mode of the string it continues, so with
   `standard_conforming_strings = on`, `E'x'<newline>'a\'' || 'b\'; SELECT …` ran the second
   statement (verified on PG16) while both lexer passes scanned it clean. (#300)
+- **The SQL lexer refuses text with a lone UTF-16 surrogate.** Encoding the SQL as UTF-8 replaces
+  one with U+FFFD after the scan, so `$\uFFFD$ … $\uD800$` were two different dollar-quote tags to
+  the scan and the same tag on the wire — `$\uFFFD$x$\uD800$::text); SELECT 42; --$\uFFFD$` scanned
+  clean and ran a second statement. `findUnquotedToken` now returns `{ kind: 'malformed', index }`
+  (a new `LexResult` member) and `assertSafeFragment` throws `UNSAFE_FRAGMENT`; well-formed
+  supplementary-plane characters are unaffected. (#300)
 - **Eleven toolkit helpers now validate the fragment they wrap.** `candlestickAccessorExpr`,
   `statsAccessor1DExpr`, `statsAccessor2DExpr`, `approxPercentileExpr`, `approxPercentileRankExpr`,
   `percentileSketchAccessorExpr`, `tdigestAccessorExpr`, `counterAccessorExpr`,
@@ -83,7 +97,10 @@ and released in lockstep.
 - **Release workflows split into an unprivileged build job and a publish-only job.**
   `id-token: write` was granted to the whole workflow, so install, build and test steps — which run
   third-party devDependency code — could mint the OIDC token npm accepts for publishing. Only the
-  `publish` job holds it now, and it checks out and installs nothing. The build job also runs the CI
+  `publish` job holds it now, and it checks out and installs nothing. Before publishing anything it
+  checks every downloaded tarball's manifest name and version against the tag, and publishes only
+  the paths it verified: the build job's tag check reads the repository before install and build
+  run, so a compromised build dependency could otherwise rewrite the packed version. The build job also runs the CI
   gates (format, version claims, lint, typecheck, unit, package smoke) instead of assuming the
   tagged commit passed CI. (#300)
 - **Supply-chain gates that could not fail now can.** Dependency review blocks a PR that adds a

@@ -27,6 +27,14 @@ export type LexResult =
    * `createContinuousAggregateRawSQL` appends `\nWITH NO DATA;` rather than ` WITH NO DATA;`.
    */
   | { readonly kind: 'unterminated' }
+  /**
+   * The text is not well-formed UTF-16: it holds a lone surrogate at `index`. Nothing about it is
+   * scanned. JavaScript compares a lone surrogate as itself, but encoding the string as UTF-8 for
+   * the wire replaces it with U+FFFD, so two dollar-quote tags this scan sees as DIFFERENT can be
+   * the SAME tag to the server — `$\uFFFD$ … $\uD800$ ; DROP … $\uFFFD$` closes early on the wire
+   * and exposes the separator. The scan cannot model a transformation that happens after it.
+   */
+  | { readonly kind: 'malformed'; readonly index: number }
   | { readonly kind: 'clean' };
 
 /**
@@ -91,7 +99,32 @@ function isIdentifierChar(ch: string | undefined): boolean {
   return /[A-Za-z0-9_$]/.test(ch) || (ch.codePointAt(0) ?? 0) >= 0x80;
 }
 
+/** Index of the first lone (unpaired) UTF-16 surrogate in `text`, or -1 when it is well formed. */
+export function firstLoneSurrogate(text: string): number {
+  // String.prototype.isWellFormed() would answer yes/no, but it is ES2024 and the index makes the
+  // refusal actionable. Supplementary-plane characters (a high surrogate followed by a low one)
+  // are well formed and pass.
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++;
+        continue;
+      }
+      return i;
+    }
+    if (c >= 0xdc00 && c <= 0xdfff) return i;
+  }
+  return -1;
+}
+
 export function findUnquotedToken(text: string, tokens: readonly string[]): LexResult {
+  // Refused before either scan: a lone surrogate becomes U+FFFD when the SQL is encoded as UTF-8,
+  // AFTER this function has decided what is quoted, so its verdict would describe text the server
+  // never receives (Codex review, #300). Checked first because it overrides any other answer.
+  const malformed = firstLoneSurrogate(text);
+  if (malformed !== -1) return { kind: 'malformed', index: malformed };
   // Scanned under BOTH settings of `standard_conforming_strings`, and the more alarming answer wins.
   //
   // This library cannot see the server's setting (it is a pure function, no connection), and the

@@ -165,6 +165,15 @@ export function assertSafeFragment(fragment: string, role: string): string {
       { role, value: fragment },
     );
   }
+  if (found.kind === 'malformed') {
+    throw new TimescaleError(
+      TimescaleErrorCode.UNSAFE_FRAGMENT,
+      `${role} contains a lone UTF-16 surrogate at offset ${found.index}. It is replaced with ` +
+        `U+FFFD when the SQL is encoded for the server, after the literal/comment scan, so the scan ` +
+        `cannot vouch for it. Remove the unpaired surrogate.`,
+      { role, value: fragment },
+    );
+  }
   if (found.kind === 'unterminated') {
     // An unterminated literal or block comment hides whatever this fragment is composed into, which
     // is the same swallowing failure by a different route.

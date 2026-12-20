@@ -43,9 +43,10 @@ Do not publish release copy that presents planned features as shipped functional
    tag is on `main` and matches the package versions, runs the malware guard, then the same gates
    CI runs — format, version claims, lint, build, typecheck, unit tests and the package smoke test
    — and packs the two tarballs. **`publish`** (the only job with `id-token: write`) checks out and
-   installs nothing: it downloads those tarballs and `npm publish`es **core first**, then
-   **typeorm-timescaledb**, with provenance. Packing rewrites the `workspace:^` core dependency to
-   `^<core version>`.
+   installs nothing: it downloads those tarballs, checks each one's packed `name` and `version`
+   against the tag (refusing a missing, extra or mismatched tarball before publishing anything),
+   and `npm publish`es **core first**, then **typeorm-timescaledb**, with provenance. Packing
+   rewrites the `workspace:^` core dependency to `^<core version>`.
 
 ## Releasing `@blueprime/cross-store` (independent version line)
 
@@ -63,8 +64,9 @@ git push origin cross-store-v0.1.0
 It has the same two-job shape. The `build` job verifies the tag is on `main` and matches the
 cross-store version, runs the same gates, and packs the tarball; packing rewrites its `workspace:^`
 core dependency to `^<the core version in the repo at that commit>` — the REPO's version, not
-necessarily one that is published. So the `publish` job first checks that range resolves on npm and
-refuses if it does not (release core with its `v*` tag first), then publishes with provenance.
+necessarily one that is published. So the `publish` job first checks the tarball's packed name and
+version against the tag, then that the range resolves on npm, refusing if it does not (release core
+with its `v*` tag first), and only then publishes with provenance.
 Idempotent — re-run the tag if it half-fails.
 
 On 0.x a caret range pins the minor (`^0.8.0` is `>=0.8.0 <0.9.0`), so a cross-store cut against

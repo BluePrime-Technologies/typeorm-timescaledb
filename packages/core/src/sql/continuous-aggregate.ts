@@ -384,7 +384,8 @@ export interface CreateContinuousAggregateRawInput {
  * validated normally.
  */
 /** Why a raw definition cannot be reproduced, or `'usable'`. */
-export type DefinitionVerdict = 'usable' | 'empty' | 'multi-statement' | 'unterminated';
+export type DefinitionVerdict =
+  'usable' | 'empty' | 'multi-statement' | 'unterminated' | 'malformed';
 
 /** Operator-facing explanation per non-`usable` verdict. Shared by the builder (which throws) and
  * `stateToOperations` (which reports), so the two can never disagree about the reason. */
@@ -393,6 +394,8 @@ export const DEFINITION_REJECTION: Record<Exclude<DefinitionVerdict, 'usable'>, 
   'multi-statement': 'definition contains a statement separator outside any literal or comment',
   unterminated:
     'definition ends inside an unterminated block comment or dollar-quoted string, so the appended WITH NO DATA clause would be swallowed',
+  malformed:
+    'definition contains a lone UTF-16 surrogate, which becomes U+FFFD when encoded for the server, so its quoting cannot be checked',
 };
 
 /** Strip the catalog's trailing terminator and surrounding whitespace; we re-terminate ourselves. */
@@ -428,6 +431,7 @@ export function classifyDefinitionBody(body: string): DefinitionVerdict {
   // regions to skip. Only a top-level `;` makes this a second statement.
   const found = findUnquotedToken(body, SEPARATOR_ONLY);
   if (found.kind === 'unterminated') return 'unterminated';
+  if (found.kind === 'malformed') return 'malformed';
   return found.kind === 'found' ? 'multi-statement' : 'usable';
 }
 
