@@ -44,6 +44,30 @@ and released in lockstep.
   instead, so TypeORM's `DROP` of the real time index survived. For hypertables that already exist,
   the name is now read from the catalog. (#286)
 
+### Internal
+
+- **`ci:local` no longer reports a pass for work it did not do, and no longer edits your checkout**
+  (#302). A job that cannot run (e.g. Docker is down), or with `--full-matrix` a matrix cell that
+  cannot, now exits 3 instead of 0 (`--allow-skip` to accept partial coverage); Ctrl-C exits 130.
+  The working tree is snapshotted into a separate temporary repository and every job and cell runs
+  in its own fresh clone of it, so the integration job's `pnpm add -D typeorm@<matrix>` no longer
+  rewrites both `package.json` files and `pnpm-lock.yaml`, and nothing in your repository — index,
+  refs, stash, config, hooks, worktrees, object store — is written. A mid-job Node switch runs on a
+  local Node of that major (nvm or `CI_LOCAL_NODE_<major>`); the container fallback, which could not
+  reach Docker or carry the runner's tools, is gone, and a cell without its Node is reported with
+  the command to fix it. Matrices follow GitHub's `exclude` / `include` semantics; workflow and job
+  `env` and `defaults.run` apply. Anything it cannot reproduce faithfully is refused (exit 2) rather
+  than half-run: reusable workflows, dynamic matrices, `if:`, non-bash shells, non-ubuntu runners,
+  non-`matrix` expressions, Node pins finer than a major, `GITHUB_ENV`-style file commands, step
+  `continue-on-error`, `timeout-minutes`, sparse checkouts. Steps no longer inherit the checkout's
+  `node_modules/.bin`, npm lifecycle variables or `BASH_ENV`, and Ctrl-C stops the whole process
+  tree. The logic is in `ci-local-lib.mjs`, covered by `ci-local.test.mjs`.
+- **Release smoke checks cover what they claim** (#302). `test:package-smoke` imports and
+  typechecks `@blueprime/cross-store/prisma` (previously only its files were listed) and checks the
+  CLI's execute bit with `accessSync(X_OK)` — the old assertion could not fail. `test:node-support`
+  now installs and exercises `@blueprime/cross-store` on Node 20 and 22, which declares the same
+  `engines` range but was never run there, plus the `./nestjs` entrypoint and the CommonJS build.
+
 ## [0.8.0] - 2026-11-18
 
 ### Added

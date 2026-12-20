@@ -15,7 +15,7 @@
  *   node scripts/node-support-check.mjs        (after `pnpm build`)
  */
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -58,17 +58,32 @@ assert(
   `${process.version} is outside the declared range ^20.19.0 || >=22.12.0 — nothing to certify`,
 );
 
-const packDir = mkdtempSync(join(tmpdir(), 'tsdb-nodesupport-pack-'));
-const projectDir = mkdtempSync(join(tmpdir(), 'tsdb-nodesupport-proj-'));
+// ONE temporary parent, cleaned up from the moment it exists: on a pass, a failed assertion
+// (process.exit), a thrown error, or Ctrl-C / SIGTERM (which otherwise skip 'exit' handlers).
+const workDir = mkdtempSync(join(tmpdir(), 'tsdb-nodesupport-'));
+process.on('exit', () => {
+  if (process.env.KEEP_NODE_SUPPORT_TMP !== '1') rmSync(workDir, { recursive: true, force: true });
+});
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => process.exit(130));
+const packDir = join(workDir, 'pack');
+const projectDir = join(workDir, 'proj');
+mkdirSync(projectDir);
 mkdirSync(packDir, { recursive: true });
 
 const coreTarball = join(packDir, tarballName(join(root, 'packages/core/package.json')));
 const typeormTarball = join(packDir, tarballName(join(root, 'packages/typeorm/package.json')));
+// @blueprime/cross-store declares the same `engines` range, so its Node 20 claim needs the same proof.
+const crossStoreTarball = join(
+  packDir,
+  tarballName(join(root, 'packages/cross-store/package.json')),
+);
 
 run('pnpm', ['--dir', join(root, 'packages/core'), 'pack', '--pack-destination', packDir]);
 run('pnpm', ['--dir', join(root, 'packages/typeorm'), 'pack', '--pack-destination', packDir]);
+run('pnpm', ['--dir', join(root, 'packages/cross-store'), 'pack', '--pack-destination', packDir]);
 assert(existsSync(coreTarball), `expected core tarball at ${coreTarball}`);
 assert(existsSync(typeormTarball), `expected typeorm tarball at ${typeormTarball}`);
+assert(existsSync(crossStoreTarball), `expected cross-store tarball at ${crossStoreTarball}`);
 
 writeFileSync(
   join(projectDir, 'package.json'),
@@ -84,9 +99,14 @@ run(
     '--no-fund',
     coreTarball,
     typeormTarball,
+    crossStoreTarball,
     'typeorm@0.3.20',
     'pg@8',
     'reflect-metadata@0.2.2',
+    // Peers of the ./nestjs entrypoint, so it is exercised on this runtime too.
+    '@nestjs/common@11',
+    '@nestjs/core@11',
+    'rxjs@7',
   ],
   { cwd: projectDir },
 );
@@ -103,6 +123,25 @@ import * as core from '@blueprime/timescaledb-core';
 if (typeof pkg.createTimescale !== 'function') throw new Error('missing createTimescale');
 if (typeof pkg.diffSchemaState !== 'function') throw new Error('missing diffSchemaState re-export');
 if (typeof core.createHypertableSQL !== 'function') throw new Error('missing core SQL export');
+const nest = await import('typeorm-timescaledb/nestjs');
+if (typeof nest.TimescaleModule !== 'function') throw new Error('missing NestJS TimescaleModule');
+
+// cross-store: every entrypoint, plus logic that runs on this runtime rather than mere resolution.
+const xs = await import('@blueprime/cross-store');
+const xsTypeorm = await import('@blueprime/cross-store/typeorm');
+const xsPrisma = await import('@blueprime/cross-store/prisma');
+if (typeof xs.ReferenceRegistry !== 'function') throw new Error('missing cross-store ReferenceRegistry');
+if (typeof xsTypeorm.DataSourceAdapter !== 'function') throw new Error('missing cross-store/typeorm DataSourceAdapter');
+if (typeof xsPrisma.PrismaAdapter !== 'function') throw new Error('missing cross-store/prisma PrismaAdapter');
+const sql = xsPrisma.buildFindManySql({
+  table: 'public.sensor',
+  column: 'id',
+  columnType: 'uuid',
+  ids: ['00000000-0000-0000-0000-000000000001'],
+});
+if (typeof sql?.text !== 'string' || !sql.text.includes('ANY($1::uuid[])')) {
+  throw new Error('cross-store buildFindManySql produced unexpected SQL on this runtime: ' + JSON.stringify(sql));
+}
 
 const d = \`SELECT time_bucket('01:00:00'::interval, "time") AS bucket, sensor_id, avg(value) AS avg_value
   FROM sensor_reading GROUP BY (time_bucket('01:00:00'::interval, "time")), sensor_id;\`;
@@ -115,6 +154,31 @@ console.log('runtime check OK');
 );
 const out = run('node', ['check.mjs'], { cwd: projectDir });
 assert(out.includes('runtime check OK'), `runtime check did not report OK: ${out}`);
+
+// The CommonJS build is a separate artifact (dist/cjs); require() it on this runtime as well.
+writeFileSync(
+  join(projectDir, 'check.cjs'),
+  `
+require('reflect-metadata');
+// Resolution first: Node can require() an ES module too, so the exports alone would not prove the
+// CommonJS artifact (dist/cjs) is the one a require() gets.
+for (const id of ['typeorm-timescaledb', 'typeorm-timescaledb/nestjs', '@blueprime/timescaledb-core']) {
+  const resolved = require.resolve(id);
+  if (!/[\\\\/]dist[\\\\/]cjs[\\\\/]/.test(resolved)) {
+    throw new Error(id + ' resolved to ' + resolved + ' under require(), not dist/cjs');
+  }
+}
+const pkg = require('typeorm-timescaledb');
+const nest = require('typeorm-timescaledb/nestjs');
+const core = require('@blueprime/timescaledb-core');
+if (typeof pkg.createTimescale !== 'function') throw new Error('missing CJS createTimescale');
+if (typeof nest.TimescaleModule !== 'function') throw new Error('missing CJS TimescaleModule');
+if (typeof core.createHypertableSQL !== 'function') throw new Error('missing CJS core export');
+console.log('cjs check OK');
+`,
+);
+const cjsOut = run('node', ['check.cjs'], { cwd: projectDir });
+assert(cjsOut.includes('cjs check OK'), `CJS check did not report OK: ${cjsOut}`);
 
 // The deprecation notice must fire on the deprecated leg and stay silent elsewhere. A notice that
 // never actually prints is the same as not having one.

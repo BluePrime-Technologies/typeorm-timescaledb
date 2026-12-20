@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import {
+  accessSync,
+  constants,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -191,11 +192,14 @@ try {
 
       const xs = await import('@blueprime/cross-store');
       const xsTypeorm = await import('@blueprime/cross-store/typeorm');
+      const xsPrisma = await import('@blueprime/cross-store/prisma');
       if (typeof xs.resolveReferences !== 'function') throw new Error('missing cross-store resolveReferences export');
       if (typeof xs.ReferenceRegistry !== 'function') throw new Error('missing cross-store ReferenceRegistry export');
       if (typeof xs.CrossStoreError !== 'function') throw new Error('missing cross-store CrossStoreError export');
       if (typeof xsTypeorm.DataSourceAdapter !== 'function') throw new Error('missing cross-store/typeorm DataSourceAdapter export');
       if (typeof xsTypeorm.verifyReferences !== 'function') throw new Error('missing cross-store/typeorm verifyReferences export');
+      if (typeof xsPrisma.PrismaAdapter !== 'function') throw new Error('missing cross-store/prisma PrismaAdapter export');
+      if (typeof xsPrisma.buildFindManySql !== 'function') throw new Error('missing cross-store/prisma buildFindManySql export');
     `,
   );
 
@@ -256,10 +260,16 @@ try {
   );
 
   assert(existsSync(binPath), `Expected CLI bin at ${binPath}`);
-  assert(
-    statSync(binPath).isFile() || statSync(binPath).isSymbolicLink(),
-    'CLI bin is not executable',
-  );
+  // The INSTALLED CLI must be executable by the current user, checked directly. (npm may set the
+  // mode while linking bins, so this proves the installed command works, not the tarball's mode.
+  // On Windows .bin holds a .cmd shim and there is no execute bit.)
+  if (process.platform !== 'win32') {
+    try {
+      accessSync(binPath, constants.X_OK);
+    } catch {
+      assert(false, `CLI bin is not executable: ${binPath}`);
+    }
+  }
   run(binPath, ['--help'], { cwd: projectDir });
 
   // TYPE re-exports, checked against the .d.ts a consumer actually installs.
@@ -310,7 +320,8 @@ try {
   // unnameable from this package. Twice during this work a grep for a symbol matched a COMMENT in
   // index.ts and was misread as an export. Only a compiler settles it.
   //
-  // This typechecks a consumer that imports ONLY the facade — never @blueprime/timescaledb-core —
+  // This typechecks a consumer that imports ONLY the facade (plus the separately published
+  // @blueprime/cross-store subpaths) — never @blueprime/timescaledb-core —
   // so any symbol still needing the transitive dependency is a build failure here.
   run('npm', ['install', '--silent', '--no-audit', '--no-fund', 'typescript@5'], {
     cwd: projectDir,
@@ -350,6 +361,10 @@ try {
       import { generateComposedMigration, renderComposedMigration, renderComposedMigrationSql } from 'typeorm-timescaledb';
       import type { DataSource } from 'typeorm';
       import { diffSchemaState, isEmptyPlan, classifyOperation, compilePlan, lintPlan, ANALYZERS } from 'typeorm-timescaledb';
+      // The cross-store subpaths must resolve WITH their types under NodeNext, not only at runtime.
+      import { PrismaAdapter, buildFindManySql } from '@blueprime/cross-store/prisma';
+      import type { PrismaAdapterOptions, PrismaClientLike } from '@blueprime/cross-store/prisma';
+      import { DataSourceAdapter } from '@blueprime/cross-store/typeorm';
 
       // The documented introspect -> diff -> classify -> compile -> lint workflow, fully annotated.
       declare const current: SchemaStateIR;
@@ -377,6 +392,13 @@ try {
 
       void empty; void kind; void cls; void blocking; void compiled; void sev; void rules;
 
+      type XsOpts = PrismaAdapterOptions;
+      type XsClient = PrismaClientLike;
+      const xsCtors: [typeof PrismaAdapter, typeof DataSourceAdapter, typeof buildFindManySql] = [
+        PrismaAdapter, DataSourceAdapter, buildFindManySql,
+      ];
+      void xsCtors; void (null as unknown as XsOpts | XsClient);
+
       // M4.5 (#288): the composed migration, annotated end to end from the facade alone.
       async function composed(ds: DataSource): Promise<string> {
         const opts: ComposeOptions = { name: 'Init', mode: 'filter', continuousAggregates: [] };
@@ -392,7 +414,7 @@ try {
   );
 
   run('npx', ['tsc', '-p', 'tsconfig.smoke.json'], { cwd: projectDir });
-  console.log('Type-level compile fixture passed (facade-only imports).');
+  console.log('Type-level compile fixture passed (facade-only imports + cross-store subpaths).');
 
   console.log('Package smoke test passed.');
 } finally {
