@@ -6,6 +6,29 @@ All notable changes to `@blueprime/cross-store` are documented here. This packag
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A `char` reference key no longer truncates every probe to one character.**
+  `= ANY($1::char[])` casts to `character(1)`, so a `char(8)` key `'AB'` was looked up as `'A'` and
+  reported `not_found`. `char` now canonicalises to `bpchar` (unbounded, same blank-insensitive
+  equality); proven against a real container. (#300)
+- **Snapshot rows are frozen deeply.** The shallow `Object.freeze` left a `jsonb`
+  object or array column writable, so one validator could change what a sibling check sharing the
+  deduplicated row read. Plain objects and arrays are now frozen recursively. A `Date`, `Buffer` or
+  typed-array value cannot be frozen and is still shared between validators — treat those as
+  read-only. (#300)
+- **Depends on core as `^<version>`, and refuses to publish against an unreleased core.** The
+  dependency was `workspace:*`, published as an exact pin of whatever core version was in the repo
+  at tag time — with nothing checking that version was on npm. A tag cut after core was bumped but
+  before core was released produced an uninstallable package. The release now packs `^<version>`
+  and its publish job refuses unless that range resolves on npm. (#300)
+- **The optional `@prisma/client` peer accepts `>=5.0.0`** (was `^5 || ^6`, an install-time
+  `ERESOLVE` for Prisma 7 users). The adapter never imports `@prisma/client`; it calls only
+  `$queryRawUnsafe` on a structurally typed client. CI exercises Prisma 6; 5 and 7 are not tested.
+  (#300)
+
 ## [0.2.2] - 2026-07-27
 
 Documentation-only patch. **No source changes** — published so the npm package page documents

@@ -14,7 +14,7 @@
     "test:unit": "turbo run test:unit",
     "test:package-smoke": "node scripts/package-smoke-test.mjs",
     "typecheck": "turbo run typecheck",
-    "lint": "eslint .",
+    "lint": "sh scripts/malware-guard.sh . && eslint .",
     "format": "prettier --write .",
     "check:version-claims": "node scripts/check-version-claims.mjs",
     "check:turbo-env": "node scripts/check-turbo-env.mjs",

@@ -23,6 +23,10 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      # Before install AND before eslint executes eslint.config.mjs: an infected config must never
+      # load. The standalone Malware Gate workflow only blocks a merge where branch protection
+      # requires it; this makes the CI job itself refuse (#300).
+      - run: sh scripts/malware-guard.sh .
       - run: pnpm install --frozen-lockfile
       - run: pnpm format:check
       # Fails when a public "what ships" page still advertises an older release line. Four such
@@ -47,6 +51,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - run: sh scripts/malware-guard.sh . # before install — see lint-unit
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm test:package-smoke
@@ -77,6 +82,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - run: sh scripts/malware-guard.sh . # before install — see lint-unit
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       # Now switch the RUNTIME to the Node under certification and exercise the tarballs there.
@@ -134,6 +140,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: pnpm
+      - run: sh scripts/malware-guard.sh . # before install — see lint-unit
       - run: pnpm install --frozen-lockfile
       # Override the version on every package that imports typeorm (not the root), so the matrix
       # actually exercises 0.3.20 — a root -w add leaves each package's own devDep. @blueprime/
@@ -183,6 +190,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - run: sh scripts/malware-guard.sh . # before install — see lint-unit
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       # timescaledb-ha bundles timescaledb_toolkit (candlesticks / approx_count_distinct).
@@ -222,6 +230,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - run: sh scripts/malware-guard.sh . # before install — see lint-unit
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm --filter typeorm-timescaledb test

@@ -1,6 +1,6 @@
 import { assertSafeIdentifier, quoteIdent } from '../identifier.js';
 import { quoteLiteral } from '../literal.js';
-import { assertParsableInterval, isShortening } from '../normalize.js';
+import { assertParsableInterval, intervalsIdentical, isShortening } from '../normalize.js';
 import { TimescaleError, TimescaleErrorCode } from '../errors.js';
 
 /**
@@ -350,10 +350,10 @@ export interface RetentionPolicyInput {
   /**
    * Drop chunks older than this interval, e.g. `'90 days'`.
    *
-   * ⚠️ A zero interval (`'0 days'`) is a valid shape and is accepted here — it installs a policy
-   * that drops every chunk older than *now*, i.e. effectively all data on each run. This is a
-   * deliberate footgun (zero is meaningful for other policies), so pass a positive interval unless
-   * you truly intend continuous full-drop.
+   * Must be POSITIVE. A zero interval would install a policy that drops every chunk older than
+   * *now* — effectively all data on each run — and the alter builder already refused it, so the add
+   * builder accepting it meant a value this library would install but never let you change (#300).
+   * (Zero stays valid for a compression `after`, where "compress immediately" is meaningful.)
    */
   readonly dropAfter: string;
   /** `if_not_exists` on the policy — make `up` idempotent. Default `true`. */
@@ -371,7 +371,7 @@ export function addRetentionPolicySQL(input: RetentionPolicyInput): MigrationSta
   const ifNotExists = input.ifNotExists ?? true;
 
   const up = [
-    `SELECT add_retention_policy(${t.regclass}, drop_after => INTERVAL ${quoteLiteral(assertParsableInterval(input.dropAfter, 'dropAfter', { nonNegative: true }))}, if_not_exists => ${ifNotExists ? 'TRUE' : 'FALSE'});`,
+    `SELECT add_retention_policy(${t.regclass}, drop_after => INTERVAL ${quoteLiteral(assertParsableInterval(input.dropAfter, 'dropAfter', { positive: true }))}, if_not_exists => ${ifNotExists ? 'TRUE' : 'FALSE'});`,
   ];
   const down = [`SELECT remove_retention_policy(${t.regclass}, if_exists => TRUE);`];
 
@@ -403,6 +403,59 @@ const addCompressionPolicyCall = (
   `CALL add_columnstore_policy(${t.regclass}, after => INTERVAL ${quoteLiteral(after)}, if_not_exists => ${ifNotExists ? 'TRUE' : 'FALSE'}${scheduleArg(scheduleInterval)});`;
 const removeRetentionPolicyCall = (t: ParsedTable): string =>
   `SELECT remove_retention_policy(${t.regclass}, if_exists => TRUE);`;
+
+/** The background-job proc TimescaleDB registers for each policy kind (`timescaledb_information.jobs`). */
+type PolicyProc = 'policy_retention' | 'policy_compression';
+
+/** `timescaledb_information.jobs` filter for one hypertable's job of one policy kind. */
+const jobFilter = (t: ParsedTable, proc: PolicyProc): string =>
+  `proc_name = ${quoteLiteral(proc)} AND hypertable_schema = ${quoteLiteral(t.schema)} AND hypertable_name = ${quoteLiteral(t.name)}`;
+
+/** Wrap a PL/pgSQL body in the module's named-tag DO block, refusing a body the tag cannot close. */
+function doBlock(body: string, tableIdent: string): string {
+  if (body.includes(DO_TAG)) {
+    throw new TimescaleError(
+      TimescaleErrorCode.UNSAFE_IDENTIFIER,
+      `identifier contains the reserved dollar-quote tag ${DO_TAG}`,
+      { table: tableIdent },
+    );
+  }
+  return `DO ${DO_TAG} ${body} ${DO_TAG};`;
+}
+
+/**
+ * Change ONLY the cadence of the existing policy job, in place, with `alter_job`. Remove-then-add
+ * creates a NEW job, and a new job is always enabled: a retention job paused with
+ * `alter_job(…, scheduled => false)` came back running, and its next run dropped the chunks the
+ * pause was holding back — under a classification that called the change online-safe (Codex review,
+ * #300). `alter_job` keeps the job id, its enabled state and every other job setting. Fails loudly
+ * when the job is missing rather than silently altering nothing.
+ */
+function alterJobScheduleCall(t: ParsedTable, proc: PolicyProc, scheduleInterval: string): string {
+  const schedule = assertParsableInterval(scheduleInterval, 'scheduleInterval', { positive: true });
+  return doBlock(
+    `DECLARE jid integer; BEGIN ` +
+      `SELECT job_id INTO jid FROM timescaledb_information.jobs WHERE ${jobFilter(t, proc)}; ` +
+      `IF NOT FOUND THEN RAISE EXCEPTION ${quoteLiteral(`timescaledb: no ${proc} job on % to reschedule`)}, ${quoteLiteral(t.ident)}; END IF; ` +
+      `PERFORM alter_job(jid, schedule_interval => INTERVAL ${quoteLiteral(schedule)}); END`,
+    t.ident,
+  );
+}
+
+/**
+ * Refuse to replace a PAUSED policy job. A threshold change has to remove and re-add the policy
+ * (the threshold is not alterable in place), and the re-added job is enabled — for retention, that
+ * resumes dropping chunks the operator deliberately stopped dropping. Rather than silently
+ * re-enabling it, stop and say so; the operator resumes it or changes it by hand.
+ */
+function refusePausedJob(t: ParsedTable, proc: PolicyProc): string {
+  return doBlock(
+    `BEGIN IF EXISTS (SELECT 1 FROM timescaledb_information.jobs WHERE ${jobFilter(t, proc)} AND NOT scheduled) THEN ` +
+      `RAISE EXCEPTION ${quoteLiteral(`timescaledb: the ${proc} job on % is paused (scheduled = false); replacing the policy would create an ENABLED job. Resume it with alter_job(<job_id>, scheduled => true) first, or change it by hand`)}, ${quoteLiteral(t.ident)}; ` +
+      `END IF; END`,
+    t.ident,
+  );
+}
 /**
  * Render the optional `schedule_interval` argument.
  *
@@ -464,8 +517,17 @@ export interface AlterPolicyInput {
    * creates a fresh job at TimescaleDB's default cadence — silently discarding a cadence the user
    * tuned with `alter_job`, and not restoring it on `down` either. Pass the introspected value to
    * preserve it on both sides. Omit only when the job is known to use the default.
+   *
+   * This is the schedule `up` installs. When it DIFFERS from the current one (a declared schedule
+   * change), pass the current one as {@link fromScheduleInterval} so `down` restores it.
    */
   readonly scheduleInterval?: string;
+  /**
+   * The schedule `down` restores. Defaults to {@link scheduleInterval} — right when the schedule is
+   * not changing. Without it, a schedule change could not be rolled back: `down` re-added the job
+   * at the NEW cadence and the original was lost (#300).
+   */
+  readonly fromScheduleInterval?: string;
 }
 
 export interface SetChunkIntervalInput {
@@ -595,6 +657,14 @@ export interface RemovePolicyInput {
   readonly scheduleInterval?: string;
 }
 
+// Threshold rules, one per meaning (#300):
+//   - a value being INSTALLED follows the policy kind: retention must be positive (zero drops every
+//     chunk on each run), compression may be zero ("compress immediately"); negative never.
+//   - a value READ BACK from the database (`from`, `restoreAfter`) only has to be non-negative. It
+//     describes what exists — possibly installed by hand or by an older release — and refusing it
+//     made that policy impossible to alter or remove at all. Negative is still refused: TimescaleDB
+//     accepts it and it would drop or compress everything.
+// The chunk interval is separate: zero is not a valid chunk size, so it stays positive.
 /**
  * Remove a hypertable's retention policy (a background job). `up` removes it (`if_exists`); `down`
  * re-adds it at `restoreAfter` (the threshold it had when removed) — so the removal is cleanly
@@ -602,7 +672,7 @@ export interface RemovePolicyInput {
  */
 export function removeRetentionPolicySQL(input: RemovePolicyInput): MigrationStatement {
   const t = parseTable(input.table);
-  const restore = assertParsableInterval(input.restoreAfter, 'restoreAfter', { positive: true });
+  const restore = assertParsableInterval(input.restoreAfter, 'restoreAfter', { nonNegative: true });
   const inspect =
     `SELECT job_id, proc_name, schedule_interval, config FROM timescaledb_information.jobs ` +
     `WHERE proc_name = 'policy_retention' AND hypertable_schema = ${quoteLiteral(t.schema)} AND hypertable_name = ${quoteLiteral(t.name)};`;
@@ -620,7 +690,7 @@ export function removeRetentionPolicySQL(input: RemovePolicyInput): MigrationSta
  */
 export function removeCompressionPolicySQL(input: RemovePolicyInput): MigrationStatement {
   const t = parseTable(input.table);
-  const restore = assertParsableInterval(input.restoreAfter, 'restoreAfter', { positive: true });
+  const restore = assertParsableInterval(input.restoreAfter, 'restoreAfter', { nonNegative: true });
   return {
     up: [removeCompressionPolicyCall(t)],
     down: [addCompressionPolicyCall(t, restore, true, input.scheduleInterval)],
@@ -638,20 +708,41 @@ export function alterCompressionPolicySQL(input: AlterPolicyInput): MigrationSta
   const t = parseTable(input.table);
   // `from` is the introspected current threshold (Postgres output form — may be `HH:MM:SS` for a
   // sub-day interval like `compress after '6 hours'`); accept any parseable form, not just `<n> <unit>`.
-  const to = assertParsableInterval(input.to, 'to', { positive: true });
-  const from = assertParsableInterval(input.from, 'from', { positive: true });
+  const to = assertParsableInterval(input.to, 'to', { nonNegative: true });
+  const from = assertParsableInterval(input.from, 'from', { nonNegative: true });
   // The add half asserts fresh (`if_not_exists => FALSE`): after the preceding remove the policy must
   // be gone, so a duplicate here means the remove did not take effect — fail loudly rather than silently
   // no-op and leave the OLD threshold in place (a silent drift). remove precedes add, so the block stays
   // idempotent on re-run.
+  // Same threshold, new cadence: reschedule the existing job in place (see alterJobScheduleCall).
+  if (intervalsIdentical(from, to) && input.scheduleInterval !== undefined) {
+    return {
+      up: [alterJobScheduleCall(t, 'policy_compression', input.scheduleInterval)],
+      down: [
+        alterJobScheduleCall(
+          t,
+          'policy_compression',
+          input.fromScheduleInterval ?? input.scheduleInterval,
+        ),
+      ],
+      inspect: compressionPolicyInspect(t),
+    };
+  }
   return {
     up: [
+      refusePausedJob(t, 'policy_compression'),
       removeCompressionPolicyCall(t),
       addCompressionPolicyCall(t, to, false, input.scheduleInterval),
     ],
     down: [
+      refusePausedJob(t, 'policy_compression'),
       removeCompressionPolicyCall(t),
-      addCompressionPolicyCall(t, from, false, input.scheduleInterval),
+      addCompressionPolicyCall(
+        t,
+        from,
+        false,
+        input.fromScheduleInterval ?? input.scheduleInterval,
+      ),
     ],
     inspect: compressionPolicyInspect(t),
   };
@@ -667,7 +758,7 @@ export function alterRetentionPolicySQL(input: AlterPolicyInput): MigrationState
   // `from` is the introspected current threshold (may be a sub-day `HH:MM:SS` form); accept any
   // parseable interval form, not just `<n> <unit>`.
   const to = assertParsableInterval(input.to, 'to', { positive: true });
-  const from = assertParsableInterval(input.from, 'from', { positive: true });
+  const from = assertParsableInterval(input.from, 'from', { nonNegative: true });
   const inspect =
     `SELECT job_id, proc_name, schedule_interval, config FROM timescaledb_information.jobs ` +
     `WHERE proc_name = 'policy_retention' AND hypertable_schema = ${quoteLiteral(t.schema)} AND hypertable_name = ${quoteLiteral(t.name)};`;
@@ -682,17 +773,43 @@ export function alterRetentionPolicySQL(input: AlterPolicyInput): MigrationState
   //   true      up shortened   → down lengthens  → safe to restore
   //   false     up lengthened  → down shortens   → refuse, emit a notice
   //   undefined not comparable → cannot prove it is safe → refuse, emit a notice (fail closed)
+  //
+  // An UNCHANGED threshold (a schedule-only alter) is safe to restore: down re-installs the same
+  // drop_after, so nothing becomes newly eligible for dropping — only the cadence goes back.
+  //
+  // A schedule-only alter does not remove anything at all: it reschedules the existing job in place,
+  // keeping a paused job paused (see alterJobScheduleCall).
+  if (intervalsIdentical(from, to) && input.scheduleInterval !== undefined) {
+    return {
+      up: [alterJobScheduleCall(t, 'policy_retention', input.scheduleInterval)],
+      down: [
+        alterJobScheduleCall(
+          t,
+          'policy_retention',
+          input.fromScheduleInterval ?? input.scheduleInterval,
+        ),
+      ],
+      inspect,
+    };
+  }
   const upShortens = isShortening(from, to);
-  const downIsSafe = upShortens === true;
+  const downIsSafe = upShortens === true || intervalsIdentical(from, to);
   return {
     up: [
+      refusePausedJob(t, 'policy_retention'),
       removeRetentionPolicyCall(t),
       addRetentionPolicyCall(t, to, false, input.scheduleInterval),
     ],
     down: downIsSafe
       ? [
+          refusePausedJob(t, 'policy_retention'),
           removeRetentionPolicyCall(t),
-          addRetentionPolicyCall(t, from, false, input.scheduleInterval),
+          addRetentionPolicyCall(
+            t,
+            from,
+            false,
+            input.fromScheduleInterval ?? input.scheduleInterval,
+          ),
         ]
       : [nonDestructiveNotice(`the retention threshold (${from} → ${to})`, t.ident)],
     inspect,

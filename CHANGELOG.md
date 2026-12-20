@@ -127,6 +127,73 @@ out are kept as history.
   time, Postgres named TimescaleDB's index `..._idx1`; the composer protected the reconstructed name
   instead, so TypeORM's `DROP` of the real time index survived. For hypertables that already exist,
   the name is now read from the catalog. (#286)
+- **Policy alter/remove keeps a tuned `schedule_interval`.** These ops remove and re-add the job,
+  which reset a cadence set with `alter_job` to TimescaleDB's default; the diff now carries the
+  current schedule through. When a declared schedule replaces it, `up` installs the new one and a
+  reversible `down` restores the original (new `fromScheduleInterval` on the alter inputs); a
+  retention lengthening keeps its non-destructive notice-only `down`. A schedule-only retention
+  change — the threshold identical, not merely equal under PostgreSQL `=` (`1 month` ≠ `30 days`,
+  whose current text is now kept) — is `online-safe` and rolled back exactly. It is applied in place
+  with `alter_job`, so the job keeps its id and a paused job stays paused. Declared schedules are
+  compared structurally too: `1 month` → `30 days` or `24:00:00` → `1 day` used to produce an empty
+  plan. (#300)
+- **A threshold alter refuses to replace a paused policy job.** Changing a retention or compression
+  threshold removes and re-adds the job, and the new job is enabled — a retention job paused with
+  `alter_job(…, scheduled => false)` came back and dropped the chunks the pause was holding. The
+  generated SQL now raises an exception first when the job is paused. (#300)
+- **One threshold rule per meaning.** `addRetentionPolicySQL` accepted a zero `dropAfter` (drop
+  every chunk on each run) that `alterRetentionPolicySQL` refused, and the alter/remove builders
+  refused a zero they had to read back — so such a policy could be installed but never changed or
+  removed. Installed retention must now be positive (compression may be zero); a value read back
+  from the database only has to be non-negative. **Breaking for a zero `dropAfter`.** (#300)
+- **`typeorm-timescaledb` depends on core as `^<version>`, not an exact pin** (`workspace:^`), so a
+  core patch release dedupes instead of installing a second copy. (#300)
+
+### Security
+
+- **The SQL lexer no longer assumes `standard_conforming_strings = on`.** With the setting `off`, a
+  backslash escapes a quote in a plain literal, so `'a\'';DROP TABLE x;--'` is a literal followed by
+  a real `;` — demonstrated on a live server — while the scan saw two harmless literals and passed
+  it. `findUnquotedToken` (behind `assertSafeFragment` and the continuous-aggregate body check) now
+  scans under both settings and refuses text that exposes a dangerous token, or ends unterminated,
+  under either reading. The cost: some valid text with a backslash before a quote inside a plain
+  literal is now refused — only where the two readings disagree about it, since its meaning depends
+  on a setting the library cannot see. (#300)
+- **The SQL lexer recognises non-ASCII dollar-quote tags.** PostgreSQL accepts `$é$…$é$` (its
+  tag start is `[A-Za-z\200-\377_]`); the ASCII-only pattern missed the tag, opened a `'` literal
+  inside it and hid a real separator. (#300)
+- **The SQL lexer follows a string continued across a newline.** PostgreSQL joins `'a'<newline>'b'`
+  and the continuation keeps the escape mode of the string it continues, so with
+  `standard_conforming_strings = on`, `E'x'<newline>'a\'' || 'b\'; SELECT …` ran the second
+  statement (verified on PG16) while both lexer passes scanned it clean. (#300)
+- **The SQL lexer refuses text with a lone UTF-16 surrogate.** Encoding the SQL as UTF-8 replaces
+  one with U+FFFD after the scan, so `$\uFFFD$ … $\uD800$` were two different dollar-quote tags to
+  the scan and the same tag on the wire — `$\uFFFD$x$\uD800$::text); SELECT 42; --$\uFFFD$` scanned
+  clean and ran a second statement. `findUnquotedToken` now returns `{ kind: 'malformed', index }`
+  (a new `LexResult` member) and `assertSafeFragment` throws `UNSAFE_FRAGMENT`; well-formed
+  supplementary-plane characters are unaffected. (#300)
+- **Eleven toolkit helpers now validate the fragment they wrap.** `candlestickAccessorExpr`,
+  `statsAccessor1DExpr`, `statsAccessor2DExpr`, `approxPercentileExpr`, `approxPercentileRankExpr`,
+  `percentileSketchAccessorExpr`, `tdigestAccessorExpr`, `counterAccessorExpr`,
+  `timeWeightAccessorExpr`, `timeWeightIntegralExpr` and `heartbeatAccessorExpr` interpolated
+  `aggExpr` verbatim while their siblings ran `assertSafeFragment`. A source-level test now fails if
+  any helper taking an `aggExpr` skips the check. (#300)
+- **Release workflows split into an unprivileged build job and a publish-only job.**
+  `id-token: write` was granted to the whole workflow, so install, build and test steps — which run
+  third-party devDependency code — could mint the OIDC token npm accepts for publishing. Only the
+  `publish` job holds it now, and it checks out and installs nothing. Before publishing anything it
+  checks every downloaded tarball against the tag: it reads the raw tar headers and accepts only
+  regular files and directories named `package/` plus single-`/`-separated segments (none empty,
+  `.` or `..`), each unique, and reads the manifest with npm's own `pacote` (npm strips the top
+  directory, so an `other/package.json` would otherwise replace the checked one). It publishes only
+  the paths it verified, because the build job's tag check reads the repository before install and
+  build run, and a compromised build dependency could otherwise rewrite the packed version. The
+  build job also runs the CI gates (format, version claims, lint, typecheck, unit, package smoke)
+  instead of assuming the tagged commit passed CI. (#300)
+- **Supply-chain gates that could not fail now can.** Dependency review blocks a PR that adds a
+  dependency with a high-severity advisory (it was `warn-only`); the malware guard runs before
+  `pnpm install` and `eslint` in CI's `lint-unit` job and in the root `lint` script, as its header
+  always claimed. (#300)
 
 ## [0.8.0] - 2026-11-18
 

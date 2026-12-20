@@ -12,7 +12,7 @@ import type { ColumnstoreConfig } from './sql/index.js';
 import { compileOperations } from './operation.js';
 import type { AddColumnstorePolicyOperation, Operation } from './operation.js';
 import { classifyOperation, type OperationSafety } from './safety.js';
-import { intervalsEqual } from './normalize.js';
+import { intervalsEqual, intervalsIdentical } from './normalize.js';
 import { TimescaleError, TimescaleErrorCode } from './errors.js';
 import { extractCaggFacets, caggFacetsEqual, type CaggFacets } from './cagg-facets.js';
 
@@ -24,8 +24,7 @@ import { extractCaggFacets, caggFacetsEqual, type CaggFacets } from './cagg-face
  *
  * **Continuous aggregates: additive creates, plus a STRUCTURAL definition comparison.** A desired
  * CAGG absent from the database is created (plus its declared refresh policy), and a declared refresh
- * policy missing from an existing CAGG is attached. An existing CAGG is never DROPPED, except as the
- * DROP half of the opt-in recreate below. Its definition
+ * policy missing from an existing CAGG is attached. An existing CAGG is never DROPPED. Its definition
  * IS compared — not textually (the catalog's `view_definition` is a parse-tree deparse an unchanged
  * aggregate does not match) but by parsing both sides into facets; see {@link extractCaggFacets}.
  * A definition the parser cannot read still raises `not-compared`, so a clean `check` never implies
@@ -50,13 +49,15 @@ import { extractCaggFacets, caggFacetsEqual, type CaggFacets } from './cagg-face
  * DESIRED side sets it: an omitted schedule is unmanaged, because the engine fills a default the
  * introspected current always carries and comparing against that would be false drift (per the S1
  * characterization tests). So an unchanged schema still yields an **empty plan**.
+ * The alter/remove ops it DOES emit carry the current schedule (or the declared one) through: a
+ * schedule-only change is applied in place with `alter_job`, and a threshold change removes and re-adds
+ * the job, which would otherwise reset a tuned cadence to the default.
  *
  * **Guarded drops (opt-in via `DiffOptions.allowDrops`, default off).** When enabled, the diff emits the
  * SAFE, reversible removals of objects present in `current` but absent from `desired`:
  * `removeRetentionPolicy` / `removeCompressionPolicy` (removing a background job deletes no data;
- * `down` re-adds it at the prior threshold). With `allowDrops` off (the default), no policy removal is
- * emitted, so omitting a decorator option is never silently destructive. (`allowDrops` does not
- * govern the opt-in CAGG recreate — see {@link DiffOptions.continuousAggregateRecreate}.)
+ * `down` re-adds it at the prior threshold). With `allowDrops` off (the default), NO drop is emitted, so
+ * omitting a decorator option is never silently destructive.
  *
  * It deliberately does **NOT** emit (even with `allowDrops`):
  *   - **destructive drops** — dropping a hypertable (present in current, absent from the entity set) or
@@ -104,12 +105,8 @@ import { extractCaggFacets, caggFacetsEqual, type CaggFacets } from './cagg-face
  * THROWS rather than quietly converging per-facet and leaving the data unswapped. Two desired
  * hypertables claiming the same source (an ambiguous rename) THROWS.
  *
- * {@link isEmptyPlan} means "no STEP is needed" — not a guarantee of full convergence. It ignores
- * {@link Plan.advisories}: a `not-expressible` advisory (e.g. a drifted CAGG definition under the
- * default `'advise'` mode) is real drift with no step, so a gate must check both. Reversible policy
- * removals are emitted only with {@link DiffOptions.allowDrops}; a hypertable drop or columnstore
- * disable never; a CAGG recreate (DROP + CREATE) only under
- * {@link DiffOptions.continuousAggregateRecreate}.
+ * {@link isEmptyPlan} means "no operation IN SCOPE is needed" — not a guarantee of full convergence
+ * (drops and CAGGs are still out of scope).
  */
 
 /** Options for {@link diffSchemaState}. */
@@ -130,8 +127,8 @@ export interface DiffOptions {
    * source chunks retention has already dropped. That is too destructive to be automatic, and too
    * useful to omit, so it is a mode rather than a boolean:
    *
-   * - `'advise'` (**default**) — raise a blocking `not-expressible` advisory and emit NO step.
-   *   `check` still fails on the drift; nothing can converge it automatically.
+   * - `'advise'` (**default**) — raise the blocking `not-expressible` advisory 0.7.x shipped and emit
+   *   NO step. `check` still fails on the drift; nothing can converge it automatically.
    * - `'plan'` — emit a {@link RecreateContinuousAggregateOperation} step, so `check` and `mix`
    *   show exactly what convergence would take. It is still never applied: `pushSchema` holds it back
    *   and applies the rest of the plan, reporting what it skipped.
@@ -145,14 +142,11 @@ export interface DiffOptions {
   readonly continuousAggregateRecreate?: 'advise' | 'plan' | 'apply';
   /**
    * Opt-in to emitting DROP operations for objects present in `current` but absent from `desired`.
-   * Default `false` (policy removals are never emitted, so omitting a decorator option is not
-   * silently destructive; changing a declared policy's threshold still replaces it via an `alter*`
-   * step, which this flag does not gate). When `true`, the diff emits only the SAFE, reversible removals — `removeRetentionPolicy`
+   * Default `false` (drops are never emitted, so omitting a decorator option is not silently
+   * destructive). When `true`, the diff emits only the SAFE, reversible removals — `removeRetentionPolicy`
    * / `removeCompressionPolicy` (removing a background job deletes no data; `down` re-adds it). Truly
    * destructive drops (dropping a hypertable, disabling a columnstore) are still NOT emitted — they need
-   * an explicit destructive opt-in and an irreversible-op design (a follow-up beyond M4.2). A
-   * continuous-aggregate recreate (DROP + CREATE of the view) is NOT governed by this flag: it is
-   * the separate {@link DiffOptions.continuousAggregateRecreate} opt-in.
+   * an explicit destructive opt-in and an irreversible-op design (a follow-up beyond M4.2).
    */
   readonly allowDrops?: boolean;
 }
@@ -193,9 +187,8 @@ export interface PlanAdvisory {
   readonly detail: string;
 }
 
-/** `true` when the plan has no steps. NOTE: this ignores {@link Plan.advisories} — `check` exits
- * non-zero on an empty plan that carries a `not-expressible` advisory — and it reflects only what
- * the diff compares, not full convergence. */
+/** `true` when the plan has no steps (no drift) — the gate behind the `check` verb. NOTE: this
+ * reflects only what the current diff detects (additive create-only in this slice), not full convergence. */
 export function isEmptyPlan(plan: Plan): boolean {
   return plan.steps.length === 0;
 }
@@ -340,6 +333,42 @@ function retentionAfter(h: HypertableState): IntervalOrInt | undefined {
   return h.retentionPolicy?.kind === 'retention' ? h.retentionPolicy.after : undefined;
 }
 
+/**
+ * The `schedule_interval` an alter/remove op must carry so it does not silently reset the job's
+ * cadence (#300). Those ops REMOVE and re-ADD the policy, which creates a fresh job at TimescaleDB's
+ * default schedule — discarding a cadence the user tuned with `alter_job`. The desired side's
+ * schedule is what `up` installs when it declares one, with the current one carried as
+ * `fromScheduleInterval` so `down` restores it; otherwise the current one is preserved. Integer
+ * schedules (integer-time hypertables) are not expressible by the builders, so they are left out.
+ */
+function carriedSchedule(
+  current: PolicyState | undefined,
+  desired: PolicyState | undefined,
+): { readonly scheduleInterval?: string; readonly fromScheduleInterval?: string } {
+  const pick = (p: PolicyState | undefined): string | undefined =>
+    typeof p?.scheduleInterval === 'string' ? p.scheduleInterval : undefined;
+  const now = pick(current);
+  const next = pick(desired) ?? now;
+  return {
+    ...(next !== undefined && { scheduleInterval: next }),
+    // Only when it differs: `down` must restore the schedule the job had, not the new one.
+    ...(now !== undefined && !intervalsIdentical(next, now) && { fromScheduleInterval: now }),
+  };
+}
+
+/**
+ * The threshold an alter should INSTALL. When current and desired are equal under PostgreSQL's `=`
+ * (`1 month` vs `30 days`), the diff judged the threshold unchanged — the alter exists only for the
+ * schedule — so keep the current TEXT: re-installing the desired spelling would silently move a
+ * calendar-month window to a 30-day one, which is a different set of chunks (#300).
+ */
+function unchangedThreshold(
+  current: IntervalOrInt | undefined,
+  desired: IntervalOrInt | undefined,
+): IntervalOrInt | undefined {
+  return intervalsEqual(current, desired) ? current : desired;
+}
+
 /** Assert a policy threshold is an emittable string interval. Integer-time thresholds and the
  * `created_before` variant (which yields an undefined `after`) can't be expressed by the alter/add
  * builders — throw rather than emit a wrong op or silently under-converge. */
@@ -371,9 +400,14 @@ function policyThresholdEqual(current: PolicyState, desired: PolicyState): boole
     // would be permanent false drift; ignoring it entirely would silently miss a deliberately
     // changed cadence the day the decorator surface can express it. Directional check, so argument
     // order matters here (current, desired).
+    //
+    // STRUCTURAL comparison, not PostgreSQL's `=`: `=` says `1 month` = `30 days` and `24:00:00` =
+    // `1 day`, but a job scheduled every calendar month (or every calendar day, across a DST change)
+    // does not run at the same times as one scheduled every 30×24 hours. Comparing with `=` made a
+    // declared schedule change produce an EMPTY plan (Codex review, #300).
     const scheduleEqual =
       desired.scheduleInterval === undefined ||
-      intervalsEqual(current.scheduleInterval, desired.scheduleInterval);
+      intervalsIdentical(current.scheduleInterval, desired.scheduleInterval);
     return (
       intervalsEqual(current.after, desired.after) &&
       intervalsEqual(current.createdBefore, desired.createdBefore) &&
@@ -567,10 +601,10 @@ export function diffSchemaState(
       continue;
     }
     // Existing table (possibly just renamed by the pre-pass). Time-dimension chunk interval change →
-    // set_chunk_time_interval, compared ONLY when desired declares `chunkInterval`. An omitted
-    // interval means "unmanaged — accept whatever the engine or a DBA chose", so it is never compared
-    // (comparing it against the engine default would revert a tuned interval and, on an integer-time
-    // hypertable, throw on an unrepresentable value).
+    // set_chunk_time_interval. Reconcile the engine default: when desired omits chunkInterval it means
+    // "the create-time default", which introspect() reads back as the concrete
+    // TIMESCALE_DEFAULTS.chunkInterval — so compare against that, not undefined, to avoid false drift on
+    // a bare hypertable (the S1 characterization contract).
     const currentTime = findDimension(c, 'time');
     const desiredTime = findDimension(d, 'time');
     // An INTEGER-time hypertable reads back a numeric chunk interval, which the decorator surface
@@ -666,7 +700,12 @@ export function diffSchemaState(
           kind: 'alterCompressionPolicy',
           table: d.table,
           from: stringThreshold(compressionAfter(c), d.table, 'current compression after'),
-          to: stringThreshold(compressionAfter(d), d.table, 'desired compression after'),
+          to: stringThreshold(
+            unchangedThreshold(compressionAfter(c), compressionAfter(d)),
+            d.table,
+            'desired compression after',
+          ),
+          ...carriedSchedule(c.compressionPolicy, d.compressionPolicy),
         });
       }
       // Columnstore segmentby/orderby config change → needs-recompress alter. Only facets the desired
@@ -739,7 +778,12 @@ export function diffSchemaState(
         kind: 'alterRetentionPolicy',
         table: d.table,
         from: stringThreshold(retentionAfter(c), d.table, 'current retention after'),
-        to: stringThreshold(retentionAfter(d), d.table, 'desired retention after'),
+        to: stringThreshold(
+          unchangedThreshold(retentionAfter(c), retentionAfter(d)),
+          d.table,
+          'desired retention after',
+        ),
+        ...carriedSchedule(c.retentionPolicy, d.retentionPolicy),
       });
     }
 
@@ -753,6 +797,7 @@ export function diffSchemaState(
           kind: 'removeRetentionPolicy',
           table: d.table,
           restoreAfter: stringThreshold(retentionAfter(c), d.table, 'current retention after'),
+          ...carriedSchedule(c.retentionPolicy, undefined),
         });
       }
       // Removing the POLICY is independently safe and reversible, so emit it whenever current has
@@ -768,12 +813,13 @@ export function diffSchemaState(
           kind: 'removeCompressionPolicy',
           table: d.table,
           restoreAfter: stringThreshold(compressionAfter(c), d.table, 'current compression after'),
+          ...carriedSchedule(c.compressionPolicy, undefined),
         });
       }
     }
   }
 
-  // ── Continuous aggregates — additive, plus the structural compare / opt-in recreate ───────────
+  // ── Continuous aggregates — ADDITIVE ONLY ──────────────────────────────────────────────────
   const advisories = diffContinuousAggregates(
     current,
     desired,
@@ -788,16 +834,9 @@ export function diffSchemaState(
 }
 
 /**
- * The CAGG pass: create a desired CAGG the database lacks, attach a declared refresh policy the
- * database lacks, and compare an existing CAGG's definition STRUCTURALLY (parsed facets, via
- * {@link extractCaggFacets}). A difference is a blocking `not-expressible` advisory by default; with
- * `recreate` `'plan'`/`'apply'` it is a `refuse-by-default` recreate step instead (unless a
- * hierarchical aggregate depends on it — then still the advisory). A definition the parser cannot
- * read is a `not-compared` advisory. Appends its operations to `operations` (after every hypertable
+ * The CAGG pass: create a desired CAGG the database lacks, and attach a declared refresh policy the
+ * database lacks. **Nothing else.** Appends its operations to `operations` (after every hypertable
  * op, since a CAGG reads from one) and returns any advisories.
- *
- * The notes below describe what is still deliberately NOT done, and the history of why structure is
- * parsed rather than compared as text.
  *
  * Deliberately NOT done, and why:
  *
@@ -806,13 +845,14 @@ export function diffSchemaState(
  *   retention has already dropped — that is the whole point of a rollup. `allowDrops` is documented
  *   as covering only reversible policy removals; a CAGG drop is neither reversible nor a policy.
  *
- * - **Never recreate by default, and never compare the definition as TEXT.** `introspect()` reports `view_definition`, which
+ * - **Never recreate, and never compare structure.** `introspect()` reports `view_definition`, which
  *   is a parse-tree DEPARSE, not the text that created the view: `INTERVAL '1 hour'` comes back as
  *   `'01:00:00'::interval`, identifiers lose their quoting and schema qualifier, `GROUP BY` gains
  *   parentheses. An unchanged CAGG therefore does not textually match the definition we would emit,
  *   so a text diff would report PERMANENT false drift on every CAGG and `push --apply` would
- *   recreate — destroying materialized data — on a schema that never changed. Hence the structural
- *   facet comparison above; a recreate is only ever emitted on the explicit opt-in.
+ *   recreate — destroying materialized data — on a schema that never changed. Presence is the only
+ *   honest comparison until the IR carries parsed facets (bucket width, group keys, aggregates).
+ *   Each existing CAGG gets a `not-compared` advisory so this is visible rather than implied.
  *
  * - **A CHANGED refresh threshold is reported, not emitted.** Converging it needs a remove-then-add
  *   `alterContinuousAggregatePolicy` operation that does not exist yet. Emitting nothing AND saying
@@ -952,8 +992,7 @@ function diffContinuousAggregates(
             `its definition differs from the declaration — ${delta}. It CANNOT be recreated ` +
             `automatically because ${dependents.length} hierarchical aggregate(s) depend on it ` +
             `(${dependents.join(', ')}): PostgreSQL refuses a non-CASCADE DROP of a view they read, ` +
-            'and CASCADE would destroy them too. Recreate the hierarchy by hand: drop the dependent ' +
-            'aggregates first, recreate this one, then recreate the dependents on top of it.',
+            'and CASCADE would destroy them too. Recreate the hierarchy by hand, child-first.',
         });
         continue;
       }
@@ -1098,7 +1137,8 @@ function refreshPolicyEqual(current: RefreshPolicy, desired: RefreshPolicy): boo
   if (!intervalsEqual(current.endOffset, desired.endOffset)) return false;
   if (
     desired.scheduleInterval !== undefined &&
-    !intervalsEqual(current.scheduleInterval, desired.scheduleInterval)
+    // Structural, for the same reason as the hypertable policy comparison above.
+    !intervalsIdentical(current.scheduleInterval, desired.scheduleInterval)
   ) {
     return false;
   }
