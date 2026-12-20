@@ -4,7 +4,7 @@
  * reading the workflow, building the throwaway checkouts, and running the steps.
  */
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
-import { basename, delimiter, dirname, join, resolve, sep } from 'node:path';
+import { delimiter, isAbsolute, join, resolve, sep } from 'node:path';
 
 /** `${{ matrix.x }}` — the only expression this script can evaluate. */
 const MATRIX_EXPR = /\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}/g;
@@ -228,8 +228,8 @@ export function findUncoverable(wf, currentMajor = '22') {
         for (const input of Object.keys(isMapping(st.with) ? st.with : {})) {
           if (!allowed.includes(input)) problems.push(`${name}: ${action} with "${input}:"`);
         }
-        // The checkout is reproduced as a single parentless commit — what the default shallow
-        // `fetch-depth: 1` gives. Any other depth means history a step may rely on (or must not).
+        // The checkout is reproduced as a depth-1 shallow clone — what the default `fetch-depth: 1`
+        // gives. Any other depth means history a step may rely on (or must not).
         const depth = isMapping(st.with) ? st.with['fetch-depth'] : undefined;
         if (action === 'actions/checkout' && depth !== undefined && String(depth) !== '1') {
           problems.push(
@@ -376,22 +376,23 @@ export const STEP_ENV_DROP =
 
 /** True if `p` is `root` or inside it (both absolute). */
 /**
- * `p` with every symlink resolved, so a path can be compared with a canonical root. A path that does
- * not exist (yet) is resolved through its nearest existing ancestor.
+ * `p` with every symlink resolved, so a path can be compared with a canonical root. The ORIGINAL
+ * string goes to the filesystem: `link/..` is the parent of the link's TARGET, which a lexical
+ * `resolve()` first would get wrong. A path that does not exist (yet) is resolved through its
+ * longest existing prefix, the missing tail appended.
  */
 export function canonicalPath(p) {
-  let head = resolve(p);
-  const rest = [];
-  for (;;) {
+  const abs = isAbsolute(p) ? p : `${process.cwd()}${sep}${p}`;
+  const parts = abs.split(sep);
+  for (let n = parts.length; n > 1; n--) {
     try {
-      return join(realpathSync(head), ...rest);
+      const head = realpathSync.native(parts.slice(0, n).join(sep) || sep);
+      return join(head, ...parts.slice(n));
     } catch {
-      const parent = dirname(head);
-      if (parent === head) return resolve(p);
-      rest.unshift(basename(head));
-      head = parent;
+      // that prefix does not exist; try a shorter one
     }
   }
+  return resolve(abs);
 }
 
 export const isWithin = (p, root) =>

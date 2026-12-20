@@ -53,9 +53,9 @@ and released in lockstep.
   in its own fresh clone of it, so the integration job's `pnpm add -D typeorm@<matrix>` no longer
   rewrites both `package.json` files and `pnpm-lock.yaml`, and nothing in your repository — index,
   refs, stash, config, hooks, worktrees, object store — is written by a step (ci-local's own Node
-  process still honours `NODE_V8_COVERAGE`, so keep that outside the checkout). Each clone is a single
-  parentless commit, as the default shallow `actions/checkout` gives, and any other `fetch-depth` is
-  refused. A mid-job Node switch runs on a
+  process still honours `NODE_V8_COVERAGE`, so keep that outside the checkout). Each clone is a genuine
+  depth-1 shallow clone, as the default `actions/checkout` gives (`HEAD^` unreachable,
+  `--is-shallow-repository` true), and any other `fetch-depth` is refused. A mid-job Node switch runs on a
   local Node of that major (nvm or `CI_LOCAL_NODE_<major>`); the container fallback, which could not
   reach Docker or carry the runner's tools, is gone, and a cell without its Node is reported with
   the command to fix it. Matrices follow GitHub's `exclude` / `include` semantics; workflow and job

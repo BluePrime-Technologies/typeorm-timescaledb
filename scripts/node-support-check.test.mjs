@@ -67,4 +67,40 @@ describe('node-support-check interruption', () => {
       expect(readdirSync(scratch).filter((f) => f.startsWith('tsdb-nodesupport-'))).toEqual([]);
     }, 20_000);
   }
+  it('waits for a signal-resistant grandchild with redirected stdio before cleaning up', async () => {
+    // The direct child exits on SIGTERM at once (so its 'close' fires immediately); the grandchild
+    // ignores SIGTERM and holds no stdio of ours — only reaping the GROUP can stop it.
+    const bin = tmp('nsc-bin-');
+    const pids = tmp('nsc-pid-');
+    const gpidFile = join(pids, 'gpid');
+    const writes = join(pids, 'writes');
+    writeFileSync(
+      join(bin, 'pnpm'),
+      `#!/bin/sh
+sh -c 'trap "" TERM INT; echo $$ > "${gpidFile}"; while :; do touch "${writes}"; sleep 0.2; done' >/dev/null 2>&1 </dev/null &
+while :; do sleep 1; done
+`,
+    );
+    chmodSync(join(bin, 'pnpm'), 0o755);
+    const scratch = tmp('nsc-tmp-');
+    const child = spawn(process.execPath, [SCRIPT], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: scratch },
+      stdio: 'ignore',
+    });
+    const closed = new Promise((done) => child.on('close', (code) => done(code)));
+    while (!existsSync(gpidFile) || readFileSync(gpidFile, 'utf8').trim() === '') {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const grandchild = Number(readFileSync(gpidFile, 'utf8'));
+    child.kill('SIGTERM');
+    expect(await closed).toBe(130);
+    // Gone BEFORE the script exited — no polling grace here beyond the kernel reaping the orphan.
+    let still = alive(grandchild);
+    for (let i = 0; i < 10 && still; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      still = alive(grandchild);
+    }
+    expect(still).toBe(false);
+    expect(readdirSync(scratch).filter((f) => f.startsWith('tsdb-nodesupport-'))).toEqual([]);
+  }, 30_000);
 });

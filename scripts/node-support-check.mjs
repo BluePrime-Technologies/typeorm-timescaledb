@@ -23,34 +23,70 @@ import { readFileSync } from 'node:fs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
-/** The running subprocess, so a signal can be forwarded to its whole process group. */
-let current;
+/**
+ * The running subprocess's PROCESS GROUP. Kept apart from the child object on purpose: the direct
+ * child exiting does not mean its descendants did (npm's scripts, a postinstall that ignores
+ * SIGTERM), so the group — not the child — is what must be gone before anything is removed.
+ */
+let currentGroup;
 let interrupted = false;
+const groupAlive = (pgid) => {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+/** Wait up to the grace period for the group to exit, then SIGKILL what is left and wait for it. */
+async function reapGroup(pgid, graceMs = 5000) {
+  const deadline = Date.now() + graceMs;
+  while (groupAlive(pgid) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  if (groupAlive(pgid)) {
+    try {
+      process.kill(-pgid, 'SIGKILL');
+    } catch {
+      // gone between the check and the kill
+    }
+    while (groupAlive(pgid)) await new Promise((r) => setTimeout(r, 20));
+  }
+}
 /**
  * Run a command ASYNCHRONOUSLY. A synchronous child (execFileSync) blocks the event loop, so a
  * SIGINT/SIGTERM handler cannot run until the child is done — `npm install` would keep going and
- * the script would then carry on and exit 0. Resolves with { code, stdout, stderr }.
+ * the script would then carry on and exit 0. Resolves with { code, stdout, stderr } once the child
+ * AND every descendant left in its group are gone.
  */
 function spawnCollect(cmd, args, opts = {}) {
   return new Promise((done, fail) => {
     const child = spawn(cmd, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
-      detached: true, // its own process group: npm's own children are reached by the forward
+      detached: true, // its own process group, so a signal reaches npm's descendants too
       ...opts,
     });
-    current = child;
+    currentGroup = child.pid;
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8').on('data', (d) => (stdout += d));
     child.stderr.setEncoding('utf8').on('data', (d) => (stderr += d));
     child.on('error', (err) => {
-      current = undefined;
+      currentGroup = undefined;
       fail(err);
     });
-    child.on('close', (code, signal) => {
-      current = undefined;
-      // Interrupted: never let the caller treat a killed child as a result and carry on.
-      if (interrupted) process.exit(130);
+    child.on('close', async (code, signal) => {
+      // Interrupted: the signal handler owns the exit, after the whole group is gone. Never let
+      // the caller treat a killed child as a result and carry on.
+      if (interrupted) return;
+      // A descendant left running (e.g. backgrounded) must not outlive its step.
+      if (child.pid && groupAlive(child.pid)) {
+        try {
+          process.kill(-child.pid, 'SIGTERM');
+        } catch {
+          // gone
+        }
+        await reapGroup(child.pid);
+      }
+      currentGroup = undefined;
       done({ code: code ?? (signal ? 128 : 1), stdout, stderr });
     });
   });
@@ -103,25 +139,25 @@ const workDir = mkdtempSync(join(tmpdir(), 'tsdb-nodesupport-'));
 process.on('exit', () => {
   if (process.env.KEEP_NODE_SUPPORT_TMP !== '1') rmSync(workDir, { recursive: true, force: true });
 });
+let stopping;
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     interrupted = true;
-    if (!current?.pid) process.exit(130);
-    // Forward to the child's whole group; its 'close' then exits 130 (and 'exit' cleans up).
-    // A child that ignores the signal is killed outright after a grace period.
-    try {
-      process.kill(-current.pid, sig);
-    } catch {
-      process.exit(130);
-    }
-    setTimeout(() => {
-      try {
-        if (current?.pid) process.kill(-current.pid, 'SIGKILL');
-      } catch {
-        // already gone
+    // Forward to the subprocess's whole group, wait until every member is gone (SIGKILL after the
+    // grace period), and only then exit 130 — so the 'exit' clean-up never removes a directory a
+    // signal-resistant descendant is still writing into.
+    stopping ??= (async () => {
+      const pgid = currentGroup;
+      if (pgid) {
+        try {
+          process.kill(-pgid, sig);
+        } catch {
+          // already gone
+        }
+        await reapGroup(pgid);
       }
       process.exit(130);
-    }, 5000).unref();
+    })();
   });
 }
 const packDir = join(workDir, 'pack');

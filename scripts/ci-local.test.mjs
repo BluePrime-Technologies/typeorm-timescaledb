@@ -468,6 +468,23 @@ describe('canonicalPath', () => {
 });
 
 describe('stepBaseEnv', () => {
+  it('resolves `link/..` against the link TARGET, as the filesystem does', () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'ci-local-dotdot-')));
+    const repo = join(base, 'repo');
+    mkdirSync(join(repo, 'scripts'), { recursive: true });
+    mkdirSync(join(repo, 'node_modules/.bin'), { recursive: true });
+    mkdirSync(join(base, 'tools'));
+    symlinkSync(join(repo, 'scripts'), join(base, 'tools/link'));
+    try {
+      const sneaky = `${base}/tools/link/../node_modules/.bin`;
+      expect(canonicalPath(sneaky)).toBe(join(repo, 'node_modules/.bin'));
+      const env = stepBaseEnv({ PATH: `${sneaky}:/usr/bin` }, { gitLocalVars: [], repoRoot: repo });
+      expect(env.PATH).toBe('/usr/bin');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it('drops a PATH entry that reaches the checkout through a symlink', () => {
     const real = realpathSync(mkdtempSync(join(tmpdir(), 'ci-local-symrepo-')));
     const link = `${real}-link`;
@@ -911,8 +928,26 @@ if git push origin pushed-by-cell 2>/dev/null; then exit 1; fi`,
     expect(runCli(fixture(oneJob('true')), ['--ful-matrix']).status).toBe(2);
   });
 
-  it('checks out a single commit with no history, as the default shallow checkout does', () => {
-    const dir = fixture(oneJob('if git rev-parse -q --verify HEAD^ >/dev/null; then exit 1; fi'));
+  it("keeps the checkout's binaries out of reach through a symlinked `..` PATH entry", () => {
+    const dir = fixture(oneJob('if command -v ci-local-sentinel; then exit 1; fi'));
+    mkdirSync(join(dir, 'node_modules/.bin'), { recursive: true });
+    writeFileSync(join(dir, 'node_modules/.bin/ci-local-sentinel'), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(dir, 'node_modules/.bin/ci-local-sentinel'), 0o755);
+    const tools = tmp('ci-local-tools-');
+    symlinkSync(join(dir, 'sub'), join(tools, 'link'));
+    const r = runCli(dir, [], {
+      PATH: `${tools}/link/../node_modules/.bin:${process.env.PATH}`,
+    });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+  });
+
+  it('checks out a genuine depth-1 shallow clone, as the default actions/checkout does', () => {
+    const dir = fixture(
+      oneJob(`if git rev-parse -q --verify HEAD^ >/dev/null; then exit 1; fi
+test "$(git rev-parse --is-shallow-repository)" = true
+test "$(git rev-list --count HEAD)" = 1
+grep -q clean tracked.txt`),
+    );
     gitIn(dir, 'commit', '-q', '--allow-empty', '-m', 'second');
     const r = runCli(dir);
     expect(r.status, r.stdout + r.stderr).toBe(0);

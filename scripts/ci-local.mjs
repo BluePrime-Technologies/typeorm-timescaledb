@@ -24,7 +24,7 @@
  * ISOLATION. The working tree is snapshotted once — tracked edits and untracked, non-ignored files
  * included, as git would commit them now — into a SEPARATE temporary repository (it borrows your
  * objects read-only through `alternates`; nothing is written to your repository). Each job and
- * matrix cell then runs in its own fresh clone of that snapshot, with its own refs, index, stash,
+ * matrix cell then runs in its own fresh depth-1 (shallow, as actions/checkout's default) clone of that snapshot, with its own refs, index, stash,
  * config and (no) hooks. Steps such as the integration job's `pnpm add -D typeorm@<matrix>` rewrite
  * package.json and pnpm-lock.yaml in that clone, as CI does in its fresh checkout; your checkout,
  * index, refs, stash, worktrees and node_modules are never touched, and one cell cannot leak into
@@ -281,6 +281,12 @@ function snapshotWorkingTree() {
       'the checkout has skip-worktree (sparse) entries; ci-local needs a full checkout',
     );
   }
+  const headProbe = spawnSync('git', ['rev-parse', '--verify', '-q', 'HEAD'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    env: baseEnv,
+  });
+  const head = headProbe.status === 0 ? headProbe.stdout.trim() : undefined; // none before the first commit
   // The developer's INDEX, read (never written): it says which paths are tracked — including a
   // file force-added past .gitignore, which a HEAD-based index would treat as ignored and drop.
   const staged = git(['ls-files', '--stage', '-z'], { cwd: repoRoot });
@@ -321,8 +327,9 @@ function snapshotWorkingTree() {
       'commit-tree',
       '--no-gpg-sign',
       tree,
-      // No parent: actions/checkout's default `fetch-depth: 1` gives the job a single commit with
-      // no reachable history, so `git rev-parse HEAD^` must fail here as it does there.
+      // Parented on your HEAD, so the depth-1 clone each cell gets (createWorkspace) has a real
+      // shallow boundary, as actions/checkout's default `fetch-depth: 1` does.
+      ...(head ? ['-p', head] : []),
       '-m',
       'ci-local snapshot',
     ],
@@ -338,7 +345,10 @@ let workspaceCount = 0;
 function createWorkspace(snap) {
   const n = ++workspaceCount;
   const dir = join(runRoot, `ws-${n}`);
-  git(['clone', '--quiet', '--shared', '--template=', snap, dir], { isolated: true });
+  // A genuine shallow clone at depth 1 — what actions/checkout gives by default: `HEAD^` is
+  // unreachable and `git rev-parse --is-shallow-repository` says true. file:// forces the real
+  // transport (a plain path would hard-link and ignore --depth); only the snapshot's tree is copied.
+  git(['clone', '--quiet', '--depth=1', '--template=', `file://${snap}`, dir], { isolated: true });
   // In the clone's own config, so a step's `git commit` cannot reach a GLOBAL hooks directory.
   git(['config', 'core.hooksPath', '/dev/null'], { cwd: dir, isolated: true });
   // No way back to the shared snapshot: a step's `git push` must not reach the next cell.
