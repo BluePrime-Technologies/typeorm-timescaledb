@@ -195,6 +195,28 @@ describe.skipIf(!IMAGE)('generated down never removes what up did not create (#2
     }
   }, 180_000);
 
+  it('documented boundary: down finds by name, so a same-named replacement made after up is removed', async () => {
+    // Ownership is proven when up runs. If an operator later drops what the migration created and
+    // puts their own aggregate under the same name, reverting removes the replacement — the same
+    // name-based identity every TypeORM migration down uses. This pins that documented limit.
+    const ds = await freshDatabase();
+    try {
+      const first = await generate(ds, [ReadingHourly]);
+      await run(ds, first.up);
+      await ds.query('DROP MATERIALIZED VIEW reading_hourly');
+      await ds.query(
+        `CREATE MATERIALIZED VIEW reading_hourly WITH (timescaledb.continuous) AS
+           SELECT time_bucket('2 hours', time) AS bucket, count(*) AS n FROM readings
+           GROUP BY 1 WITH NO DATA`,
+      );
+      expect(await views(ds)).toEqual(['reading_hourly']);
+      await run(ds, first.down);
+      expect(await views(ds)).toEqual([]);
+    } finally {
+      await ds.destroy();
+    }
+  }, 180_000);
+
   /** Run `statements` as ONE transaction, the way TypeORM and the `.sql` artifact run a migration. */
   const runAtomically = async (ds: DataSource, statements: readonly string[]): Promise<void> => {
     const qr = ds.createQueryRunner();

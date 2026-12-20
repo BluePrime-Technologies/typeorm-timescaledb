@@ -511,6 +511,8 @@ ${intent}
 -- rather than leaving a half-applied schema.
 --
 -- This artifact contains the ${side.toUpperCase()} direction ONLY, and is safe to run end to end.
+-- Run it with psql -v ON_ERROR_STOP=1 -f <file>: without it psql reports success even when
+-- a statement failed and the transaction rolled back.
 -- Render the ${counterpart} separately: renderComposedMigrationSql(m, { section: '${counterpart}' }).
 
 ${note}${sqlSection(statements)}

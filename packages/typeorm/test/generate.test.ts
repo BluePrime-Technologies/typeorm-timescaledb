@@ -296,8 +296,47 @@ describe('planToMigration — diff Plan → GeneratedMigration bridge', () => {
     expect(header).toContain('already exists, so down cannot');
     expect(header).toContain('prove this migration created one: it removes none of them');
     expect(renderTimescaleMigration(planToMigration(samplePlan(), { timestamp: TS }))).toContain(
-      'so down removes exactly those',
+      'and down removes those, by name',
     );
+  });
+
+  it("'unproven' makes an explicitly strict input step idempotent, as its contract promises", () => {
+    const plan = samplePlan();
+    const strict: Plan = {
+      steps: plan.steps.map((s) =>
+        s.operation.kind === 'addRetentionPolicy'
+          ? { ...s, operation: { ...s.operation, ifNotExists: false } }
+          : s,
+      ),
+    };
+    const gen = planToMigration(strict, { timestamp: TS, ownership: 'unproven' });
+    expect(gen.up.join('\n')).toContain('if_not_exists => TRUE');
+    expect(gen.up.join('\n')).not.toContain('if_not_exists => FALSE');
+  });
+
+  it('the asserted header distinguishes new objects from alterations whose inverse declines', () => {
+    const alter = diffSchemaState(
+      ir({
+        table: 'public.metric',
+        dimensions: [{ column: 'ts', kind: 'time', chunkInterval: '1 day' }],
+        retentionPolicy: { kind: 'retention', after: '30 days' },
+      }),
+      ir({
+        table: 'public.metric',
+        dimensions: [{ column: 'ts', kind: 'time', chunkInterval: '1 day' }],
+        retentionPolicy: { kind: 'retention', after: '365 days' },
+      }),
+    );
+    const gen = planToMigration(alter, { timestamp: TS });
+    // Widening retention: restoring 30 days on rollback could delete data, so the inverse declines.
+    expect(gen.down.join('\n')).toContain('RAISE NOTICE');
+    expect(gen.down.join('\n')).not.toMatch(/add_retention_policy/);
+    for (const rendered of [renderTimescaleMigration(gen), renderTimescaleMigrationSql(gen)]) {
+      expect(rendered).toContain('A step that alters or recreates an');
+      expect(rendered).toContain('declines (raising a NOTICE) where');
+      expect(rendered).not.toContain('exactly those');
+      expect(rendered).not.toMatch(/never destructive/);
+    }
   });
 
   it('maps a plan to a GeneratedMigration with the resolved name/timestamp and reversible up/down', () => {
@@ -708,6 +747,49 @@ describe('generateTimescaleMigration — rollback ownership (#298)', () => {
       },
     });
     expect(elsewhere.up).toHaveLength(1);
+  });
+
+  it('rejects a null or malformed existing snapshot instead of claiming ownership of everything', () => {
+    for (const bad of [null, {}, { hypertables: [] }, { continuousAggregates: [] }, 'x']) {
+      expect(() =>
+        generateTimescaleMigration(tradesDs(), {
+          timestamp: TS,
+          existing: bad as unknown as SchemaStateIR,
+        }),
+      ).toThrow(/existing must be the SchemaStateIR introspect\(\) returns/);
+    }
+  });
+
+  it('refuses to attach policies to an existing hypertable partitioned on another column', () => {
+    const generate = () =>
+      generateTimescaleMigration(tradesDs(), {
+        timestamp: TS,
+        existing: {
+          hypertables: [
+            { table: 'public.trades', dimensions: [{ column: 'created_at', kind: 'time' }] },
+          ],
+          continuousAggregates: [],
+        },
+      });
+    expect(generate).toThrow(TimescaleError);
+    expect(generate).toThrow(/partitioned on "created_at".*declares time column "time"/);
+  });
+
+  it('down finds what up created by name: a same-named replacement made after up is removed too', () => {
+    // Pins the documented boundary of the ownership guarantee: it is proven when up runs, and down
+    // (like every TypeORM migration down) identifies objects by name, not by catalog identity.
+    const gen = generateTimescaleMigration(reading(), {
+      existing: NOTHING_YET,
+      timestamp: TS,
+      continuousAggregates: [ReadingHourlyRefreshed],
+    });
+    const drop = gen.down.find((s) => s.startsWith('DROP MATERIALIZED VIEW'));
+    expect(drop).toMatch(
+      /^DROP MATERIALIZED VIEW IF EXISTS "public"\."reading_hourly_refreshed";$/,
+    );
+    const header = renderTimescaleMigration(gen);
+    expect(header).toContain('by name: revert');
+    expect(header).toContain('only against the schema this migration left');
   });
 });
 

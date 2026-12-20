@@ -83,6 +83,16 @@ and released in lockstep.
 - **`generate` adds a declared space dimension to an existing hypertable** instead of skipping the
   table, and on a hypertable whose columnstore is already enabled adds only the missing policy,
   without re-asserting (and overwriting) its `segmentby`/`orderby` (#298).
+- **`generate` refuses an existing hypertable partitioned on another time column** than the entity
+  declares, instead of attaching retention or columnstore policies that would act on the wrong
+  timestamp; and `existing: null` (or any non-`SchemaStateIR` value) is rejected rather than read as
+  an empty database that the migration then claims to own (#298).
+- **`planToMigration(plan, { ownership: 'unproven' })` keeps every policy statement idempotent**,
+  even when an input step sets `ifNotExists: false` (#298).
+- **Generated headers state the rollback guarantee precisely**: `down` removes what `up` created by
+  name (so revert against the schema the migration left), an alteration's inverse may decline with a
+  `NOTICE`, and dropping an aggregate discards its materialized rows. The composed `.sql` header now
+  also carries the `psql -v ON_ERROR_STOP=1` guidance (#298).
 - **A composed migration name that ends in 13 digits keeps them.** Any 13-digit tail was stripped as
   if it were the timestamp; now only the migration's own timestamp is (#298).
 - **A collision-suffixed auto index (`readings_time_idx1`) is protected, and the user's index that

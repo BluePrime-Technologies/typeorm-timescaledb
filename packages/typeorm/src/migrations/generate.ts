@@ -69,7 +69,13 @@ export interface GenerateMigrationOptions {
    * directions, and each policy or aggregate `up` does create is created only after asserting it is
    * absent — so if one appears between generating and applying (another environment, a concurrent
    * deploy, an unrelated view of the same name), `up` fails instead of skipping it, and `down`
-   * never removes something this migration did not create.
+   * never removes something that already existed when `up` ran. `down` identifies those objects by
+   * name, so an object replaced under the same name after `up` ran is removed too.
+   *
+   * A hypertable already in the database must be partitioned on the declared time column;
+   * otherwise generation is refused, since its policies would act on the wrong timestamp.
+   * `null` or a value without `hypertables` and `continuousAggregates` arrays is rejected
+   * (`INVALID_ARGUMENT`) rather than treated as an empty database.
    *
    * Without it (`ownership: 'unproven'`), every `up` statement is idempotent (`IF NOT EXISTS` /
    * `if_not_exists`) and skips what exists, so an unconditional `down` would drop an aggregate or
@@ -126,8 +132,7 @@ export function resolveMigrationName(
  *   3. `add_retention_policy` if `retention` is set,
  * then each declared continuous aggregate and its refresh policy.
  *
- * **The `down` contract.** `down` undoes, in reverse order, only what `up` provably created, and is
- * never destructive:
+ * **The `down` contract.** `down` undoes, in reverse order, only what `up` provably created:
  *   - hypertable and columnstore conversions are never reverted (that would drop or decompress
  *     data) — `down` emits a `RAISE NOTICE` instead;
  *   - with {@link GenerateMigrationOptions.existing}, objects already in the database are omitted
@@ -137,6 +142,15 @@ export function resolveMigrationName(
  *   - without it, `up` is idempotent and may skip an object that already exists, so `down` cannot
  *     prove ownership and declines (a `RAISE NOTICE`) to remove any policy or drop any continuous
  *     aggregate.
+ *
+ * `down` is **destructive** where it drops a continuous aggregate `up` created: the materialized
+ * rows go with it, including any whose source chunks a retention policy has since dropped (those
+ * cannot be recomputed).
+ *
+ * Ownership is proven at `up` time and identified by **name** at `down` time, like every TypeORM
+ * migration's `down` (TypeORM's own `DROP TABLE` works the same way). If, between applying and
+ * reverting, someone drops an object this migration created and puts a different one under the same
+ * name, reverting removes the replacement. Revert only against the schema the migration left.
  *
  * Entities are processed in a deterministic order (by table name) so regenerating
  * an unchanged schema yields identical SQL. This is migration-driven: the output is
@@ -176,6 +190,21 @@ export function generateTimescaleMigration(
   const down: string[] = [];
 
   const existing = options.existing;
+  // A nullable introspection result (`existing: null`) must not become "an empty database" — that
+  // would claim ownership of everything without having looked (#298).
+  if (
+    existing !== undefined &&
+    (existing === null ||
+      typeof existing !== 'object' ||
+      !Array.isArray((existing as Partial<SchemaStateIR>).hypertables) ||
+      !Array.isArray((existing as Partial<SchemaStateIR>).continuousAggregates))
+  ) {
+    throw new TimescaleError(
+      TimescaleErrorCode.INVALID_ARGUMENT,
+      'existing must be the SchemaStateIR introspect() returns ({ hypertables, continuousAggregates }), ' +
+        `or omitted for an ownership-unproven migration; got: ${existing === null ? 'null' : typeof existing}`,
+    );
+  }
   const existingTables = new Map(existing?.hypertables.map((h) => [h.table, h]));
   const existingViews = new Map(existing?.continuousAggregates.map((c) => [c.viewName, c]));
   /**
@@ -217,6 +246,22 @@ export function generateTimescaleMigration(
     const catalogKey = `${em.schema ?? 'public'}.${em.tableName}`;
     const current = existingTables.get(catalogKey);
     const space = meta.options.spacePartition;
+    // An existing hypertable partitioned on another column is not this declaration: attaching the
+    // declared retention/columnstore policy to it would expire or compress chunks by the wrong time.
+    const liveTime = current?.dimensions.find((d) => d.kind === 'time');
+    if (liveTime !== undefined && liveTime.column !== toDb(timeColumn)) {
+      throw new TimescaleError(
+        TimescaleErrorCode.INVALID_ARGUMENT,
+        `${catalogKey} is already a hypertable partitioned on "${liveTime.column}", but ` +
+          `@Hypertable declares time column "${toDb(timeColumn)}". Policies would act on the wrong ` +
+          'timestamp; migrate the table to the declared partitioning in a migration of its own first.',
+        {
+          table: catalogKey,
+          liveTimeColumn: liveTime.column,
+          declaredTimeColumn: toDb(timeColumn),
+        },
+      );
+    }
     // Catch a plain TypeORM @PrimaryColumn key that omits a partitioning column at codegen time,
     // not at migration-run time with a raw Postgres error (partitioning columns are property names).
     assertTypeOrmPrimaryKeyIncludesPartitioning(em, [timeColumn, ...(space ? [space.column] : [])]);
@@ -447,7 +492,9 @@ function ownedObject(op: Operation): { what: string; ident: string } | null {
  * Turn a diff {@link Plan} (from `diffSchemaState`) into a {@link GeneratedMigration} — the bridge
  * that makes the M4.2 diff engine's output committable (today a `Plan` is only previewable via the
  * `check` verb). Compiles through the core `compileOperations` choke point (as `compilePlan` does): `up` in step order, `down`
- * each step's own reversible inverse with the step sequence reversed (never destructive).
+ * each step's own inverse with the step sequence reversed. An inverse may decline (a `RAISE NOTICE`)
+ * where restoring the old state could lose data; dropping an aggregate the plan created discards its
+ * materialized rows.
  *
  * Unlike {@link generateTimescaleMigration} (which derives a desired-state migration from decorators),
  * this consumes a ready plan verbatim and does not touch a DataSource — the caller owns diffing.
@@ -492,7 +539,11 @@ export function planToMigration(
         ? step
         : { ...step, operation: { ...step.operation, ifNotExists: false } as Operation };
     }
-    return step;
+    // 'unproven' promises idempotent policy statements: an explicit `ifNotExists: false` on the
+    // input would make a replay against a database that has the object fail, contradicting that.
+    return step.operation.kind === 'createContinuousAggregateRaw'
+      ? step
+      : { ...step, operation: { ...step.operation, ifNotExists: true } as Operation };
   });
   const statements = compileOperations(steps.map((s) => s.operation)).map((st, i) => {
     const owned = ownedObject(steps[i]!.operation);
@@ -524,10 +575,12 @@ function downContract(migration: GeneratedMigration): readonly string[] {
       ]
     : [
         ...conversions,
-        'up creates each policy and continuous aggregate only after asserting it is absent',
-        '(it fails rather than skips one that exists), so down removes exactly those. Dropping',
-        'a continuous aggregate discards its materialized rows, including any whose source',
-        'chunks a retention policy has since dropped.',
+        'up creates each new policy and continuous aggregate only after asserting it is absent',
+        '(it fails rather than skips one that exists), and down removes those, by name: revert',
+        'only against the schema this migration left. A step that alters or recreates an',
+        'existing object is undone by its own inverse, which declines (raising a NOTICE) where',
+        'restoring the old state could lose data. Dropping a continuous aggregate discards its',
+        'materialized rows, including any whose source chunks a retention policy has since dropped.',
       ];
 }
 
