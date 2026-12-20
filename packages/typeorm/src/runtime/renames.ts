@@ -1,6 +1,7 @@
 import type { DataSource } from 'typeorm';
 import { TimescaleError, TimescaleErrorCode } from '@blueprime/timescaledb-core';
 import { getTimescaleMetadata, hasTimescaleMetadata } from '../decorators/index.js';
+import { defaultSchemaOf } from './default-schema.js';
 
 type Ctor = abstract new (...args: never[]) => unknown;
 
@@ -41,7 +42,7 @@ export function collectRenames(dataSource: DataSource): ReadonlyMap<string, stri
     const renamedFrom = meta?.options.renamedFrom;
     if (renamedFrom === undefined) continue;
 
-    const schema = em.schema ?? 'public';
+    const schema = em.schema ?? defaultSchemaOf(dataSource);
     const newTable = `${schema}.${em.tableName}`;
     const oldTable = renamedFrom.includes('.') ? renamedFrom : `${schema}.${renamedFrom}`;
 

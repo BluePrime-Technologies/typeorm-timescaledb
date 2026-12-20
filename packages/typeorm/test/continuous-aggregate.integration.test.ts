@@ -14,6 +14,7 @@ import {
   addContinuousAggregatePolicySQL,
   createTimescaleMigration,
   generateTimescaleMigration,
+  introspect,
   assertSchema,
   ContinuousAggregate,
   BucketColumn,
@@ -249,12 +250,12 @@ describe.skipIf(!IMAGE)('M2.5a continuous aggregates', () => {
     const gen = generateTimescaleMigration(ds, {
       timestamp: 1700000000001,
       continuousAggregates: [ReadingHourlyCagg],
+      existing: await introspect(ds), // so down knows the aggregate is its own (#298)
     });
     const caggUp = gen.up.filter((s) => s.includes('reading_hourly_cagg'));
     expect(caggUp).toHaveLength(1);
-    expect(caggUp[0]).toContain(
-      'CREATE MATERIALIZED VIEW IF NOT EXISTS "public"."reading_hourly_cagg"',
-    );
+    // Generated against the live schema, so up asserts the view is absent (#298).
+    expect(caggUp[0]).toContain('CREATE MATERIALIZED VIEW "public"."reading_hourly_cagg" ');
     expect(gen.down).toContain('DROP MATERIALIZED VIEW IF EXISTS "public"."reading_hourly_cagg";');
 
     // Run the generated CAGG DDL inside a transaction (the migration model).
@@ -290,6 +291,7 @@ describe.skipIf(!IMAGE)('M2.5a continuous aggregates', () => {
     const gen = generateTimescaleMigration(ds, {
       timestamp: 1700000000002,
       continuousAggregates: [ReadingHourlyRefreshedCagg],
+      existing: await introspect(ds),
     });
     // The CAGG-scoped up = CREATE MATERIALIZED VIEW + add_continuous_aggregate_policy.
     const up = gen.up.filter((s) => s.includes(view));

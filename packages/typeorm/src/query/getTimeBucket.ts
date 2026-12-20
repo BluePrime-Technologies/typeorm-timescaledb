@@ -111,18 +111,23 @@ export function getTimeBucket<T extends ObjectLiteral>(
   const resolve = (property: string): string =>
     repo.metadata.findColumnWithPropertyName(property)?.databaseName ?? property;
 
-  const timeColumn = options.timeColumn ? resolve(options.timeColumn) : defaultTimeColumn;
+  // The default is the entity's @TimeColumn PROPERTY name, exactly like an explicit
+  // `options.timeColumn`, so both go through the same property→column mapping. Passing the default
+  // through unresolved emitted the property name as SQL: wrong (or missing) column under
+  // `@Column({ name })` or any naming strategy (#299). The toolkit helpers already did this.
+  const timeProperty = options.timeColumn ?? defaultTimeColumn;
+  const timeColumn = resolve(timeProperty);
 
   // `origin` and the gapfill bounds are emitted as `TIMESTAMPTZ` literals. On a `timestamp without
   // time zone` partition column PostgreSQL then coerces the COLUMN to timestamptz to match, silently
   // reinterpreting every naive value in the session's TimeZone — bucket boundaries shift by the UTC
   // offset and the result type changes. Refuse rather than return quietly-wrong buckets. Only a
   // POSITIVELY naive type is rejected; an unknown/inferred type is left alone.
+  //
+  // Runs for the DEFAULT time column too — it previously ran only when `options.timeColumn` was
+  // passed, so the common call (no explicit column) was never protected (#299).
   if (options.origin !== undefined || options.gapfill !== undefined) {
-    const prop = options.timeColumn;
-    const declared =
-      prop !== undefined ? repo.metadata.findColumnWithPropertyName(prop)?.type : undefined;
-    const typeName = typeof declared === 'string' ? declared.toLowerCase() : undefined;
+    const typeName = timeColumnTypeName(repo, timeProperty);
     if (
       typeName === 'timestamp' ||
       typeName === 'timestamp without time zone' ||
@@ -287,4 +292,36 @@ export function getTimeBucket<T extends ObjectLiteral>(
   }
 
   return qb.getRawMany<TimeBucketRow>();
+}
+
+/**
+ * The declared Postgres type of the time column, lower-cased, or `undefined` when it cannot be
+ * known (an unknown type is left alone by the caller — only a POSITIVELY naive type is refused).
+ *
+ * Accepts a property name or a DB column name. A `Date`-typed property with no explicit `type` is
+ * reflected as the `Date` constructor, which TypeORM's Postgres driver maps to `timestamp` — WITHOUT
+ * time zone — so it is naive and must be recognised as such rather than skipped as "not a string".
+ * The driver's own `normalizeType` is used when the repository has one, so aliases such as
+ * `timestamptz` resolve exactly as TypeORM will create the column.
+ */
+function timeColumnTypeName(repo: Repository<ObjectLiteral>, column: string): string | undefined {
+  const meta = repo.metadata as {
+    findColumnWithPropertyName(p: string): { type?: unknown } | undefined;
+    findColumnWithDatabaseName?(n: string): { type?: unknown } | undefined;
+    connection?: { driver?: { normalizeType?(c: { type?: unknown }): string } };
+  };
+  const col = meta.findColumnWithPropertyName(column) ?? meta.findColumnWithDatabaseName?.(column);
+  if (col === undefined || col.type === undefined) return undefined;
+  const normalize = meta.connection?.driver?.normalizeType;
+  if (typeof normalize === 'function') {
+    try {
+      const normalized = normalize.call(meta.connection?.driver, col);
+      if (typeof normalized === 'string' && normalized.length > 0) return normalized.toLowerCase();
+    } catch {
+      // fall through to the structural mapping below
+    }
+  }
+  if (typeof col.type === 'string') return col.type.toLowerCase();
+  if (col.type === Date) return 'timestamp';
+  return undefined;
 }

@@ -28,9 +28,11 @@ import { planToMigration, type GeneratedMigration } from '../migrations/index.js
  */
 export const PULL_BASE_DDL_CAVEAT =
   'Base relational DDL is NOT included: tables, columns, types, indexes, constraints, triggers, ' +
-  "functions and extensions are outside this library and must come from TypeORM's own " +
+  "functions and extensions are outside pull and must come from TypeORM's own " +
   'migration:generate or stay hand-written. The reproduced migration assumes those objects ' +
   'already exist — a create_hypertable runs against a table it does not create. ' +
+  'To get both in ONE migration from your entities, use `generate --with-typeorm` ' +
+  "(generateComposedMigration), which composes TypeORM's schema diff with this layer. " +
   'Also NOT reproduced, and NOT counted above: compression/retention policies attached to a ' +
   "continuous aggregate (rather than to a hypertable), the chunk interval of a CAGG's own " +
   'materialization hypertable, and the schedule_interval of every compression/retention policy ' +
@@ -187,6 +189,10 @@ export async function pullSchema(
     {
       ...(options.name !== undefined && { name: options.name }),
       ...(options.timestamp !== undefined && { timestamp: options.timestamp }),
+      // pull reproduces a database it did not create: its policy statements stay idempotent, so its
+      // `down` cannot prove it created any policy (#298). (A reproduced aggregate is created with a
+      // plain CREATE, and its `down` never drops it either — see createContinuousAggregateRawSQL.)
+      ownership: 'unproven',
     },
   );
 

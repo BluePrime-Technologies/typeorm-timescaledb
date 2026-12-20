@@ -282,6 +282,35 @@ describe.skipIf(!IMAGE)('M4.0 introspect() — live-DB → SchemaStateIR round-t
     expect(norm(enriched).some((c) => c.refresh !== null)).toBe(true);
   });
 
+  it('falls back when the SERVER rejects the enriched read, aborting the transaction (#299)', async () => {
+    // The test above fails the enriched query client-side, before it reaches PostgreSQL, so the
+    // transaction is never aborted. A real catalog change fails ON THE SERVER, and every later
+    // statement in that transaction then dies with 25P02 — which is why the fallback used to be
+    // dead code. Send the enriched query with a column the catalog does not have.
+    const enriched = await introspect(ds);
+    const brokenDs = Object.create(ds) as DataSource & {
+      createQueryRunner: () => ReturnType<DataSource['createQueryRunner']>;
+    };
+    brokenDs.createQueryRunner = () => {
+      const runner = DataSource.prototype.createQueryRunner.call(ds);
+      const realQuery = runner.query.bind(runner);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (runner as any).query = async (sql: string, params?: unknown[]): Promise<unknown> =>
+        realQuery(
+          sql.includes('_timescaledb_catalog.continuous_agg')
+            ? sql.replace('rawht.schema_name', 'rawht.no_such_column_299')
+            : sql,
+          params,
+        );
+      return runner;
+    };
+    const degraded = await introspect(brokenDs);
+    const names = (ir: Awaited<ReturnType<typeof introspect>>) =>
+      ir.continuousAggregates.map((c) => c.viewName).sort();
+    expect(names(degraded)).toEqual(names(enriched));
+    expect(names(degraded).length).toBeGreaterThan(0);
+  });
+
   it('recovers a HIERARCHICAL cagg-on-cagg (parent view as source)', () => {
     const c = cagg(ir, 'public.metric_daily');
     expect(c.hierarchical).toBe(intended.metricDaily.hierarchical);

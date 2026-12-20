@@ -69,10 +69,10 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
-    "@blueprime/timescaledb-core": "workspace:*"
+    "@blueprime/timescaledb-core": "workspace:^"
   },
   "peerDependencies": {
-    "@prisma/client": "^5.0.0 || ^6.0.0",
+    "@prisma/client": ">=5.0.0",
     "typeorm": "^0.3.20 || ^1.0.0"
   },
   "peerDependenciesMeta": {

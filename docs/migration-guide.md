@@ -63,13 +63,58 @@ npx tsx node_modules/typeorm-timescaledb/dist/cli/main.js generate -d src/data-s
 ```
 
 `generate` derives an **additive / desired-state** migration from your
-`@Hypertable` entities: the full hypertable setup, written idempotently
-(`if_not_exists`). Pass `--output sql` to emit a reviewable raw `.sql` file
-instead of a TypeORM migration class (default `ts`):
+`@Hypertable` entities. It reads the database first and writes only what is
+missing: the hypertable conversion (idempotent, `if_not_exists`), and each
+policy and continuous aggregate created only after asserting it is still
+absent, so the migration's `down()` undoes exactly what its `up()` creates (see
+[Revert](#revert)). Pass `--output sql` to emit reviewable raw SQL instead of a
+TypeORM migration class (default `ts`):
 
 ```sh
 npx typeorm-timescaledb generate -d src/data-source.ts -o src/migrations --output sql
 ```
+
+That writes two files: `{timestamp}-{name}.sql` (up) and
+`{timestamp}-{name}.sql.down` (rollback). One direction per file, because psql
+or a plain SQL runner would execute a `-- Down` section straight after the up
+one; and the rollback does not end in `.sql`, so a `migrations/*.sql` deploy
+loop never picks it up — run it explicitly when you mean to roll back. Each file
+is wrapped in `BEGIN`/`COMMIT`; run both with `ON_ERROR_STOP`, because without
+it psql exits 0 even when a statement failed and the transaction rolled back:
+
+```sh
+psql -v ON_ERROR_STOP=1 -f src/migrations/1700000000000-Timescale.sql       # up
+psql -v ON_ERROR_STOP=1 -f src/migrations/1700000000000-Timescale.sql.down  # rollback
+```
+
+`generate` and
+`pull` never overwrite an existing migration file: pick another `-n/--name`, or
+remove the leftover.
+
+### TypeORM's tables and the TimescaleDB layer in one migration
+
+`generate` on its own assumes the table already exists: TypeORM's
+`migration:generate` (or `synchronize`) creates it, and this migration converts
+it. `--with-typeorm` does both in one file, in the order that works — tables
+first, then `create_hypertable` and the policies:
+
+```sh
+npx tsx node_modules/typeorm-timescaledb/dist/cli/main.js generate --with-typeorm -d src/data-source.ts -o src/migrations
+```
+
+That writes a `.ts` migration into `src/migrations`, which the
+`migrations: ['src/migrations/*.{ts,js}']` glob above finds. If you deploy
+compiled JavaScript, build it and point the DataSource's `migrations` glob at the
+compiled directory, as for plain `generate`.
+
+It diffs the live database, so the first run creates and converts the tables
+and later runs contain only what changed. TypeORM statements that would damage a
+hypertable — above all the `DROP INDEX` of the time index TimescaleDB creates,
+which TypeORM proposes on every run — are removed and printed with the reason;
+add `--strict` to refuse instead. When neither half has a change it prints
+`Nothing to generate` and writes nothing. An existing ordinary table can be
+converted only while it is empty
+([#290](https://github.com/BluePrime-Technologies/typeorm-timescaledb/issues/290)).
 
 ## Run
 
@@ -91,8 +136,40 @@ npx tsx node_modules/typeorm-timescaledb/dist/cli/main.js run -d src/data-source
 npx typeorm-timescaledb revert -d dist/data-source.js
 ```
 
-Generated `down()` methods are intentionally non-destructive. They should not
-drop data or undo hypertable conversion in a destructive way.
+The TimescaleDB layer's `down()` never undoes a hypertable or columnstore
+conversion, so the rows in your hypertables survive a revert. It removes only
+the policies and continuous aggregates its own `up()` created:
+
+- `generate` reads the database first. Anything that already exists is left out
+  of both directions, and `up()` creates the rest only after asserting each is
+  still absent: if an aggregate or policy appears between generating and
+  running (another environment, a concurrent deploy, an unrelated view with the
+  same name), `up()` fails rather than skips it. So reverting a migration that
+  added a second aggregate never drops the first.
+- A migration built with `generateTimescaleMigration()` without `existing`
+  keeps an idempotent `up()` that skips what exists, so its `down()` cannot
+  prove ownership: it removes no policy and drops no aggregate, and raises a
+  `NOTICE` saying why instead. A `pull` migration's `down()` likewise removes no
+  policy (its policy statements stay idempotent) and, as before, never drops a
+  reproduced aggregate.
+
+Dropping an aggregate the migration did create discards its materialized rows,
+including any whose source chunks a retention policy has dropped since; those
+cannot be recomputed.
+
+Ownership is proven when `up()` runs; `down()` then finds those objects by name,
+as every TypeORM migration's `down()` does. If someone drops an aggregate or
+policy this migration created and puts a different one under the same name
+before you revert, the revert removes the replacement. Revert only against the
+schema the migration left behind. `generate` also refuses an existing hypertable
+partitioned on a different time column than the entity declares, since its
+policies would expire or compress chunks by the wrong timestamp.
+
+That guarantee does **not** extend to TypeORM's half of a `generate --with-typeorm`
+migration. Its `down()` keeps TypeORM's own inverses, so reverting a migration
+that created a table runs `DROP TABLE` — with whatever rows it holds by then —
+and reverting one that added a column drops that column. Review the `down()`
+before reverting anything that has received data.
 
 ## Empty-table assumption for generated hypertable conversion
 
@@ -105,7 +182,9 @@ explicitly handles TimescaleDB conversion and data movement for your table.
 
 ## Migration engine (0.6.0): diffing a live database
 
-Where `generate` only ever emits new, additive DDL, the migration engine reads
+Where plain `generate` (no `--with-typeorm`, and no `withTypeorm: true` in the
+config file) emits desired-state DDL without reading the live schema — guarded
+creates plus a re-asserted columnstore `ALTER TABLE … SET` — the migration engine reads
 what the database actually has and converges it toward your entities — reporting
 what changed, not just what's missing.
 
@@ -136,8 +215,10 @@ Set the options you repeat once, and the commands get shorter:
 npx typeorm-timescaledb check      # no -d needed
 ```
 
-The file is found by searching **upward** from the current directory, so it works from inside a
-monorepo package. `--config <path>` picks a specific one. Precedence is **CLI flag > config file >
+The file is found by searching **upward** from the current directory, stopping at the nearest
+directory that holds a `package.json` or `.git` (the root's own config still counts). In a monorepo,
+a package with its own `package.json` therefore does NOT see a config at the repository root — put
+the file in the package, or pass `--config <path>` to share the root one. `--config <path>` picks a specific one. Precedence is **CLI flag > config file >
 built-in default**, applied per key — so a flag overrides just that setting, not the whole file.
 
 An unknown key is an **error**, not a silent no-op: a typo'd `datasource` that quietly did nothing
@@ -148,6 +229,10 @@ so that converging a database is something you ask for _per invocation, in the s
 committed to the repository would pre-authorise that for everyone who later types the command —
 including on a database it was never written for. Setting them in the config is rejected with an
 explanation rather than ignored.
+
+`"withTypeorm": true` makes `generate` behave as `generate --with-typeorm`. It is the one boolean
+key (`true`/`false`; anything else is rejected) and it only affects `generate` — other verbs ignore
+it, so one config file serves every verb.
 
 Continuous aggregates are also not configurable here — they are class references, which JSON cannot
 hold. Keep exporting them from the DataSource module, as below.
@@ -179,12 +264,17 @@ Not compared:
 ```
 
 Export an empty array to state affirmatively that your project has none; that
-produces no warning.
+suppresses the umbrella warning above. Any aggregate that does exist in the
+database is still named individually (`exists in the database but is not
+declared`) — informational, never dropped. (Calling `diffSchemaState` directly
+has no umbrella advisory at all: only `check`/`push`/`pushSchema` know whether
+the list was omitted.)
 
 **What is compared, and what is not.** An aggregate you declare that the database
 lacks is created (with its refresh policy), and a declared refresh policy missing
 from an existing aggregate is attached. An aggregate that **already exists** is
-never dropped and never recreated, but its definition **is** compared — structurally,
+never dropped or recreated by default — only with `--cagg-recreate apply` plus
+`--allow-refused` (see below) — but its definition **is** compared — structurally,
 not textually. The catalog reports a parse-tree deparse (`INTERVAL '1 hour'` reads
 back as `'01:00:00'::interval`, identifiers lose their quoting, `GROUP BY 1, 2` is
 expanded into full expressions), so a text comparison would report drift on an
@@ -235,7 +325,8 @@ errors. Re-grant afterwards.
 records each child as dependent on the parent's materialized view, so a
 non-`CASCADE` drop fails and `CASCADE` would destroy the children. Those are
 reported as drift naming the dependents, and the hierarchy must be rebuilt by
-hand, child-first.
+hand: drop the dependent aggregates before the one they read from, then create
+the source aggregate before its dependents.
 
 **A `plan`-mode plan cannot be compiled.** Passing one to `compilePlan` or
 `planToMigration` throws rather than emitting the `DROP`. Without that, a
@@ -297,6 +388,9 @@ assume a check exists that does not. This is the first tranche, not a finished s
 npx typeorm-timescaledb mix        # preview both halves
 ```
 
+A preview writes no file, so `-o`/`-n`/`--output` are refused unless you pass
+`--apply` (which also writes the pulled migration).
+
 Adopting this library on a database you did not model means answering two questions together:
 _what is in my database that my entities do not describe?_ and _what do my entities declare that my
 database lacks?_ `mix` answers both in one run — it **pulls first**, then shows the push plan.
@@ -317,8 +411,12 @@ yet describe everything the database contains, and converging toward code like t
 gets dropped. In that case `mix` applies what you asked for, says so plainly, and still exits `2`.
 
 > **There is no `sync` verb.** `push --apply` _is_ the synchronize mode: it converges the database
-> to your code, refuses `refuse-by-default` steps unless you pass `--allow-refused`, and never drops
-> without `--allow-drops`. A second verb doing the same job would be surface without behaviour.
+> to your code, refuses `refuse-by-default` steps unless you pass `--allow-refused`, never removes a
+> retention or compression policy your code no longer declares without `--allow-drops` (changing a
+> declared policy's threshold still _replaces_ it — remove, then re-add — with no flag), and never recreates a continuous
+> aggregate without `--cagg-recreate apply` as well as `--allow-refused`. A recreate drops the
+> aggregate's refresh job with it and re-attaches only a DECLARED refresh policy — an undeclared one
+> is gone afterwards. A second verb doing the same job would be surface without behaviour.
 
 ### Applying a columnstore change to chunks that are already compressed
 
@@ -354,15 +452,17 @@ to you. Hence the explicit `confirm`.
 interrupted run is _re-run_, not restarted. A chunk that fails is recorded and the run continues —
 one unrewritable chunk should not leave the rest in the old layout.
 
-**Check `plan.precision`.** `exact` means per-chunk settings were read and only genuinely stale
-chunks are listed. `unknown` means the internal catalog could not be interpreted on your version, so
+**Check `plan.precision`.** `exact` means the list is exact: per-chunk settings were read and only
+genuinely stale chunks are listed (or the table has no compressed chunks at all). `unknown` means the internal catalog could not be interpreted on your version, so
 **every** compressed chunk is listed as a candidate — over-doing the work rather than reporting a
 clean database it could not actually verify.
 
 ### The programmatic API: read → diff → apply
 
 The same engine is three calls, each telling you how risky the next one is
-before you run it:
+before you run it. This simplified form applies straight away and passes no
+`renames` (pass `{ renames: collectRenames(dataSource) }` to `diffSchemaState`
+to match `pushSchema`, which also previews by default):
 
 ```ts
 import { introspect, compileDesiredState, applyDirect } from 'typeorm-timescaledb';
@@ -398,7 +498,7 @@ export class AddRetention1700000000000 implements MigrationInterface {
   });
 
   up = (qr: QueryRunner) => this.schema.up(qr);
-  down = (qr: QueryRunner) => this.schema.down(qr); // reversible, never destructive
+  down = (qr: QueryRunner) => this.schema.down(qr); // removes the policy up added
 }
 ```
 
@@ -420,26 +520,38 @@ its prior threshold) and is never emitted by default.
 
 ### Manual migrations: what still needs a hand-written migration
 
-The engine deliberately never touches two areas, regardless of `allowDrops`:
+Two areas still need manual work in specific cases, regardless of `allowDrops`:
 
-- **Continuous aggregates** — a CAGG that is missing, or whose refresh policy
-  drifted, is handled; a drifted DEFINITION is DETECTED structurally and is
+- **Continuous aggregates** — a missing CAGG, and a declared refresh policy
+  missing from an existing one, are handled; a CHANGED refresh policy is
+  reported, not converged; a drifted DEFINITION is DETECTED structurally and is
   converged only behind the explicit `--cagg-recreate` opt-in described above,
-  never as part of an ordinary `push`. Without that opt-in, use
-  `generateTimescaleMigration(..., { continuousAggregates: [...] })` or a
-  hand-written migration.
+  never as part of an ordinary `push`. Without that opt-in, write the DROP +
+  CREATE as a hand-written migration (`generateTimescaleMigration` will not do
+  it: its `CREATE MATERIALIZED VIEW IF NOT EXISTS` skips a view that already
+  exists, whatever its definition). An aggregate that other (hierarchical)
+  aggregates read from cannot be recreated automatically at all — rebuild the
+  hierarchy by hand: drop the dependents first, recreate the source, then the
+  dependents.
+  A changed refresh policy on a kept aggregate is reported, not converged, so
+  reconcile it by hand too.
 - **Space (hash) dimensions** — adding, removing, or re-partitioning an
   existing space dimension is not reconcilable in place; a divergence is
   reported as an error naming the required manual migration.
 
-And two operations are never auto-generated at all, by design:
+One operation is never auto-generated at all, by design:
 
 - **Destructive drops** — dropping a hypertable or disabling a columnstore is
   always a hand-written migration.
-- **Shortening a retention threshold** — the apply itself deletes nothing, but
-  the next scheduler tick drops chunks that were previously retained and
-  `down()` cannot restore them, so this is classified `refuse-by-default` and
-  needs an explicit opt-in even through the programmatic API.
+
+And one is generated but refused unless you opt in:
+
+- **Shortening a retention threshold** — the diff emits it as an
+  `alterRetentionPolicy` step (which `check` previews and `planToMigration`
+  compiles into SQL), but it is classified `refuse-by-default`:
+  the apply itself deletes nothing, yet the next scheduler tick drops chunks that
+  were previously retained and `down()` cannot restore them. `applyDirect` and
+  `push` refuse it unless `allowRefuseByDefault` / `--allow-refused` is passed.
 
 For any of the above, write an explicit TypeORM migration (optionally using
 `TimescaleSchemaBuilder` for the DDL you already have covered) and review the

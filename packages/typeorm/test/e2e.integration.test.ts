@@ -12,7 +12,9 @@ import {
   createTimescale,
   createTimescaleMigration,
   generateTimescaleMigration,
+  introspect,
   TimescaleError,
+  type GeneratedMigration,
 } from '../src/index.js';
 
 type EntityClass = new (...args: never[]) => object;
@@ -130,19 +132,31 @@ describe.skipIf(!IMAGE)('deep E2E against real TimescaleDB', () => {
     return ds;
   }
 
+  // The migration applyUp generated, so applyDown reverts THAT migration — as a real project does
+  // with the file it committed. Regenerating at revert time would read a database where everything
+  // already exists, and a `down` that owns nothing (#298).
+  const applied = new WeakMap<DataSource, GeneratedMigration>();
+
   async function applyUp(ds: DataSource): Promise<void> {
+    const migration = generateTimescaleMigration(ds, {
+      timestamp: TS,
+      existing: await introspect(ds),
+    });
+    applied.set(ds, migration);
     const qr = ds.createQueryRunner();
     try {
-      await createTimescaleMigration(generateTimescaleMigration(ds, { timestamp: TS })).up(qr);
+      await createTimescaleMigration(migration).up(qr);
     } finally {
       await qr.release();
     }
   }
 
   async function applyDown(ds: DataSource): Promise<void> {
+    const migration = applied.get(ds);
+    if (migration === undefined) throw new Error('applyDown before applyUp');
     const qr = ds.createQueryRunner();
     try {
-      await createTimescaleMigration(generateTimescaleMigration(ds, { timestamp: TS })).down(qr);
+      await createTimescaleMigration(migration).down(qr);
     } finally {
       await qr.release();
     }

@@ -1,4 +1,5 @@
 export {
+  generateComposedMigrationFile,
   generateMigrationFile,
   runMigrationsCommand,
   revertMigrationCommand,
@@ -12,18 +13,22 @@ export {
   mixCommand,
   mixOutcome,
   exitCodeForPull,
+  exitCodeForStatus,
+  readExistingTimescaleLayer,
+  writeMigrationFiles,
   nodeFileWriter,
 } from './commands.js';
 export type {
   Logger,
   FileWriter,
   GenerateFileOptions,
+  GenerateComposedFileOptions,
   PushOutcome,
   PullOutcome,
   PullFileOptions,
 } from './commands.js';
 export { formatPlanPreview } from './format-plan.js';
-export { parseArgs, COMMANDS, CliError, USAGE } from './args.js';
+export { COMMANDS, CliError, USAGE, isOptionLike, parseArgs } from './args.js';
 export type { Command, ParsedArgs } from './args.js';
 export {
   loadDataSource,

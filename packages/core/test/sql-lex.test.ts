@@ -91,6 +91,98 @@ describe('findUnquotedToken', () => {
     });
   });
 
+  describe('a string continued across a newline keeps the escape mode it continues (#300)', () => {
+    // Measured on PG16, standard_conforming_strings ON: this ran `SELECT 'INJECTED'`. The
+    // continuation `'a\''` is an E-string because `E'x'` is; `'b\'` is plain and closes early.
+    const payload = "SELECT E'x'\n'a\\'' || 'b\\'; SELECT 'INJECTED'; --'";
+
+    it('finds the separator the mixed reading exposes', () => {
+      expect(findUnquotedToken(payload, [';'])).toMatchObject({ kind: 'found', token: ';' });
+      expect(() => assertSafeFragment(payload, 'aggExpr')).toThrow();
+    });
+
+    it.each([
+      ['a comment before the newline', "E'x' -- note\n'a\\'' || 'b\\'; DROP TABLE t; --'"],
+      ['CRLF and indentation', "E'x'\r\n   'a\\'' || 'b\\'; DROP TABLE t; --'"],
+      ['blank lines', "E'x'\n\n\t'a\\'' || 'b\\'; DROP TABLE t; --'"],
+    ])('also through %s', (_label, text) => {
+      expect(findUnquotedToken(text, [';'])).toMatchObject({ kind: 'found', token: ';' });
+    });
+
+    it('does NOT continue without a newline, or across other tokens', () => {
+      // Same line: not a continuation, so under scs=on `'a\'` is plain and closes — the `;` after
+      // it is real. Wrongly inheriting E-mode here would hide it.
+      expect(findUnquotedToken("E'x' 'a\\'; DROP TABLE t; --'", [';'])).toMatchObject({
+        kind: 'found',
+      });
+      // A block comment is not continuation whitespace either.
+      expect(findUnquotedToken("E'x' /* c */\n'a\\'; DROP TABLE t; --'", [';'])).toMatchObject({
+        kind: 'found',
+      });
+      // A legal continued E-string stays clean.
+      expect(findUnquotedToken("E'it\\'s'\n' fine\\'s'", [';'])).toEqual({ kind: 'clean' });
+    });
+  });
+
+  describe('recognises NON-ASCII dollar-quote tags, as PostgreSQL does (#300)', () => {
+    // PG's scanner: dolq_start = [A-Za-z\200-\377_]. Measured on PG16: `SELECT $_é9$a;b$_é9$`
+    // returns `a;b`. An ASCII-only tag pattern missed `$é$`, opened a '…' literal at the quote
+    // inside it, and swallowed the real separator between the two dollar strings.
+    it('finds the separator between two non-ASCII dollar-quoted strings', () => {
+      expect(findUnquotedToken("SELECT $é$'$é$; SELECT $é$'$é$", [';'])).toMatchObject({
+        kind: 'found',
+        token: ';',
+        index: "SELECT $é$'$é$".length,
+      });
+      expect(() => assertSafeFragment("$é$'$é$); DROP TABLE x; --", 'aggExpr')).toThrow();
+    });
+
+    it('treats a separator inside a non-ASCII dollar quote as inert', () => {
+      expect(findUnquotedToken('$_é9$a;b$_é9$', [';'])).toEqual({ kind: 'clean' });
+      expect(findUnquotedToken('$日本$x;y$日本$', [';'])).toEqual({ kind: 'clean' });
+      expect(findUnquotedToken('$é$ never closed ;', [';'])).toEqual({ kind: 'unterminated' });
+    });
+  });
+
+  describe('fails closed whatever standard_conforming_strings is (#300)', () => {
+    // With the setting `off` a backslash escapes the quote in a PLAIN literal too, so
+    // `'a\'';DROP TABLE x;--'` is the literal `a'` then a REAL `;`. The old scan assumed `on`, read
+    // two inert literals, and called it clean. The library cannot see the setting, so it must
+    // refuse anything whose meaning depends on it.
+    const payloads = [
+      "'a\\'';DROP TABLE x;--'",
+      "f('a\\'') ; DROP TABLE x --')",
+      "'\\'';DROP TABLE x;--'",
+      "x = 'it\\''-- comment hides the rest'",
+      "'a\\'' /* opened only under off */",
+    ];
+    it.each(payloads)('does not call %j clean', (payload) => {
+      expect(findUnquotedToken(payload, FRAGMENT_TOKENS).kind).not.toBe('clean');
+    });
+
+    it.each(payloads)('assertSafeFragment refuses %j', (payload) => {
+      expect(() => assertSafeFragment(payload, 'aggExpr')).toThrow();
+    });
+
+    it('still accepts the same text without a backslash before a quote', () => {
+      expect(findUnquotedToken("f('a''b', ';')", FRAGMENT_TOKENS)).toEqual({ kind: 'clean' });
+      expect(findUnquotedToken("f('a\\b')", FRAGMENT_TOKENS)).toEqual({ kind: 'clean' });
+      expect(() => assertSafeFragment("string_agg(x, ';')", 'aggExpr')).not.toThrow();
+    });
+
+    it('reports the EARLIEST token either reading finds', () => {
+      // Here BOTH readings find one: `on` only the second (after `' ; b '` closes), `off` the first.
+      const text = "'a\\'' ; b ' ; c";
+      const r = findUnquotedToken(text, [';']);
+      expect(r).toMatchObject({ kind: 'found', token: ';', index: text.indexOf(';') });
+    });
+
+    it('treats text unterminated under only the off reading as unterminated', () => {
+      // on: literal `a\` then nothing; off: the literal never closes.
+      expect(findUnquotedToken("'a\\'", [';'])).toEqual({ kind: 'unterminated' });
+    });
+  });
+
   it('does not mistake an identifier ending in e for an escape-string prefix', () => {
     // `value'...'` is not an E-string; a backslash inside it is an ordinary character, so the
     // literal ends at the next quote and the `;` after it is real.
@@ -287,5 +379,58 @@ describe('classifyDefinitionBody still holds after delegating to the shared lexe
   it('reports empty and unterminated distinctly', () => {
     expect(classifyDefinitionBody('')).toBe('empty');
     expect(classifyDefinitionBody('SELECT 1 /* unclosed')).toBe('unterminated');
+  });
+});
+
+describe('lone UTF-16 surrogates are refused before scanning (Codex review, #300)', () => {
+  // Node encodes a lone surrogate as U+FFFD (EF BF BD) on the wire, AFTER the scan. So `$\uFFFD$`
+  // and `$\uD800$` were two different tags to the scan and the SAME tag to the server: this exact
+  // fragment scanned clean while the encoded SQL exposed `; SELECT 42; --`.
+  const BYPASS = '$\uFFFD$x$\uD800$::text); SELECT 42; --$\uFFFD$';
+  const TOKENS = [';', '--', '/*'];
+
+  it('reproduces the wire transformation the scan cannot see', () => {
+    const wire = Buffer.from(`SELECT length(${BYPASS})`).toString('utf8');
+    expect(wire).toBe('SELECT length($\uFFFD$x$\uFFFD$::text); SELECT 42; --$\uFFFD$)');
+  });
+
+  it('reports the published bypass as malformed, never clean', () => {
+    expect(findUnquotedToken(BYPASS, TOKENS)).toEqual({ kind: 'malformed', index: 5 });
+    expect(() => assertSafeFragment(BYPASS, 'aggExpr')).toThrow(
+      /lone UTF-16 surrogate at offset 5/,
+    );
+    try {
+      assertSafeFragment(BYPASS, 'aggExpr');
+    } catch (e) {
+      expect((e as TimescaleError).code).toBe(TimescaleErrorCode.UNSAFE_FRAGMENT);
+    }
+  });
+
+  it('refuses a lone high surrogate, a lone low surrogate, and a reversed pair, anywhere', () => {
+    expect(findUnquotedToken('a\uD800', [';'])).toEqual({ kind: 'malformed', index: 1 });
+    expect(findUnquotedToken('\uDC00b', [';'])).toEqual({ kind: 'malformed', index: 0 });
+    expect(findUnquotedToken('x\uDC00\uD800', [';'])).toEqual({ kind: 'malformed', index: 1 });
+    // Even inside a literal: the scan's notion of "inside" is what cannot be trusted.
+    expect(findUnquotedToken("'\uD800'", [';'])).toEqual({ kind: 'malformed', index: 1 });
+    // Malformed wins over a token found earlier: the earlier offsets are still a claim about text
+    // the server will not see in that form.
+    expect(findUnquotedToken('; \uD800', [';'])).toEqual({ kind: 'malformed', index: 2 });
+  });
+
+  it('still accepts a literal U+FFFD and well-formed supplementary-plane dollar tags', () => {
+    expect(findUnquotedToken("'\uFFFD;'", [';'])).toEqual({ kind: 'clean' });
+    // U+1F600 is the surrogate PAIR \uD83D\uDE00 — well formed, encoded intact.
+    expect(findUnquotedToken('$\u{1F600}$a;b$\u{1F600}$', [';'])).toEqual({ kind: 'clean' });
+    expect(findUnquotedToken('$\u{1F600}$a$\u{1F600}$; x', [';'])).toMatchObject({
+      kind: 'found',
+      token: ';',
+    });
+    expect(assertSafeFragment("string_agg(x, '\u{1F600}')", 'aggExpr')).toBe(
+      "string_agg(x, '\u{1F600}')",
+    );
+  });
+
+  it('a CAGG definition carrying a lone surrogate is not usable', () => {
+    expect(classifyDefinitionBody('SELECT 1 AS "\uD800"')).toBe('malformed');
   });
 });

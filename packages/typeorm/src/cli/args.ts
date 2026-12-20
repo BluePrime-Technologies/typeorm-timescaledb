@@ -66,15 +66,26 @@ export interface ParsedArgs {
   readonly continuousAggregateRecreate: CaggRecreateMode;
   /** Emit format for `generate`: `ts` (TypeORM class, default) or `sql` (raw `.sql`). */
   readonly output: OutputFormat;
+  /**
+   * `generate` only: compose TypeORM's own schema diff (tables, columns, indexes) with the
+   * TimescaleDB layer into ONE migration, via `generateComposedMigration`. Reads the live database.
+   */
+  readonly withTypeorm: boolean;
+  /**
+   * `generate --with-typeorm` only: refuse instead of removing a TypeORM statement that targets a
+   * TimescaleDB-owned object (`mode: 'strict'`).
+   */
+  readonly strict: boolean;
 }
 
 export const USAGE = `Usage: typeorm-timescaledb <command> -d <datasource>
 
 Commands:
   generate   Generate a TimescaleDB migration from your @Hypertable entities
+             (--with-typeorm: one migration for TypeORM's tables AND the TimescaleDB layer)
   run        Apply pending migrations
   revert     Revert the last applied migration
-  status     Show whether migrations are pending
+  status     Show whether migrations are pending; exit 2 if any are
   check      Diff the live DB against @Hypertable declarations; exit non-zero on drift (CI gate)
   push       Converge the live DB to your entities — PREVIEWS by default, --apply to run it
   mix        Pull what the DB has, then push what your code declares (preview by default)
@@ -85,9 +96,14 @@ Options:
                             (required unless set in timescaledb.config.json)
       --config <path>       Config file to use (default: nearest timescaledb.config.json,
                             searched upward from the current directory)
-  -o, --outDir <dir>        Output dir for 'generate'/'pull' (default: migrations)
-  -n, --name <name>         Migration class-name prefix for 'generate'/'pull'
-      --output <ts|sql>     Emit format for 'generate'/'pull' (default: ts)
+  -o, --outDir <dir>        Output dir for 'generate'/'pull'/'mix --apply' (default: migrations)
+  -n, --name <name>         Migration class-name prefix for 'generate'/'pull'/'mix --apply'
+      --output <ts|sql>     Emit format for 'generate'/'pull'/'mix --apply' (default: ts);
+                            sql writes <name>.sql (up) and <name>.sql.down (rollback)
+      --with-typeorm        'generate': also include TypeORM's own schema diff, composed with
+                            the TimescaleDB layer into one migration (reads the live database)
+      --strict              'generate --with-typeorm': refuse, instead of removing, a TypeORM
+                            statement that targets a TimescaleDB-owned object
       --apply               'push': actually converge the database (default: preview only)
       --allow-drops         'push': also apply reversible policy removals
       --allow-refused       'push': also apply steps classified refuse-by-default
@@ -116,10 +132,30 @@ export const FLAG_ALIASES: Record<
   '--cagg-recreate': 'continuousAggregateRecreate',
 };
 
+/**
+ * Is `token` an option rather than a value?
+ *
+ * THE ARITY RULE, exported because two parsers depend on it. `extractConfigPath` in `config.ts`
+ * pre-scans argv before this parser runs, and it already shares `FLAG_ALIASES`/`BOOLEAN_FLAGS` so
+ * the two agree on WHICH flags take a value. Sharing the tables is not enough: they must also
+ * agree on what counts as a value, or one can consume a token the other refuses (#266). Sharing
+ * the predicate is what makes "they cannot drift apart" true rather than merely true today.
+ *
+ * A lone `-` is NOT option-like — it is a conventional value (stdin) and is accepted as one.
+ */
+export function isOptionLike(token: string | undefined): boolean {
+  return token !== undefined && token.length > 1 && token.startsWith('-');
+}
+
 /** Flags that take NO value. Listing them explicitly stops the value-flag loop from consuming the
  * following token (`--apply -d ds.ts` must not read `-d` as the value of `--apply`). */
-export const BOOLEAN_FLAGS: Record<string, 'apply' | 'allowDrops' | 'allowRefused'> = {
+export const BOOLEAN_FLAGS: Record<
+  string,
+  'apply' | 'allowDrops' | 'allowRefused' | 'withTypeorm' | 'strict'
+> = {
   '--apply': 'apply',
+  '--with-typeorm': 'withTypeorm',
+  '--strict': 'strict',
   '--allow-drops': 'allowDrops',
   '--allowDrops': 'allowDrops',
   '--allow-refused': 'allowRefused',
@@ -155,7 +191,13 @@ export function parseArgs(argv: readonly string[], config: TimescaleConfig = {})
     output?: string;
     continuousAggregateRecreate?: string;
   } = {};
-  const flags = { apply: false, allowDrops: false, allowRefused: false };
+  const flags = {
+    apply: false,
+    allowDrops: false,
+    allowRefused: false,
+    withTypeorm: false,
+    strict: false,
+  };
 
   for (let i = 0; i < rest.length; i++) {
     const token = rest[i];
@@ -189,7 +231,7 @@ export function parseArgs(argv: readonly string[], config: TimescaleConfig = {})
       // second safety gate from the command line. A value that genuinely begins with `-` is still
       // expressible as `--flag=-value`.
       const next = rest[i + 1];
-      if (next !== undefined && next.length > 1 && next.startsWith('-')) {
+      if (isOptionLike(next)) {
         throw new CliError(
           `Option ${flag} requires a value, but the next token is another option (${next}). ` +
             `If the value really starts with "-", write ${flag}=<value>.\n\n${USAGE}`,
@@ -257,9 +299,43 @@ export function parseArgs(argv: readonly string[], config: TimescaleConfig = {})
     }
   }
 
+  // `mix` writes its reproduced migration only with --apply (a bare `mix` is a preview and leaves
+  // nothing behind), so on a preview these flags would be accepted and silently do nothing — the
+  // same drop the check above refuses on other verbs (#298).
+  if (command === 'mix' && !flags.apply) {
+    for (const [flag, provided] of [
+      ['-o, --outDir', values.outDir !== undefined],
+      ['-n, --name', values.name !== undefined],
+      ['--output', values.output !== undefined],
+    ] as const) {
+      if (provided) {
+        throw new CliError(
+          `Option ${flag} only takes effect on 'mix --apply' (a 'mix' preview writes no file).\n\n${USAGE}`,
+        );
+      }
+    }
+  }
+
+  // `--with-typeorm` changes what `generate` reads (the live database) and writes; accepting it on
+  // another verb and doing nothing is the silent drop the flags above already refuse. The config key
+  // is NOT rejected on other verbs, for the reason the file-location flags explain: a project file
+  // applies to whichever verb runs.
+  if (flags.withTypeorm && command !== 'generate') {
+    throw new CliError(`Option --with-typeorm is only valid for 'generate'.\n\n${USAGE}`);
+  }
+  const withTypeorm = command === 'generate' && (flags.withTypeorm || config.withTypeorm === true);
+  if (flags.strict && !withTypeorm) {
+    throw new CliError(
+      `Option --strict is only valid for 'generate --with-typeorm' (it decides what happens to a ` +
+        `TypeORM statement, and only --with-typeorm reads TypeORM's diff).\n\n${USAGE}`,
+    );
+  }
+
   return {
     command,
     dataSource,
+    withTypeorm,
+    strict: flags.strict,
     outDir: values.outDir ?? config.outDir ?? 'migrations',
     apply: flags.apply,
     allowDrops: flags.allowDrops,

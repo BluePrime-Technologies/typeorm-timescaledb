@@ -91,13 +91,36 @@ function applyTimeRange<T extends ObjectLiteral>(
 // operator doing it by hand), and caching the absence permanently meant the process had to be
 // restarted before the toolkit could ever be used. Every FAILURE — missing extension or a transient
 // blip — is therefore evicted so the next call re-checks.
-const toolkitChecked = new WeakMap<DataSource, Promise<void>>();
+const toolkitPresent = new WeakSet<DataSource>();
+const toolkitChecking = new WeakMap<DataSource, Promise<void>>();
 
-/** Resolve once per DataSource; throws `TSDB_TOOLKIT_MISSING` when the extension is absent. */
-export function assertToolkit(dataSource: DataSource): Promise<void> {
-  let pending = toolkitChecked.get(dataSource);
-  if (!pending) {
-    pending = dataSource.query(TOOLKIT_PRESENCE_SQL).then((rows: unknown) => {
+/** Anything that can run a query: a DataSource, an EntityManager, or a QueryRunner. */
+interface Queryable {
+  query(sql: string): Promise<unknown>;
+}
+
+/**
+ * Resolve once per DataSource; throws `TSDB_TOOLKIT_MISSING` when the extension is absent.
+ *
+ * `via` runs the probe on a specific connection — the helpers pass their repository's MANAGER. That
+ * matters inside a transaction: `dataSource.query()` checks out a SECOND pooled connection while the
+ * transaction already holds one, so on a small pool the first helper call in a transaction waited
+ * for a connection that could never be released (#299). A probe running in a caller's transaction is
+ * not shared with other callers (its fate is tied to that transaction), and neither its success
+ * nor its failure is cached: only a probe on the DataSource's own pool is.
+ */
+export function assertToolkit(dataSource: DataSource, via?: Queryable): Promise<void> {
+  if (toolkitPresent.has(dataSource)) return Promise.resolve();
+  const transactional =
+    (via as { queryRunner?: { isTransactionActive?: boolean } } | undefined)?.queryRunner
+      ?.isTransactionActive === true;
+  if (!transactional) {
+    const inFlight = toolkitChecking.get(dataSource);
+    if (inFlight) return inFlight;
+  }
+  const probe = (transactional ? (via as Queryable) : dataSource)
+    .query(TOOLKIT_PRESENCE_SQL)
+    .then((rows: unknown) => {
       if (!Array.isArray(rows) || rows.length === 0) {
         throw new TimescaleError(
           TimescaleErrorCode.TOOLKIT_MISSING,
@@ -105,17 +128,24 @@ export function assertToolkit(dataSource: DataSource): Promise<void> {
           {},
         );
       }
+      // Only a probe OUTSIDE a transaction proves a DataSource-wide fact. Inside one, the
+      // extension may have been created by that same uncommitted transaction: caching its success
+      // would outlive a rollback (and is visible to concurrent callers before commit), after which
+      // every helper skipped the check and failed with a raw "function does not exist" instead of
+      // TSDB_TOOLKIT_MISSING. A transactional probe therefore re-checks on every call (#299).
+      if (!transactional) toolkitPresent.add(dataSource);
     });
-    // Keep the deterministic "missing" verdict cached; evict only a transient failure
-    // (e.g. a dropped connection) so the next call re-checks rather than re-throwing it.
-    // Side-channel eviction only — must NOT rethrow, or this derived promise becomes an unhandled
-    // rejection. The caller still receives the original rejection from `pending`.
-    pending.catch(() => {
-      toolkitChecked.delete(dataSource);
-    });
-    toolkitChecked.set(dataSource, pending);
+  if (!transactional) {
+    toolkitChecking.set(dataSource, probe);
+    // Only success is remembered (in toolkitPresent); every failure — the deterministic "missing"
+    // verdict included, per the note above — is forgotten so the next call re-checks. Side-channel
+    // only: must NOT rethrow, or this derived promise becomes an unhandled rejection.
+    probe.then(
+      () => toolkitChecking.delete(dataSource),
+      () => toolkitChecking.delete(dataSource),
+    );
   }
-  return pending;
+  return probe;
 }
 
 /** One OHLCV candle. `bucket` is the bucket start; numeric fields are coerced from the toolkit accessors. */
@@ -157,7 +187,7 @@ export async function getCandlesticks<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: GetCandlesticksOptions,
 ): Promise<Candle[]> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
 
   const resolve = columnResolver(repo);
   const timeColumn = resolve(options.timeColumn ?? defaultTimeColumn);
@@ -219,7 +249,7 @@ export async function approxCountDistinct<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: ApproxCountDistinctOptions,
 ): Promise<string> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
 
   const resolve = columnResolver(repo);
   const expr = distinctCountExpr(approxCountDistinctAggExpr(resolve(options.column)));
@@ -277,7 +307,7 @@ export async function getStats<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: GetStatsOptions,
 ): Promise<StatsSummary | null> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
 
   const resolve = columnResolver(repo);
   const agg = statsAgg1DExpr(resolve(options.valueColumn));
@@ -366,7 +396,7 @@ export async function getRegression<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: GetRegressionOptions,
 ): Promise<Regression | null> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
 
   const resolve = columnResolver(repo);
   const agg = statsAgg2DExpr(resolve(options.yColumn), resolve(options.xColumn));
@@ -468,7 +498,7 @@ export async function getPercentiles<T extends ObjectLiteral>(
       {},
     );
   }
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
 
   const [innerSql, params] = percentileInner(repo, defaultTimeColumn, options);
   const cols = options.percentiles.map((p, i) => `${approxPercentileExpr(p, 'q."s"')} AS "p${i}"`);
@@ -521,7 +551,7 @@ export async function getPercentileRanks<T extends ObjectLiteral>(
       {},
     );
   }
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
 
   const [innerSql, params] = percentileInner(repo, defaultTimeColumn, options);
   const cols = options.values.map((v, i) => `${approxPercentileRankExpr(v, 'q."s"')} AS "r${i}"`);
@@ -618,7 +648,7 @@ export async function getTDigestPercentiles<T extends ObjectLiteral>(
     );
   }
   assertBuckets(options.buckets ?? DEFAULT_TDIGEST_BUCKETS);
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
 
   const [innerSql, params] = tdigestInner(repo, defaultTimeColumn, options);
   const cols = options.percentiles.map((p, i) => `${approxPercentileExpr(p, 'q."s"')} AS "p${i}"`);
@@ -676,7 +706,7 @@ export async function getTDigestPercentileRanks<T extends ObjectLiteral>(
     );
   }
   assertBuckets(options.buckets ?? DEFAULT_TDIGEST_BUCKETS);
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
 
   const [innerSql, params] = tdigestInner(repo, defaultTimeColumn, options);
   const cols = options.values.map((v, i) => `${approxPercentileRankExpr(v, 'q."s"')} AS "r${i}"`);
@@ -746,7 +776,7 @@ export async function getCounterAgg<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: GetCounterAggOptions,
 ): Promise<CounterSummary | null> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
 
   const resolve = columnResolver(repo);
   const timeColumn = resolve(options.timeColumn ?? defaultTimeColumn);
@@ -837,7 +867,7 @@ export async function getTimeWeight<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: GetTimeWeightOptions,
 ): Promise<TimeWeight | null> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
 
   const resolve = columnResolver(repo);
   const timeColumn = resolve(options.timeColumn ?? defaultTimeColumn);
@@ -919,7 +949,7 @@ export async function getStateDurations<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: GetStateDurationsOptions,
 ): Promise<StateDuration[]> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
   const [innerSql, params] = stateInner(repo, defaultTimeColumn, options);
   const sql =
     `SELECT sv.state AS state, EXTRACT(EPOCH FROM sv.duration) AS duration_seconds ` +
@@ -953,7 +983,7 @@ export async function getStateTimeline<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: GetStateTimelineOptions,
 ): Promise<StateInterval[]> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
   const [innerSql, params] = stateInner(repo, defaultTimeColumn, options);
   const sql =
     `SELECT tl.state AS state, tl.start_time AS start_time, tl.end_time AS end_time ` +
@@ -984,7 +1014,7 @@ export async function getStateAt<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: GetStateAtOptions,
 ): Promise<string | null> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
   const [innerSql, params] = stateInner(repo, defaultTimeColumn, options);
   const pointToken = `$${params.length + 1}`;
   const sql = `SELECT ${stateAtExpr('q."a"', pointToken)} AS state FROM (${innerSql}) q`;
@@ -1017,7 +1047,7 @@ export async function getStatePeriods<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: GetStatePeriodsOptions,
 ): Promise<Period[]> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
   const [innerSql, params] = stateInner(repo, defaultTimeColumn, options);
   const stateToken = `$${params.length + 1}`;
   const sql =
@@ -1062,7 +1092,7 @@ export async function getMostCommonValues<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: GetMostCommonValuesOptions,
 ): Promise<MostCommonValue[]> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
   const resolve = columnResolver(repo);
   const timeColumn = resolve(options.timeColumn ?? defaultTimeColumn);
   const agg = mcvAggExpr(options.count ?? 10, resolve(options.valueColumn));
@@ -1119,7 +1149,7 @@ export async function getTopN<T extends ObjectLiteral>(
       { count, n: options.n },
     );
   }
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
   const resolve = columnResolver(repo);
   const timeColumn = resolve(options.timeColumn ?? defaultTimeColumn);
   const agg = mcvAggExpr(count, resolve(options.valueColumn));
@@ -1204,7 +1234,7 @@ export async function getHeartbeatHealth<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: HeartbeatWindow,
 ): Promise<HeartbeatHealth | null> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
   const [innerSql, params] = heartbeatInner(repo, defaultTimeColumn, options);
   const sql =
     `SELECT EXTRACT(EPOCH FROM ${heartbeatAccessorExpr('uptime', 'q."a"')}) AS uptime_s, ` +
@@ -1234,7 +1264,7 @@ export async function getLiveRanges<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: HeartbeatWindow,
 ): Promise<Period[]> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
   const [innerSql, params] = heartbeatInner(repo, defaultTimeColumn, options);
   const sql =
     `SELECT lr.range_start AS start_time, lr.range_end AS end_time ` +
@@ -1255,7 +1285,7 @@ export async function getDeadRanges<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: HeartbeatWindow,
 ): Promise<Period[]> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
   const [innerSql, params] = heartbeatInner(repo, defaultTimeColumn, options);
   const sql =
     `SELECT dr.range_start AS start_time, dr.range_end AS end_time ` +
@@ -1282,7 +1312,7 @@ export async function isLiveAt<T extends ObjectLiteral>(
   defaultTimeColumn: string,
   options: IsLiveAtOptions,
 ): Promise<boolean | null> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
   const [innerSql, params] = heartbeatInner(repo, defaultTimeColumn, options);
   const pointToken = `$${params.length + 1}`;
   const sql = `SELECT ${heartbeatLiveAtExpr('q."a"', pointToken)} AS live FROM (${innerSql}) q`;
@@ -1319,7 +1349,7 @@ async function downsample<T extends ObjectLiteral>(
   aggExpr: (timeColumn: string, valueColumn: string, resolutionToken: string) => string,
   options: DownsampleOptions,
 ): Promise<DownsampledPoint[]> {
-  await assertToolkit(repo.manager.connection);
+  await assertToolkit(repo.manager.connection, repo.manager);
 
   // Floor is 3: the toolkit's lttb rejects resolution <= 2 ("must be greater than 2");
   // validate client-side for a clear error instead of a raw driver fault. Upper bound

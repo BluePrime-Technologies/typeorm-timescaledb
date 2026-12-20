@@ -72,9 +72,9 @@ function clipBytes(bytes: Uint8Array, n: number): string {
  *
  * Not reproduced: the collision suffixes (`_idx1`, `_idx2`, ...) `ChooseRelationName` appends when
  * the generated name is already taken. Guessing one risks filtering a DIFFERENT index, which is the
- * over-filtering direction; {@link OwnedObjectOptions.knownAutoIndexes} is the way out.
+ * over-filtering direction; {@link OwnedObjectOptions.catalogAutoIndexes} is the way out.
  */
-function makeObjectName(name1: string, name2: string, label: string): string {
+export function makeObjectName(name1: string, name2: string, label: string): string {
   const b1 = utf8.encode(name1);
   const b2 = utf8.encode(name2);
 
@@ -110,10 +110,19 @@ export interface TimescaleOwnedObjects {
    *
    * Present only for names this module derived, so a `CREATE INDEX` reusing a derived name can be
    * checked against its definition instead of filtered on the name alone. Names supplied through
-   * {@link OwnedObjectOptions.knownAutoIndexes} are catalog truth and are deliberately absent here,
-   * since there is nothing to second-guess.
+   * {@link OwnedObjectOptions.catalogAutoIndexes} are catalog truth and are deliberately absent
+   * here, since there is nothing to second-guess.
    */
   readonly autoIndexColumns: ReadonlyMap<string, readonly string[]>;
+  /**
+   * The hypertable each RECONSTRUCTED auto index belongs to, keyed as in {@link autoIndexes}.
+   *
+   * Index names are unique per schema, not per table, so a reconstructed name says nothing about
+   * which table a `CREATE INDEX` targets. Without this, `CREATE INDEX "readings_time_idx" ON
+   * "audit" ("time")` — a user's index on an ordinary table — matched name and columns and was
+   * filtered as TimescaleDB's.
+   */
+  readonly autoIndexTables: ReadonlyMap<string, string>;
   /** Schema-qualified continuous-aggregate view names. */
   readonly continuousAggregates: ReadonlySet<string>;
   /** The schema an unqualified statement resolves against. */
@@ -131,28 +140,36 @@ export interface OwnedObjectOptions {
    */
   readonly defaultSchema?: string;
   /**
-   * Auto-index names read from the catalog, REPLACING reconstruction entirely.
+   * Auto-index names read from the catalog, PER HYPERTABLE, keyed by schema-qualified hypertable
+   * (`public.readings`, case preserved). See `readCatalogAutoIndexes`.
    *
    * {@link makeObjectName} reproduces Postgres's generated-name algorithm for the common case, but
-   * it cannot know about collision suffixes, nor about indexes created by a `create_hypertable`
-   * call that this library did not emit. A caller introspecting a live database can pass the real
-   * names instead.
+   * it cannot know about collision suffixes (#286), nor about indexes created by a
+   * `create_hypertable` call that this library did not emit. For a hypertable that already exists,
+   * the catalog can.
    *
-   * Supplying this **replaces** the reconstructed set rather than adding to it, and that is the
-   * whole point. Collision suffixes exist precisely because the reconstructed name was already
-   * taken — by a USER's index. Unioning the two would filter both the real auto index
-   * (`..._time_idx1`) and the user's own `..._time_idx`, silently deleting their DDL. So when this
-   * is provided it must be the complete, authoritative list for every hypertable in `state`.
+   * For a hypertable WITH an entry, the entry **replaces** reconstruction — even an empty entry,
+   * which means "the catalog was asked and there is none". Collision suffixes exist precisely
+   * because the reconstructed name was already taken by a USER's index, so unioning the two would
+   * filter both the real auto index (`..._time_idx1`) and the user's own `..._time_idx`, silently
+   * deleting their DDL.
+   *
+   * A hypertable WITHOUT an entry — one this migration is about to create — is reconstructed: there
+   * is nothing to read yet, and a collision there is harmless because TypeORM cannot propose
+   * dropping an index that does not exist. Replacement is per hypertable, never all-or-nothing: an
+   * earlier revision replaced the whole set, which left every NEW hypertable unprotected as soon as
+   * one existing one had been read.
    */
-  readonly knownAutoIndexes?: readonly string[];
+  readonly catalogAutoIndexes?: ReadonlyMap<string, readonly string[]>;
 }
 
 /**
  * Derive the owned-object set from introspected state.
  *
- * Auto-index names are reconstructed rather than read from the catalog because the composer also
- * runs against the DESIRED plan, where a hypertable may not exist yet. TimescaleDB's convention is
- * `<table>_<timecolumn>_idx`, truncated to Postgres's identifier limit.
+ * Auto-index names come from {@link OwnedObjectOptions.catalogAutoIndexes} for hypertables that
+ * exist, and are reconstructed for the rest — a hypertable the migration is about to create has
+ * nothing to read yet. TimescaleDB's convention is `<table>_<timecolumn>_idx`, truncated to
+ * Postgres's identifier limit.
  */
 export function timescaleOwnedObjects(
   state: SchemaStateIR,
@@ -164,17 +181,19 @@ export function timescaleOwnedObjects(
   const hypertables = new Set<string>();
   const autoIndexes = new Set<string>();
   const autoIndexColumns = new Map<string, readonly string[]>();
+  const autoIndexTables = new Map<string, string>();
 
-  // Catalog names REPLACE reconstruction — see OwnedObjectOptions.knownAutoIndexes. Unioning them
-  // would filter the user's own index whenever a collision suffix was the reason for supplying
-  // catalog names in the first place.
-  const fromCatalog = options.knownAutoIndexes !== undefined;
+  // Catalog names REPLACE reconstruction for the hypertable they belong to — see
+  // OwnedObjectOptions.catalogAutoIndexes. Unioning them would filter the user's own index whenever
+  // a collision suffix was the reason the catalog was read in the first place.
+  const catalog = options.catalogAutoIndexes ?? new Map<string, readonly string[]>();
 
   for (const ht of state.hypertables) {
     const parsed = parseCatalogName(ht.table);
-    hypertables.add(key(parsed, defaultSchema));
+    const htKey = key(parsed, defaultSchema);
+    hypertables.add(htKey);
 
-    if (fromCatalog) continue;
+    if (catalog.has(htKey)) continue;
 
     // ONLY the time index is reconstructed.
     //
@@ -190,7 +209,7 @@ export function timescaleOwnedObjects(
     // hypertables it manages the composite does not exist. A previous revision derived it anyway,
     // which would have filtered a user's own `<table>_<space>_<time>_idx` — over-filtering, the
     // silent direction. Reconstruction therefore covers only what this library itself creates;
-    // anything else must come from the catalog via `knownAutoIndexes`.
+    // anything else must come from the catalog via `catalogAutoIndexes`.
     for (const dim of ht.dimensions) {
       if (dim.kind !== 'time') continue;
       const k = key(
@@ -199,16 +218,24 @@ export function timescaleOwnedObjects(
       );
       autoIndexes.add(k);
       autoIndexColumns.set(k, [dim.column]);
+      autoIndexTables.set(k, htKey);
     }
   }
 
-  for (const known of options.knownAutoIndexes ?? []) autoIndexes.add(qualify(known));
+  for (const names of catalog.values()) for (const known of names) autoIndexes.add(qualify(known));
 
   const continuousAggregates = new Set(
     (state.continuousAggregates ?? []).map((c) => qualify(c.viewName)),
   );
 
-  return { hypertables, autoIndexes, autoIndexColumns, continuousAggregates, defaultSchema };
+  return {
+    hypertables,
+    autoIndexes,
+    autoIndexColumns,
+    autoIndexTables,
+    continuousAggregates,
+    defaultSchema,
+  };
 }
 
 /** What the filter decided about one statement. */
@@ -572,17 +599,24 @@ export function classifyTypeormStatement(
     // Nothing stops a user declaring `@Index('readings_time_idx', ['value'])` on a new hypertable:
     // the desired-state name collides, but the index is theirs. Filtering it by name alone silently
     // dropped their index and substituted TimescaleDB's. Names that came from the catalog
-    // (`knownAutoIndexes`) are authoritative and skip this check.
+    // (`catalogAutoIndexes`) are authoritative and skip this check.
     const expected = owned.autoIndexColumns.get(qualified);
     if (isCreateIndex && expected !== undefined) {
-      const mismatch = autoIndexMismatch(sql, tail, expected);
+      const onTable = parseQualified(tail?.groups?.['table'] ?? '');
+      const owner = owned.autoIndexTables.get(qualified);
+      const mismatch =
+        owner !== undefined && key(onTable, owned.defaultSchema) !== owner
+          ? `this one is on ${key(onTable, owned.defaultSchema)}, not on the hypertable ${owner}`
+          : autoIndexMismatch(sql, tail, expected);
       if (mismatch !== undefined) {
         return {
           verdict: 'unclassified',
           reason:
             `${raw} has the name create_hypertable() would generate for the time index on ` +
-            `(${expected.join(', ')}), but ${mismatch}. Keeping it would collide with the index ` +
-            'create_hypertable() creates; dropping it would lose yours. Rename yours to resolve',
+            `(${expected.join(', ')}), but ${mismatch}. Until the hypertable exists there is no ` +
+            'catalog to say which index is whose, so this filter cannot tell yours from the one ' +
+            'create_hypertable() will create. Rename yours, or create the hypertable first and ' +
+            'generate again against the resulting catalog',
         };
       }
     }

@@ -3,6 +3,7 @@ import 'reflect-metadata';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DataSource } from 'typeorm';
 import type { SchemaStateIR } from '@blueprime/timescaledb-core';
+import type { FileWriter } from '../src/cli/index.js';
 
 // `pullSchema` reads the database through `introspect()`. Mocking that one seam lets every
 // behaviour below be driven from a hand-built IR, with no container and no live DB — the real-DB
@@ -56,12 +57,24 @@ function collectLogger(): {
 }
 
 function collectWriter(): {
-  writer: { mkdirp: (d: string) => void; write: (p: string, c: string) => void };
+  writer: FileWriter;
   files: { path: string; content: string }[];
 } {
   const files: { path: string; content: string }[] = [];
   return {
-    writer: { mkdirp: () => undefined, write: (path, content) => files.push({ path, content }) },
+    writer: {
+      mkdirp: () => undefined,
+      exists: (path) => files.some((f) => f.path === path),
+      create: (path, content) => {
+        if (files.some((f) => f.path === path)) throw new Error(`EEXIST: ${path}`);
+        files.push({ path, content });
+      },
+      remove: (path) =>
+        files.splice(
+          files.findIndex((f) => f.path === path),
+          1,
+        ),
+    },
     files,
   };
 }
@@ -111,6 +124,47 @@ describe('pullSchema', () => {
     expect(result.migration.up.join('\n')).toContain('create_hypertable');
   });
 
+  it('a pulled baseline keeps its POLICY statements idempotent, so its down removes no policy (#298)', async () => {
+    // Its policy statements skip what is there, so a down that removed them would take objects
+    // this migration never created. (Aggregates are different: see the next test.)
+    introspectMock.mockResolvedValue(FULL_IR);
+    const { migration } = await pullSchema(fakeDataSource, { timestamp: 1_760_000_000_000 });
+    expect(migration.ownership).toBe('unproven');
+    expect(migration.up.join('\n')).not.toContain('if_not_exists => FALSE');
+    expect(migration.down.join('\n')).not.toMatch(/remove_\w+_policy/);
+    expect(migration.down.join('\n')).toContain('not removing the retention policy on %');
+  });
+
+  it('reproduces an aggregate with a strict raw CREATE, and its down never drops it', async () => {
+    introspectMock.mockResolvedValue({
+      ...FULL_IR,
+      continuousAggregates: [
+        {
+          viewName: 'public.metrics_hourly',
+          source: 'public.metrics',
+          hierarchical: false,
+          materializedOnly: true,
+          definition:
+            "SELECT time_bucket('1 hour'::interval, metrics.ts) AS bucket, count(*) AS n FROM metrics GROUP BY (time_bucket('1 hour'::interval, metrics.ts))",
+        },
+      ],
+    } satisfies SchemaStateIR);
+    const { migration } = await pullSchema(fakeDataSource, { timestamp: 1_760_000_000_000 });
+    const create = migration.up.find((s) => s.startsWith('CREATE MATERIALIZED VIEW'));
+    // Strict: replaying the baseline against the database it was read from FAILS on the aggregate
+    // rather than skipping it — the baseline is not fully idempotent.
+    expect(create).toBeDefined();
+    expect(create).not.toContain('IF NOT EXISTS');
+    expect(migration.down.join('\n')).not.toContain('DROP MATERIALIZED VIEW');
+    // ...and the inverse is not silently omitted: it is the aggregate-specific notice.
+    const notice = migration.down.find(
+      (s) => s.includes('RAISE NOTICE') && s.includes('continuous aggregate'),
+    );
+    expect(notice).toBeDefined();
+    expect(notice).toContain('metrics_hourly');
+    expect(notice).toContain('reverting would lose data');
+  });
+
   it('classifies every step (safety comes from the operation, not the caller)', async () => {
     introspectMock.mockResolvedValue(FULL_IR);
     const { plan } = await pullSchema(fakeDataSource);
@@ -143,6 +197,9 @@ describe('formatPullCoverage', () => {
     const report = formatPullCoverage(coverage);
     // A coverage report that only listed detected omissions would imply the rest is a full copy.
     expect(report).toContain(PULL_BASE_DDL_CAVEAT);
+    // #292: the caveat points at the composed path rather than leaving the gap a dead end.
+    expect(PULL_BASE_DDL_CAVEAT).toMatch(/generate --with-typeorm/);
+    expect(PULL_BASE_DDL_CAVEAT).toMatch(/generateComposedMigration/);
     expect(report).toContain('not reproduced:             none');
   });
 
@@ -189,9 +246,33 @@ describe('pullCommand', () => {
       writer,
     );
 
-    expect(files[0]?.path).toBe(join('db', '1760000000000-Adopted.sql'));
+    // One direction per file (#298): the .sql is safe to run end to end.
+    expect(files.map((f) => f.path)).toEqual([
+      join('db', '1760000000000-Adopted.sql'),
+      join('db', '1760000000000-Adopted.sql.down'),
+    ]);
     expect(files[0]?.content).toContain('create_hypertable');
+    expect(files[0]?.content).toContain('(UP)');
     expect(files[0]?.content).not.toContain('MigrationInterface');
+    expect(files[1]?.content).toContain('(DOWN)');
+    expect(files[1]?.content).not.toContain('create_hypertable');
+  });
+
+  it('refuses to overwrite an existing migration (#298)', async () => {
+    introspectMock.mockResolvedValue(FULL_IR);
+    const { logger } = collectLogger();
+    const { writer, files } = collectWriter();
+    const path = join('migrations', '1760000000000-Timescale.ts');
+    files.push({ path, content: 'MINE' });
+    await expect(
+      pullCommand(
+        fakeDataSource,
+        logger,
+        { outDir: 'migrations', timestamp: 1_760_000_000_000 },
+        writer,
+      ),
+    ).rejects.toThrow(/Refusing to overwrite an existing migration/);
+    expect(files).toEqual([{ path, content: 'MINE' }]);
   });
 
   it('returns partial and warns loudly when the reproduction is incomplete', async () => {
@@ -346,7 +427,12 @@ describe('pullCommand — write is opt-out, so a preview leaves no file behind',
     const written: string[] = [];
     return {
       written,
-      writer: { mkdirp: () => undefined, write: (path: string) => written.push(path) },
+      writer: {
+        mkdirp: () => undefined,
+        exists: () => false,
+        create: (path: string) => written.push(path),
+        remove: () => undefined,
+      },
     };
   }
 

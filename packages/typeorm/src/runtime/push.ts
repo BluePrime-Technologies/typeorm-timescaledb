@@ -7,6 +7,7 @@ import {
   type Plan,
   type PlanAdvisory,
   type PlanStep,
+  type SchemaStateIR,
 } from '@blueprime/timescaledb-core';
 import { introspect } from './introspect.js';
 import { compileDesiredState } from './desired-state.js';
@@ -108,36 +109,7 @@ export async function pushSchema(
   dataSource: DataSource,
   options: PushOptions = {},
 ): Promise<PushResult> {
-  const current = await introspect(dataSource);
-  const desired = compileDesiredState(dataSource, {
-    ...(options.continuousAggregates !== undefined && {
-      continuousAggregates: options.continuousAggregates,
-    }),
-  });
-  const renames = collectRenames(dataSource);
-  const diffed = diffSchemaState(current, desired, {
-    renames,
-    allowDrops: options.allowDrops ?? false,
-    continuousAggregateRecreate: options.continuousAggregateRecreate ?? 'advise',
-  });
-
-  // An OMITTED list means no aggregate was compared — which the diff cannot detect, since an empty
-  // desired list is indistinguishable from "this project declares none". Only this layer knows the
-  // difference, so the advisory has to be raised here. Without it, option B (pass the list
-  // explicitly) would silently reinstate the false-green for anyone who forgets the export.
-  const listAbsent = options.continuousAggregates === undefined;
-  // When the umbrella advisory fires, drop the diff's per-view "exists but is not declared" notes:
-  // they say the same thing once per aggregate, so a project with 12 of them got 13 paragraphs for
-  // one fact. (The diff still emits them on its own, for callers that compose the pipeline by hand
-  // and never reach this function — that is the case they exist for.)
-  const fromDiff = (diffed.advisories ?? []).filter(
-    (a) => !(listAbsent && a.kind === 'not-compared'),
-  );
-  const advisories: PlanAdvisory[] = [
-    ...(listAbsent ? [CAGG_LIST_ABSENT_ADVISORY] : []),
-    ...fromDiff,
-  ];
-  const plan: Plan = { ...diffed, ...(advisories.length > 0 && { advisories }) };
+  const { plan } = await previewPushPlan(dataSource, options);
 
   if (options.apply !== true || isEmptyPlan(plan)) {
     return { plan, applied: false, statements: [], heldBack: [] };
@@ -195,4 +167,55 @@ export async function pushSchema(
     ...(options.allowRefused === true && { allowRefuseByDefault: true }),
   });
   return { plan, applied: true, statements: result.statements, heldBack };
+}
+
+/**
+ * The plan `pushSchema` would compute, together with the two states it was computed FROM.
+ *
+ * Internal. `generateComposedMigration` derives TimescaleDB ownership from the same `current` and
+ * `desired` the plan came from; introspecting a second time gave the two halves of one migration
+ * two different views of the database.
+ */
+export async function previewPushPlan(
+  dataSource: DataSource,
+  options: Pick<
+    PushOptions,
+    'allowDrops' | 'continuousAggregateRecreate' | 'continuousAggregates'
+  > = {},
+): Promise<{
+  readonly plan: Plan;
+  readonly current: SchemaStateIR;
+  readonly desired: SchemaStateIR;
+}> {
+  const current = await introspect(dataSource);
+  const desired = compileDesiredState(dataSource, {
+    ...(options.continuousAggregates !== undefined && {
+      continuousAggregates: options.continuousAggregates,
+    }),
+  });
+  const renames = collectRenames(dataSource);
+  const diffed = diffSchemaState(current, desired, {
+    renames,
+    allowDrops: options.allowDrops ?? false,
+    continuousAggregateRecreate: options.continuousAggregateRecreate ?? 'advise',
+  });
+
+  // An OMITTED list means no aggregate was compared — which the diff cannot detect, since an empty
+  // desired list is indistinguishable from "this project declares none". Only this layer knows the
+  // difference, so the advisory has to be raised here. Without it, option B (pass the list
+  // explicitly) would silently reinstate the false-green for anyone who forgets the export.
+  const listAbsent = options.continuousAggregates === undefined;
+  // When the umbrella advisory fires, drop the diff's per-view "exists but is not declared" notes:
+  // they say the same thing once per aggregate, so a project with 12 of them got 13 paragraphs for
+  // one fact. (The diff still emits them on its own, for callers that compose the pipeline by hand
+  // and never reach this function — that is the case they exist for.)
+  const fromDiff = (diffed.advisories ?? []).filter(
+    (a) => !(listAbsent && a.kind === 'not-compared'),
+  );
+  const advisories: PlanAdvisory[] = [
+    ...(listAbsent ? [CAGG_LIST_ABSENT_ADVISORY] : []),
+    ...fromDiff,
+  ];
+  const plan: Plan = { ...diffed, ...(advisories.length > 0 && { advisories }) };
+  return { plan, current, desired };
 }

@@ -11,6 +11,7 @@ export {
   removeRetentionPolicySQL,
   removeCompressionPolicySQL,
   TIMESCALEDB_PRESENCE_SQL,
+  unprovenOwnershipNotice,
 } from './hypertable.js';
 export {
   createContinuousAggregateSQL,

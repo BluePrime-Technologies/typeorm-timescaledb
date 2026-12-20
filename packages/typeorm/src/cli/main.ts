@@ -3,6 +3,7 @@
 // loading any user DataSource/entities (their app entrypoint may import it elsewhere).
 import 'reflect-metadata';
 import {
+  generateComposedMigrationFile,
   generateMigrationFile,
   revertMigrationCommand,
   runMigrationsCommand,
@@ -14,6 +15,8 @@ import {
   exitCodeForMix,
   mixCommand,
   exitCodeForPull,
+  exitCodeForStatus,
+  readExistingTimescaleLayer,
   type Logger,
 } from './commands.js';
 import { parseArgs, USAGE } from './args.js';
@@ -48,16 +51,37 @@ async function main(argv: readonly string[]): Promise<void> {
   try {
     switch (args.command) {
       case 'generate': {
+        if (args.withTypeorm) {
+          const composed = await generateComposedMigrationFile(
+            dataSource,
+            {
+              outDir: args.outDir,
+              ...(args.name !== undefined && { name: args.name }),
+              output: args.output,
+              strict: args.strict,
+              ...caggs,
+            },
+            logger,
+          );
+          logger.log(
+            composed === null
+              ? 'Nothing to generate: neither TypeORM nor the TimescaleDB layer has a change.'
+              : `Generated migration: ${composed.paths.join(', ')}`,
+          );
+          break;
+        }
         const result = generateMigrationFile(dataSource, {
           outDir: args.outDir,
           ...(args.name !== undefined && { name: args.name }),
           output: args.output,
           ...caggs,
+          // What already exists, so `down` never drops or removes an object `up` skipped (#298).
+          existing: await readExistingTimescaleLayer(dataSource),
         });
         logger.log(
           result === null
-            ? 'No @Hypertable entities found on this DataSource — nothing to generate.'
-            : `Generated migration: ${result.path}`,
+            ? 'Nothing to generate: no @Hypertable entities, or everything they declare already exists.'
+            : `Generated migration: ${result.paths.join(', ')}`,
         );
         break;
       }
@@ -68,7 +92,7 @@ async function main(argv: readonly string[]): Promise<void> {
         await revertMigrationCommand(dataSource, logger);
         break;
       case 'status':
-        await statusCommand(dataSource, logger);
+        process.exitCode = exitCodeForStatus(await statusCommand(dataSource, logger));
         break;
       case 'check': {
         const drift = await checkCommand(dataSource, logger, {

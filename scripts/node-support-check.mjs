@@ -14,17 +14,73 @@
  * Run it under whichever Node you want to certify:
  *   node scripts/node-support-check.mjs        (after `pnpm build`)
  */
-import { execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stopGroup, workspaceGuard } from './process-group.mjs';
 import { readFileSync } from 'node:fs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
-function run(cmd, args, opts = {}) {
-  return execFileSync(cmd, args, { stdio: 'pipe', encoding: 'utf8', ...opts });
+/**
+ * The running subprocess's PROCESS GROUP. Kept apart from the child object on purpose: the direct
+ * child exiting does not mean its descendants did (npm's scripts, a postinstall that ignores
+ * SIGTERM), so the group — not the child — is what must be gone before anything is removed.
+ */
+let currentGroup;
+let interrupted = false;
+/**
+ * Run a command ASYNCHRONOUSLY. A synchronous child (execFileSync) blocks the event loop, so a
+ * SIGINT/SIGTERM handler cannot run until the child is done — `npm install` would keep going and
+ * the script would then carry on and exit 0. Resolves with { code, stdout, stderr } once the child
+ * AND every descendant left in its group are gone.
+ */
+function spawnCollect(cmd, args, opts = {}) {
+  return new Promise((done, fail) => {
+    const child = spawn(cmd, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true, // its own process group, so a signal reaches npm's descendants too
+      ...opts,
+    });
+    currentGroup = child.pid;
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (d) => (stdout += d));
+    child.stderr.setEncoding('utf8').on('data', (d) => (stderr += d));
+    child.on('error', (err) => {
+      currentGroup = undefined;
+      fail(err);
+    });
+    child.on('close', async (code, signal) => {
+      // Interrupted: the signal handler owns the exit, after the whole group is gone. Never let
+      // the caller treat a killed child as a result and carry on.
+      if (interrupted) return;
+      // A descendant left running (e.g. backgrounded) must not outlive its step.
+      const reaped = child.pid ? await stopGroup(child.pid) : true;
+      // A signal may have arrived DURING that wait. Re-check, or the next subprocess would start
+      // after the signal handler decided there was nothing left to stop.
+      if (interrupted) return;
+      currentGroup = undefined;
+      if (!reaped) {
+        workGuard.keep(`${cmd}: process group ${child.pid} survived SIGKILL`);
+        fail(new Error(`${cmd}: process group ${child.pid} survived SIGKILL`));
+        return;
+      }
+      done({ code: code ?? (signal ? 128 : 1), stdout, stderr });
+    });
+  });
+}
+/** As execFileSync: the stdout of a successful run, or a thrown error carrying stdout/stderr. */
+async function run(cmd, args, opts = {}) {
+  const r = await spawnCollect(cmd, args, opts);
+  if (r.code !== 0) {
+    const err = new Error(`${cmd} ${args.join(' ')} exited ${r.code}\n${r.stderr}`);
+    Object.assign(err, r);
+    throw err;
+  }
+  return r.stdout;
 }
 function assert(cond, message) {
   if (!cond) {
@@ -58,24 +114,64 @@ assert(
   `${process.version} is outside the declared range ^20.19.0 || >=22.12.0 — nothing to certify`,
 );
 
-const packDir = mkdtempSync(join(tmpdir(), 'tsdb-nodesupport-pack-'));
-const projectDir = mkdtempSync(join(tmpdir(), 'tsdb-nodesupport-proj-'));
+// ONE temporary parent, cleaned up from the moment it exists: on a pass, a failed assertion
+// (process.exit), a thrown error, or Ctrl-C / SIGTERM (which otherwise skip 'exit' handlers).
+// Except when a subprocess survived SIGKILL: its directory is then KEPT (and its path printed),
+// never deleted under a process that may still be using it.
+const workDir = mkdtempSync(join(tmpdir(), 'tsdb-nodesupport-'));
+const workGuard = workspaceGuard(workDir, {
+  log: (m) => console.error(`node-support-check: ${m}`),
+});
+if (process.env.KEEP_NODE_SUPPORT_TMP === '1') workGuard.keep('KEEP_NODE_SUPPORT_TMP=1');
+process.on('exit', () => workGuard.cleanup());
+let stopping;
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    interrupted = true;
+    // Forward to the subprocess's whole group, wait until every member is gone (SIGKILL after the
+    // grace period), and only then exit 130 — so the 'exit' clean-up never removes a directory a
+    // signal-resistant descendant is still writing into.
+    stopping ??= (async () => {
+      const pgid = currentGroup;
+      if (pgid && !(await stopGroup(pgid, sig))) {
+        workGuard.keep(`process group ${pgid} survived SIGKILL`);
+      }
+      process.exit(130);
+    })();
+  });
+}
+const packDir = join(workDir, 'pack');
+const projectDir = join(workDir, 'proj');
+mkdirSync(projectDir);
 mkdirSync(packDir, { recursive: true });
 
 const coreTarball = join(packDir, tarballName(join(root, 'packages/core/package.json')));
 const typeormTarball = join(packDir, tarballName(join(root, 'packages/typeorm/package.json')));
+// @blueprime/cross-store declares the same `engines` range, so its Node 20 claim needs the same proof.
+const crossStoreTarball = join(
+  packDir,
+  tarballName(join(root, 'packages/cross-store/package.json')),
+);
 
-run('pnpm', ['--dir', join(root, 'packages/core'), 'pack', '--pack-destination', packDir]);
-run('pnpm', ['--dir', join(root, 'packages/typeorm'), 'pack', '--pack-destination', packDir]);
+await run('pnpm', ['--dir', join(root, 'packages/core'), 'pack', '--pack-destination', packDir]);
+await run('pnpm', ['--dir', join(root, 'packages/typeorm'), 'pack', '--pack-destination', packDir]);
+await run('pnpm', [
+  '--dir',
+  join(root, 'packages/cross-store'),
+  'pack',
+  '--pack-destination',
+  packDir,
+]);
 assert(existsSync(coreTarball), `expected core tarball at ${coreTarball}`);
 assert(existsSync(typeormTarball), `expected typeorm tarball at ${typeormTarball}`);
+assert(existsSync(crossStoreTarball), `expected cross-store tarball at ${crossStoreTarball}`);
 
 writeFileSync(
   join(projectDir, 'package.json'),
   JSON.stringify({ name: 'node-support-check', private: true, type: 'module' }, null, 2),
 );
 
-run(
+await run(
   'npm',
   [
     'install',
@@ -84,9 +180,14 @@ run(
     '--no-fund',
     coreTarball,
     typeormTarball,
+    crossStoreTarball,
     'typeorm@0.3.20',
     'pg@8',
     'reflect-metadata@0.2.2',
+    // Peers of the ./nestjs entrypoint, so it is exercised on this runtime too.
+    '@nestjs/common@11',
+    '@nestjs/core@11',
+    'rxjs@7',
   ],
   { cwd: projectDir },
 );
@@ -103,6 +204,25 @@ import * as core from '@blueprime/timescaledb-core';
 if (typeof pkg.createTimescale !== 'function') throw new Error('missing createTimescale');
 if (typeof pkg.diffSchemaState !== 'function') throw new Error('missing diffSchemaState re-export');
 if (typeof core.createHypertableSQL !== 'function') throw new Error('missing core SQL export');
+const nest = await import('typeorm-timescaledb/nestjs');
+if (typeof nest.TimescaleModule !== 'function') throw new Error('missing NestJS TimescaleModule');
+
+// cross-store: every entrypoint, plus logic that runs on this runtime rather than mere resolution.
+const xs = await import('@blueprime/cross-store');
+const xsTypeorm = await import('@blueprime/cross-store/typeorm');
+const xsPrisma = await import('@blueprime/cross-store/prisma');
+if (typeof xs.ReferenceRegistry !== 'function') throw new Error('missing cross-store ReferenceRegistry');
+if (typeof xsTypeorm.DataSourceAdapter !== 'function') throw new Error('missing cross-store/typeorm DataSourceAdapter');
+if (typeof xsPrisma.PrismaAdapter !== 'function') throw new Error('missing cross-store/prisma PrismaAdapter');
+const sql = xsPrisma.buildFindManySql({
+  table: 'public.sensor',
+  column: 'id',
+  columnType: 'uuid',
+  ids: ['00000000-0000-0000-0000-000000000001'],
+});
+if (typeof sql?.text !== 'string' || !sql.text.includes('ANY($1::uuid[])')) {
+  throw new Error('cross-store buildFindManySql produced unexpected SQL on this runtime: ' + JSON.stringify(sql));
+}
 
 const d = \`SELECT time_bucket('01:00:00'::interval, "time") AS bucket, sensor_id, avg(value) AS avg_value
   FROM sensor_reading GROUP BY (time_bucket('01:00:00'::interval, "time")), sensor_id;\`;
@@ -113,41 +233,49 @@ if (core.caggFacetsEqual(facets, wider)) throw new Error('drift not detected on 
 console.log('runtime check OK');
 `,
 );
-const out = run('node', ['check.mjs'], { cwd: projectDir });
+const out = await run('node', ['check.mjs'], { cwd: projectDir });
 assert(out.includes('runtime check OK'), `runtime check did not report OK: ${out}`);
+
+// The CommonJS build is a separate artifact (dist/cjs); require() it on this runtime as well.
+writeFileSync(
+  join(projectDir, 'check.cjs'),
+  `
+require('reflect-metadata');
+// Resolution first: Node can require() an ES module too, so the exports alone would not prove the
+// CommonJS artifact (dist/cjs) is the one a require() gets.
+for (const id of ['typeorm-timescaledb', 'typeorm-timescaledb/nestjs', '@blueprime/timescaledb-core']) {
+  const resolved = require.resolve(id);
+  if (!/[\\\\/]dist[\\\\/]cjs[\\\\/]/.test(resolved)) {
+    throw new Error(id + ' resolved to ' + resolved + ' under require(), not dist/cjs');
+  }
+}
+const pkg = require('typeorm-timescaledb');
+const nest = require('typeorm-timescaledb/nestjs');
+const core = require('@blueprime/timescaledb-core');
+if (typeof pkg.createTimescale !== 'function') throw new Error('missing CJS createTimescale');
+if (typeof nest.TimescaleModule !== 'function') throw new Error('missing CJS TimescaleModule');
+if (typeof core.createHypertableSQL !== 'function') throw new Error('missing CJS core export');
+console.log('cjs check OK');
+`,
+);
+const cjsOut = await run('node', ['check.cjs'], { cwd: projectDir });
+assert(cjsOut.includes('cjs check OK'), `CJS check did not report OK: ${cjsOut}`);
 
 // The deprecation notice must fire on the deprecated leg and stay silent elsewhere. A notice that
 // never actually prints is the same as not having one.
 const binPath = join(projectDir, 'node_modules', '.bin', 'typeorm-timescaledb');
 
 // Capture STDERR specifically: the notice is written there on purpose so that piping `check`
-// output into a parser stays unaffected. Redirecting stdout to /dev/null proves it is on the
+// output into a parser stays unaffected. Reading the two streams separately proves it is on the
 // stream we claim, not merely somewhere in the output.
-function cliStderr(args) {
-  try {
-    return execFileSync(`"${binPath}" ${args} 2>&1 1>/dev/null`, {
-      cwd: projectDir,
-      encoding: 'utf8',
-      shell: true,
-    });
-  } catch (err) {
-    return String(err.stdout ?? '') + String(err.stderr ?? '');
-  }
-}
-
-const helpStderr = cliStderr('--help');
+const help = await spawnCollect(binPath, ['--help'], { cwd: projectDir });
+const helpStderr = help.stderr;
 
 // The Node 22 leg asserts a NEGATIVE ("no deprecation notice"), which a CLI that printed nothing —
 // or did not run at all — would satisfy vacuously. Anchor it on a positive first: the bin must
 // actually have produced its usage text on STDOUT. This also proves the notice is on the other
 // stream rather than merely absent.
-const helpStdout = (() => {
-  try {
-    return execFileSync(binPath, ['--help'], { cwd: projectDir, encoding: 'utf8', stdio: 'pipe' });
-  } catch (err) {
-    return String(err.stdout ?? '');
-  }
-})();
+const helpStdout = help.stdout;
 assert(
   helpStdout.includes('Usage:'),
   `the CLI produced no usage text on stdout, so the deprecation assertions below would be vacuous: ${JSON.stringify(helpStdout.slice(0, 200))}`,

@@ -64,6 +64,10 @@ function singular(unit: string): string {
  * precondition in the module header.
  */
 export function canonicalizeInterval(value: IntervalOrInt): string {
+  return intervalKey(value, false);
+}
+
+function intervalKey(value: IntervalOrInt, structural: boolean): string {
   if (typeof value === 'number') {
     if (!Number.isInteger(value)) return `raw:${String(value)}`;
     return `int:${value}`;
@@ -117,8 +121,25 @@ export function canonicalizeInterval(value: IntervalOrInt): string {
     i += 2;
   }
 
+  if (structural) return `iv:${months.toString()}:${days.toString()}:${micros.toString()}`;
   const total = months * USECS_PER_MONTH + days * USECS_PER_DAY + micros;
   return `us:${total.toString()}`;
+}
+
+/**
+ * STRUCTURAL equality: months, days and microseconds compared separately, so `1 month` ≠ `30 days`
+ * and `1 day` ≠ `24 hours`. PostgreSQL's `=` (and {@link intervalsEqual}) folds them together, which
+ * is right for drift detection but wrong where the TEXT is what gets applied: `now() - '1 month'`
+ * and `now() - '30 days'` are different instants on most dates (and `1 day` vs `24 hours` across a
+ * DST change), so treating them as the same threshold would call a real retention change
+ * "schedule-only" and safe (#300). Spelling still does not matter: `1 day` and `1 days` are identical.
+ */
+export function intervalsIdentical(
+  a: IntervalOrInt | undefined,
+  b: IntervalOrInt | undefined,
+): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return intervalKey(a, true) === intervalKey(b, true);
 }
 
 /** Two intervals are equal iff their canonical keys match (Postgres `=` semantics). */

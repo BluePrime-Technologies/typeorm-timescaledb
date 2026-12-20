@@ -2,7 +2,7 @@
   "name": "typeorm-timescaledb-monorepo",
   "version": "0.0.0",
   "private": true,
-  "description": "Monorepo for typeorm-timescaledb \u2014 a multi-DataSource-safe TimescaleDB integration for TypeORM.",
+  "description": "Monorepo for typeorm-timescaledb — a multi-DataSource-safe TimescaleDB integration for TypeORM.",
   "type": "module",
   "packageManager": "pnpm@10.12.1",
   "engines": {
@@ -14,15 +14,19 @@
     "test:unit": "turbo run test:unit",
     "test:package-smoke": "node scripts/package-smoke-test.mjs",
     "typecheck": "turbo run typecheck",
-    "lint": "eslint .",
+    "lint": "sh scripts/malware-guard.sh . && eslint .",
     "format": "prettier --write .",
     "check:version-claims": "node scripts/check-version-claims.mjs",
+    "check:turbo-env": "node scripts/check-turbo-env.mjs",
+    "test:scripts": "vitest run --dir scripts",
     "format:check": "prettier --check .",
-    "test:node-support": "node scripts/node-support-check.mjs"
+    "test:node-support": "node scripts/node-support-check.mjs",
+    "ci:local": "node scripts/ci-local.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.4.1",
     "eslint": "^10.9.1",
+    "marked": "^18.4.2",
     "prettier": "^3.9.6",
     "turbo": "^2.10.12",
     "typescript": "^5.9.3",

@@ -13,7 +13,7 @@
     },
     "test": {
       "dependsOn": ["^build"],
-      "env": ["TIMESCALE_IMAGE"],
+      "env": ["TIMESCALE_IMAGE", "TIMESCALE_TOOLKIT_IMAGE"],
       "cache": false
     }
   }

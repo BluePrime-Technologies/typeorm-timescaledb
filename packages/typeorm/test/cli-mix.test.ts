@@ -36,7 +36,18 @@ describe('mix — argument contract', () => {
   });
 
   it('takes the file options its pull half needs', () => {
-    const a = parseArgs(['mix', '-d', 'ds.ts', '-o', 'out', '--output', 'sql', '-n', 'Adopt']);
+    const a = parseArgs([
+      'mix',
+      '--apply',
+      '-d',
+      'ds.ts',
+      '-o',
+      'out',
+      '--output',
+      'sql',
+      '-n',
+      'Adopt',
+    ]);
     expect([a.outDir, a.output, a.name]).toEqual(['out', 'sql', 'Adopt']);
   });
 });

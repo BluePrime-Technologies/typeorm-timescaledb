@@ -7,10 +7,15 @@ import {
   alterRetentionPolicySQL,
   createHypertableSQL,
   renameHypertableSQL,
+  removeRetentionPolicySQL,
+  removeCompressionPolicySQL,
   TimescaleError,
   TimescaleErrorCode,
+  classifyOperation,
   type MigrationStatement,
+  unprovenOwnershipNotice,
 } from '../src/index.js';
+import { intervalsIdentical } from '../src/normalize.js';
 
 /** Join atomic statements for substring assertions. */
 const upSql = (s: MigrationStatement): string => s.up.join('\n');
@@ -336,6 +341,25 @@ describe('core SQL builders — audit regressions', () => {
     expect(down.trimEnd().endsWith('$tsdb_notice$;')).toBe(true);
   });
 
+  it('unprovenOwnershipNotice is a no-op DO block naming the object, never a removal (#298)', () => {
+    const sql = unprovenOwnershipNotice('the retention policy on', "public.o'brien");
+    expect(sql.startsWith('DO $tsdb_notice$ BEGIN RAISE NOTICE ')).toBe(true);
+    expect(sql.endsWith(' END $tsdb_notice$;')).toBe(true);
+    expect(sql.split('$tsdb_notice$')).toHaveLength(3);
+    expect(sql).toContain(
+      "'timescaledb: not removing the retention policy on % — up leaves an existing one in place",
+    );
+    // A `%` in `what` is escaped, so the format string keeps exactly ONE placeholder for the ident.
+    const pct = unprovenOwnershipNotice('the 50% policy on', 't');
+    expect(pct).toContain('the 50%% policy on %');
+    expect(pct.match(/(?<!%)%(?!%)/g)).toHaveLength(1);
+    // The identifier is a quoted LITERAL argument to %, with its quote doubled.
+    expect(sql).toContain(", 'public.o''brien'; END");
+    expect(sql).not.toMatch(/remove_|DROP /);
+    // An identifier carrying the tag itself is refused rather than emitted unclosable.
+    expect(() => unprovenOwnershipNotice('x', 'a$tsdb_notice$b')).toThrow(/reserved dollar-quote/);
+  });
+
   it('rejects a NEGATIVE threshold in a policy alter (would drop the whole hypertable)', () => {
     // add_retention_policy(drop_after => INTERVAL '-30 days') is accepted by TimescaleDB and drops
     // every chunk older than now() + 30 days — i.e. everything — on the next job run.
@@ -345,10 +369,52 @@ describe('core SQL builders — audit regressions', () => {
     expect(() =>
       alterCompressionPolicySQL({ table: 'public.m', from: '7 days', to: '-1 day' }),
     ).toThrow(TimescaleError);
-    // and a zero threshold is equally meaningless
+    // and a zero RETENTION threshold is equally destructive
     expect(() =>
       alterRetentionPolicySQL({ table: 'public.m', from: '90 days', to: '0 days' }),
     ).toThrow(TimescaleError);
+  });
+
+  describe('threshold rules are consistent across add / alter / remove (#300)', () => {
+    // Installed values follow the policy kind (retention > 0, compression >= 0); values read back
+    // from the database only need to be >= 0, or a policy that exists could never be changed.
+    it('refuses a zero retention on ADD, as alter already did', () => {
+      expect(() => addRetentionPolicySQL({ table: 'm', dropAfter: '0 days' })).toThrow(
+        TimescaleError,
+      );
+      expect(() => addRetentionPolicySQL({ table: 'm', dropAfter: '-1 day' })).toThrow(
+        TimescaleError,
+      );
+    });
+
+    it('accepts a zero compression threshold on add AND alter ("compress immediately")', () => {
+      expect(() => addColumnstorePolicySQL({ table: 'm', after: '0 days' })).not.toThrow();
+      expect(() =>
+        alterCompressionPolicySQL({ table: 'm', from: '7 days', to: '0 days' }),
+      ).not.toThrow();
+      expect(() =>
+        alterCompressionPolicySQL({ table: 'm', from: '0 days', to: '7 days' }),
+      ).not.toThrow();
+    });
+
+    it('lets an existing zero threshold be altered or removed', () => {
+      expect(() =>
+        alterRetentionPolicySQL({ table: 'm', from: '0 days', to: '30 days' }),
+      ).not.toThrow();
+      expect(() => removeRetentionPolicySQL({ table: 'm', restoreAfter: '0 days' })).not.toThrow();
+      expect(() =>
+        removeCompressionPolicySQL({ table: 'm', restoreAfter: '0 days' }),
+      ).not.toThrow();
+    });
+
+    it('still refuses a negative value read back', () => {
+      expect(() => removeRetentionPolicySQL({ table: 'm', restoreAfter: '-1 day' })).toThrow(
+        TimescaleError,
+      );
+      expect(() => alterCompressionPolicySQL({ table: 'm', from: '-1 day', to: '7 days' })).toThrow(
+        TimescaleError,
+      );
+    });
   });
 
   it('preserves a customized schedule_interval across a remove-then-add policy alter', () => {
@@ -386,5 +452,87 @@ describe('core SQL builders — audit regressions', () => {
       to: { segmentBy: ['a'], orderBy: [{ column: 'ts', direction: 'DESC' }] },
     });
     expect(stmt.inspect).toContain('orderby_desc');
+  });
+});
+
+describe('a calendar threshold is never "the same" as a fixed one for safety (#300)', () => {
+  it('1 month → 30 days is NOT a schedule-only retention alter', () => {
+    const op = {
+      kind: 'alterRetentionPolicy',
+      table: 'public.metric',
+      from: '1 month',
+      to: '30 days',
+      scheduleInterval: '6 hours',
+      fromScheduleInterval: '1 day',
+    } as const;
+    expect(classifyOperation(op).safety).not.toBe('online-safe');
+    // ...and its down() does not re-install the old threshold as if nothing could be dropped.
+    expect(alterRetentionPolicySQL(op).down.join('\n')).not.toContain("INTERVAL '1 month'");
+  });
+
+  it('1 day → 24 hours is not identical either (DST), while spelling variants are', () => {
+    expect(intervalsIdentical('1 day', '24 hours')).toBe(false);
+    expect(intervalsIdentical('1 day', '1 days')).toBe(true);
+    expect(intervalsIdentical('2 hours', '02:00:00')).toBe(true);
+    expect(intervalsIdentical('1 month', '30 days')).toBe(false);
+  });
+});
+
+describe('policy alters never silently re-enable a paused job (Codex review, #300)', () => {
+  it('a schedule-only alter reschedules the existing job in place with alter_job', () => {
+    for (const [build, proc] of [
+      [alterRetentionPolicySQL, 'policy_retention'],
+      [alterCompressionPolicySQL, 'policy_compression'],
+    ] as const) {
+      const stmt = build({
+        table: 'app.metric',
+        from: '90 days',
+        to: '90 days',
+        scheduleInterval: '6 hours',
+        fromScheduleInterval: '1 day',
+      });
+      expect(stmt.up).toHaveLength(1);
+      expect(stmt.up[0]).toBe(
+        `DO $tsdb_notice$ DECLARE jid integer; BEGIN SELECT job_id INTO jid FROM timescaledb_information.jobs ` +
+          `WHERE proc_name = '${proc}' AND hypertable_schema = 'app' AND hypertable_name = 'metric'; ` +
+          `IF NOT FOUND THEN RAISE EXCEPTION 'timescaledb: no ${proc} job on % to reschedule', '"app"."metric"'; END IF; ` +
+          `PERFORM alter_job(jid, schedule_interval => INTERVAL '6 hours'); END $tsdb_notice$;`,
+      );
+      expect(stmt.down.join('\n')).toContain(
+        "PERFORM alter_job(jid, schedule_interval => INTERVAL '1 day')",
+      );
+      expect([...stmt.up, ...stmt.down].join('\n')).not.toMatch(/remove_|add_/);
+    }
+  });
+
+  it('a threshold alter refuses to replace a paused job, in both directions', () => {
+    const ret = alterRetentionPolicySQL({ table: 'public.m', from: '365 days', to: '90 days' });
+    const comp = alterCompressionPolicySQL({ table: 'public.m', from: '7 days', to: '30 days' });
+    for (const [stmt, proc] of [
+      [ret, 'policy_retention'],
+      [comp, 'policy_compression'],
+    ] as const) {
+      // The guard runs FIRST: before the remove, never after the new (enabled) job exists.
+      expect(stmt.up[0]).toContain(`proc_name = '${proc}'`);
+      expect(stmt.up[0]).toContain('AND NOT scheduled) THEN RAISE EXCEPTION');
+      expect(stmt.up[1]).toMatch(/remove_(retention|columnstore)_policy/);
+      expect(stmt.down[0]).toContain('AND NOT scheduled) THEN RAISE EXCEPTION');
+    }
+  });
+
+  it('a threshold+schedule alter with identical spelling but no schedule still takes the guarded path', () => {
+    const stmt = alterRetentionPolicySQL({ table: 'public.m', from: '90 days', to: '90 days' });
+    expect(stmt.up[0]).toContain('NOT scheduled');
+  });
+
+  it('refuses a schedule-only alter with an invalid schedule at build time', () => {
+    expect(() =>
+      alterRetentionPolicySQL({
+        table: 'public.m',
+        from: '90 days',
+        to: '90 days',
+        scheduleInterval: "1 day'); DROP TABLE x; --",
+      }),
+    ).toThrow();
   });
 });

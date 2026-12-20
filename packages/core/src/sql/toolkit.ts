@@ -64,6 +64,7 @@ const CANDLESTICK_ACCESSORS: ReadonlySet<string> = new Set([
  * aggregate fragment must already be safe (built via {@link candlestickAggExpr}).
  */
 export function candlestickAccessorExpr(accessor: CandlestickAccessor, aggExpr: string): string {
+  assertSafeFragment(aggExpr, 'aggExpr');
   if (!CANDLESTICK_ACCESSORS.has(accessor)) {
     // Defensive: TS already constrains the union, but guard the SQL boundary too.
     throw new TimescaleError(
@@ -167,6 +168,7 @@ export function statsAccessor1DExpr(
   aggExpr: string,
   method?: StatsMethod,
 ): string {
+  assertSafeFragment(aggExpr, 'aggExpr');
   if (!STATS_1D_ACCESSORS.has(accessor)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -248,6 +250,7 @@ export function statsAccessor2DExpr(
   aggExpr: string,
   method?: StatsMethod,
 ): string {
+  assertSafeFragment(aggExpr, 'aggExpr');
   if (!STATS_2D_ACCESSORS.has(accessor)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -276,6 +279,7 @@ export function percentileAggExpr(valueColumn: string): string {
  * `aggExpr` must already be safe (built via {@link percentileAggExpr}).
  */
 export function approxPercentileExpr(percentile: number, aggExpr: string): string {
+  assertSafeFragment(aggExpr, 'aggExpr');
   if (
     typeof percentile !== 'number' ||
     !Number.isFinite(percentile) ||
@@ -296,6 +300,7 @@ export function approxPercentileExpr(percentile: number, aggExpr: string): strin
  * `value`. `aggExpr` must already be safe (built via {@link percentileAggExpr}).
  */
 export function approxPercentileRankExpr(value: number, aggExpr: string): string {
+  assertSafeFragment(aggExpr, 'aggExpr');
   return `approx_percentile_rank(${numericLiteral(value, 'percentile rank value')}, ${aggExpr})`;
 }
 
@@ -313,6 +318,7 @@ export function percentileSketchAccessorExpr(
   accessor: PercentileSketchAccessor,
   aggExpr: string,
 ): string {
+  assertSafeFragment(aggExpr, 'aggExpr');
   if (!PERCENTILE_SKETCH_ACCESSORS.has(accessor)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -347,6 +353,7 @@ const TDIGEST_ACCESSORS: ReadonlySet<string> = new Set(['mean', 'min_val', 'max_
  * e.g. `mean(tdigest(100,"v"))`. The accessor is allow-listed; `aggExpr` must already be safe.
  */
 export function tdigestAccessorExpr(accessor: TDigestAccessor, aggExpr: string): string {
+  assertSafeFragment(aggExpr, 'aggExpr');
   if (!TDIGEST_ACCESSORS.has(accessor)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -422,6 +429,7 @@ const COUNTER_ACCESSORS: ReadonlySet<string> = new Set([
  * they require the bounded `counter_agg(ts, value, bounds)` form and a method argument.
  */
 export function counterAccessorExpr(accessor: CounterAccessor, aggExpr: string): string {
+  assertSafeFragment(aggExpr, 'aggExpr');
   if (!COUNTER_ACCESSORS.has(accessor)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -485,6 +493,7 @@ const TIME_WEIGHT_ACCESSORS: ReadonlySet<string> = new Set([
  * `average(time_weight('Linear',"ts","v"))`. `aggExpr` must already be safe.
  */
 export function timeWeightAccessorExpr(accessor: TimeWeightAccessor, aggExpr: string): string {
+  assertSafeFragment(aggExpr, 'aggExpr');
   if (!TIME_WEIGHT_ACCESSORS.has(accessor)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -515,6 +524,7 @@ const INTEGRAL_UNITS: ReadonlySet<string> = new Set([
  * {@link timeWeightAggExpr}).
  */
 export function timeWeightIntegralExpr(aggExpr: string, unit: IntegralUnit = 'second'): string {
+  assertSafeFragment(aggExpr, 'aggExpr');
   if (!INTEGRAL_UNITS.has(unit)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -712,6 +722,7 @@ const HEARTBEAT_ACCESSORS: ReadonlySet<string> = new Set([
 
 /** Wrap a `heartbeat_agg` summary in an allow-listed scalar accessor. `aggExpr` must be safe. */
 export function heartbeatAccessorExpr(accessor: HeartbeatAccessor, aggExpr: string): string {
+  assertSafeFragment(aggExpr, 'aggExpr');
   if (!HEARTBEAT_ACCESSORS.has(accessor)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,

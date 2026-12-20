@@ -1,6 +1,6 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
-import { CliError, CONFIG_FILENAME, FLAG_ALIASES, BOOLEAN_FLAGS } from './args.js';
+import { CliError, CONFIG_FILENAME, FLAG_ALIASES, BOOLEAN_FLAGS, isOptionLike } from './args.js';
 
 // CONFIG_FILENAME is declared in args.ts and re-exported here so `config.ts` is the one import
 // site for config concerns. See the note on its declaration for why it lives there.
@@ -29,9 +29,20 @@ export interface TimescaleConfig {
    * `'apply'` is deliberately NOT settable here — see {@link FILE_SETTABLE_CAGG_RECREATE}.
    */
   readonly continuousAggregateRecreate?: string;
+  /** `generate` composes TypeORM's schema diff with the TimescaleDB layer (`--with-typeorm`). */
+  readonly withTypeorm?: boolean;
 }
 
-const CONFIG_KEYS = ['dataSource', 'outDir', 'output', 'continuousAggregateRecreate'] as const;
+const CONFIG_KEYS = [
+  'dataSource',
+  'outDir',
+  'output',
+  'continuousAggregateRecreate',
+  'withTypeorm',
+] as const;
+
+/** Keys whose value is a boolean; every other key takes a string. */
+const BOOLEAN_KEYS: readonly string[] = ['withTypeorm'];
 
 /**
  * Values of `continuousAggregateRecreate` a FILE may set.
@@ -133,7 +144,7 @@ export function loadConfigFile(path: string): TimescaleConfig {
   }
 
   const entries = Object.entries(parsed as Record<string, unknown>);
-  const config: Record<string, string> = {};
+  const config: Record<string, string | boolean> = {};
 
   for (const [key, value] of entries) {
     if ((SAFETY_KEYS as readonly string[]).includes(key)) {
@@ -151,6 +162,15 @@ export function loadConfigFile(path: string): TimescaleConfig {
       throw new CliError(
         `Unknown key "${key}" in ${path} (expected one of: ${CONFIG_KEYS.join(', ')}).`,
       );
+    }
+    if (BOOLEAN_KEYS.includes(key)) {
+      if (typeof value !== 'boolean') {
+        throw new CliError(
+          `Config key "${key}" in ${path} must be true or false, got ${JSON.stringify(value)}.`,
+        );
+      }
+      config[key] = value;
+      continue;
     }
     if (typeof value !== 'string') {
       throw new CliError(`Config key "${key}" in ${path} must be a string, got ${typeof value}.`);
@@ -267,22 +287,37 @@ export function extractConfigPath(argv: readonly string[]): string | undefined {
     const eq = token.indexOf('=');
     const flag = eq === -1 ? token : token.slice(0, eq);
     if (flag !== '--config' && FLAG_ALIASES[flag] !== undefined && eq === -1) {
-      i++; // consume its value
+      // Share the ARITY RULE, not just the tables. `parseArgs` refuses to read an option-like
+      // token as a flag's value; consuming it here anyway made the two parsers disagree about what
+      // a token IS — the exact bug the comment above was written about, reintroduced from the
+      // other side when #263 tightened `parseArgs` alone (#266).
+      //
+      // Not consuming is the conservative half: this pre-scan deliberately does not validate, so
+      // it must not swallow a `--config` that the real parser would go on to reject. `parseArgs`
+      // still produces the authoritative error a moment later; the only thing that changes here is
+      // that the pre-scan stops silently losing the config file first.
+      if (!isOptionLike(argv[i + 1])) {
+        i++; // consume its value
+      }
       continue;
     }
     if (BOOLEAN_FLAGS[flag] !== undefined) continue;
 
+    // A malformed `--config` is REPORTED BY `parseArgs`, not here. This pre-scan used to throw,
+    // which pre-empted the real parser with a worse message: once the arity rule above stopped
+    // swallowing option-like tokens, `generate -d --config` reached this branch and reported
+    // "Option --config requires a value" when the actual mistake was `-d` having no value.
+    // `parseArgs` names the offending flag correctly in every one of these cases, so returning
+    // `undefined` and letting it speak is both simpler and more accurate — and it restores what
+    // this function's own contract says: it "deliberately does not validate".
     if (token === '--config') {
       const value = argv[i + 1];
-      if (value === undefined || value.length === 0 || value.startsWith('-')) {
-        throw new CliError('Option --config requires a value.');
-      }
+      if (value === undefined || value.length === 0 || isOptionLike(value)) return undefined;
       return value;
     }
     if (token.startsWith('--config=')) {
       const value = token.slice('--config='.length);
-      if (value.length === 0) throw new CliError('Option --config requires a value.');
-      return value;
+      return value.length === 0 ? undefined : value;
     }
   }
   return undefined;

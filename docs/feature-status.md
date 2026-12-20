@@ -142,8 +142,9 @@ your entities, and converges it, with every step safety-classified:
   flags (`--apply`, `--allow-drops`, `--allow-refused`) are deliberately **not** configurable.
 - **Continuous aggregates in the diff** — compiled into the desired state and diffed
   additively, wired into `check`/`push`, with an explicit advisory for what was not compared.
-- **Recompress planner** — a columnstore change against compressed chunks is planned as
-  decompress → alter → recompress instead of applying to future chunks only.
+- **Recompress planner** — the columnstore `ALTER` applies to future chunks only; afterwards
+  `planRecompression` lists the chunks still compressed under the old layout, and
+  `applyRecompression` (explicitly confirmed) decompresses and recompresses them.
 - **Plan linter** — `lintPlan(plan)` statically flags destructive and lock-taking steps
   (`TSDB001`…), with `formatLintFindings` for CLI output.
 - **Audit** — 41 numbered findings plus 6 found by reviewing the fixes. See the
@@ -164,8 +165,8 @@ gap where documented API was not reachable from the installed package:
   drift on an aggregate nobody touched. A shape the parser cannot read falls back to the honest
   `not-compared` advisory — never a guess.
 - **Opt-in convergence** — `--cagg-recreate advise|plan|apply`
-  (`DiffOptions.continuousAggregateRecreate`). `advise` is the default and is unchanged 0.7.x
-  behaviour. `plan` SHOWS the recreate step and never runs it, while the rest of the plan still
+  (`DiffOptions.continuousAggregateRecreate`). `advise` is the default: it reports the drift as a
+  blocking advisory (so `check` exits non-zero) and emits no step. `plan` SHOWS the recreate step and never runs it, while the rest of the plan still
   applies. `apply` runs it and requires `--allow-refused` as a second, independent gate. `apply` is
   **not** settable from `timescaledb.config.json`, because a committed file must never
   pre-authorise a destructive run for whoever types the command next. A `plan`-mode plan throws if
@@ -181,7 +182,7 @@ gap where documented API was not reachable from the installed package:
 ignored, because a detected definition difference is a blocking advisory. No plan step is emitted
 by default; only the exit code changes.
 
-**Deprecated in 0.8.0:** Node 20 (EOL 2026-04-30). Still supported this release, removed in 0.9.0;
+**Deprecated in 0.8.0:** Node 20 (EOL 2026-04-30). Still supported through 0.9.x, removed in 0.10.0;
 the CLI warns on stderr.
 
 **Not in 0.8.0:** the TypeORM composition workflow of #235 ("one command, one migration"). Slices
@@ -194,7 +195,7 @@ and CI:
 
 - TimescaleDB `>= 2.18`.
 - TypeORM `^0.3.20 || ^1.0.0`.
-- Node `^20.19.0 || >=22.12.0`. Node 20 is **deprecated** (end of life 2026-04-30) and support is removed in 0.9.0; the CLI warns when it runs on it.
+- Node `^20.19.0 || >=22.12.0`. Node 20 is **deprecated** (end of life 2026-04-30) and support is removed in 0.10.0; the CLI warns when it runs on it.
 - NestJS peers are optional and support the ranges declared in
   `packages/typeorm/package.json`.
 
@@ -205,6 +206,10 @@ ranges over shorthand wording.
 
 The following items are product direction, not shipped functionality:
 
+- One migration for TypeORM's tables and the TimescaleDB layer (#235):
+  `generateComposedMigration` and `generate --with-typeorm` / `--strict`. Merged
+  on `main` for the next release; not in any published version yet. Converting
+  a table that already holds rows is not supported (#290).
 - Continuous aggregates — `@RollupColumn` ergonomic sugar (and an avg-rollup helper) for
   hierarchical CAGGs is still planned. (Hierarchical rollups already work today via
   `@AggregateColumn`, e.g. `{ fn: 'sum', column: 'sum_v' }`; `@RollupColumn` would only add
@@ -213,7 +218,6 @@ The following items are product direction, not shipped functionality:
   toolkit's `toolkit_experimental` schema, so they are not yet surfaced as stable
   constructs.
 - Other stable Toolkit aggregates not listed in the 0.3.0 / 0.4.0 release scope.
-- Destructive auto-migrations (dropping a hypertable, disabling a columnstore).
 - Automatic, UNPROMPTED convergence of a changed continuous-aggregate definition.
   The definition IS compared structurally and a difference is reported as drift.
   Converging it is available behind an explicit opt-in
@@ -238,10 +242,13 @@ the chunk interval, and the columnstore segment-by/order-by configuration;
 resolve renames; and — only when drops are explicitly enabled — remove retention
 and compression policies (both reversible).
 
-It deliberately does NOT perform destructive changes: dropping a hypertable or
-disabling a columnstore is never emitted. Continuous aggregates are diffed
+It never drops a hypertable or disables a columnstore — neither is ever emitted.
+The one destructive step it can emit is the opt-in continuous-aggregate recreate
+below. Continuous aggregates are diffed
 ADDITIVELY — a declared aggregate the database lacks is created and a missing
-refresh policy attached, but an existing one is never dropped or recreated. Its
+refresh policy attached, but an existing one is never dropped or recreated by
+default; it is recreated (DROP + CREATE, discarding materialized rows) only with
+`--cagg-recreate apply` plus `--allow-refused`. Its
 definition IS compared structurally — a changed bucket width, group-key set,
 aggregate list, output-column name or source relation is reported as drift and
 makes `check` exit non-zero, while a definition the parser cannot read falls back
@@ -250,22 +257,27 @@ reconciled in place. Every such gap is named in the command's output (`Not compa
 `Not auto-converged:`) rather than silently ignored, and an unconvergeable
 divergence still makes `check` exit non-zero.
 
-For now, removals or altering operations should be handled through hand-written
-migrations. Public copy should keep this distinction clear.
+Hand-written migrations remain the path for everything outside that list:
+destructive changes, space-dimension changes, converting a populated table, and
+objects created outside this package. Public copy should keep this distinction
+clear.
 
 ## Unsupported by design
 
 Some behavior is intentionally not offered and is not on the roadmap:
 
-- **Automatic destructive migrations** — auto-dropping, truncating, or rewriting
-  live data or existing TimescaleDB objects. This is **Unsupported** and **not
-  planned**. Generated `down()` behavior is always non-destructive; any
-  destructive change to existing objects is **Manual** and must be written and
-  reviewed by hand.
+- **Automatic destructive migrations** — UNPROMPTED dropping, truncating, or
+  rewriting of live data or existing TimescaleDB objects. This is
+  **Unsupported** and **not planned**. Generated `down()` behavior is always
+  non-destructive. Dropping a hypertable or disabling a columnstore is never
+  emitted and is **Manual**.
 
-The shipped diff/reconcile engine covers only safe, reviewable changes. It must
-not be described — now or as a future capability — as generating destructive
-migrations automatically.
+The one destructive operation the engine can emit is recreating a continuous
+aggregate whose definition drifted (DROP + CREATE, discarding its materialized
+rows), and only on explicit request (`--cagg-recreate apply`), classified
+`refuse-by-default` so `push` still needs `--allow-refused` to run it. The engine
+must not be described — now or as a future capability — as generating
+destructive migrations automatically.
 
 ## Copy guidance
 
@@ -275,7 +287,8 @@ Use wording like:
 - `The 0.3.0 release scope adds typed helpers for the stable Toolkit aggregate families implemented in this package, including stats/regression, UddSketch percentiles, counters, time-weight, state tracking, MCV/top-N, and heartbeat/liveness.`
 - `0.4.0 adds continuous aggregates (including hierarchical CAGGs and refresh policies), downsampling (LTTB/ASAP), informational views and the jobs API, and T-Digest percentiles.`
 - `0.6.0 adds the migration engine: live-database introspection, a safety-classified diff against your entities, a `check` CI drift gate, SQL/TypeScript migration emitters, a fluent schema builder, and guarded direct apply.`
-- `Experimental toolkit aggregates, stable Toolkit aggregates not listed in the docs, validated cross-store references, destructive auto-migrations, and `@RollupColumn` sugar are planned but not shipped yet.`
+- `Experimental toolkit aggregates, stable Toolkit aggregates not listed in the docs, and `@RollupColumn` sugar are planned but not shipped yet.`
+- `Destructive auto-migrations (dropping a hypertable, disabling a columnstore) are unsupported by design and not planned.`
 - `A drifted continuous-aggregate definition is detected structurally and can be converged behind the explicit --cagg-recreate opt-in; it is never converged by default.`
 
 Avoid wording like:

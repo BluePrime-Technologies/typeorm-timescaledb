@@ -120,10 +120,14 @@ describe.skipIf(!IMAGE)('M4.4b pull — live round-trip', () => {
     expect(after.continuousAggregates).toEqual(before.continuousAggregates);
   }, 300_000);
 
-  it('emits a down() that removes the policies it added without dropping any object', async () => {
+  it('emits a down() that removes no policy and drops no object (#298)', async () => {
     const { migration } = await pullSchema(source);
     const down = migration.down.join('\n');
-    expect(down).toContain('remove_retention_policy');
+    // Its policy statements are idempotent, so down cannot prove it created them: a NOTICE, not a
+    // removal (#298). It used to remove them, including from a database it did not create.
+    expect(migration.ownership).toBe('unproven');
+    expect(down).not.toMatch(/remove_\w+_policy/);
+    expect(down).toContain('not removing the retention policy on %');
     // Reverting must never destroy data. The earlier version of this test only checked
     // `drop_chunks` and `DROP TABLE` — neither of which matches `DROP MATERIALIZED VIEW`, so it
     // kept passing while `down()` dropped a pulled CAGG whose materialized rows may be the only

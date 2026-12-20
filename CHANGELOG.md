@@ -5,17 +5,289 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Both packages (`typeorm-timescaledb` and `@blueprime/timescaledb-core`) are versioned
-and released in lockstep.
+and released in lockstep. `@blueprime/cross-store` is versioned **independently** and keeps its own
+[CHANGELOG](packages/cross-store/CHANGELOG.md); cross-store changes recorded below before it split
+out are kept as history.
 
 ## [Unreleased]
+
+### Added
+
+- **`generateComposedMigration(dataSource, options?)` — one migration for TypeORM's tables AND the
+  TimescaleDB layer** (M4.5, #235). Until now a new hypertable needed two generators run by hand
+  and merged: TypeORM's `migration:generate` for the table, this package for the conversion, and the
+  conversion only works once the table exists. The composed migration creates the tables first and
+  converts them after, and removes the statements TypeORM should never run against a hypertable —
+  above all the `DROP INDEX` of the time index `create_hypertable()` makes, which TypeORM proposes
+  on every run. Removed statements are returned in `filtered`, never dropped silently. Both halves
+  diff the live database, so a later run contains only the change. It refuses rather than return a
+  migration that would mislead: inexpressible drift, a `refuse-by-default` step, or an ambiguous
+  index. Rendered with `renderComposedMigration` (`.ts`) or `renderComposedMigrationSql` (`.sql`).
+  An existing ordinary table can be converted when it is empty; TimescaleDB's new time index name
+  is predicted, and a rollback that would collide with it, or that TimescaleDB would reject on the
+  hypertable the table stays, is refused or (outside `mode: 'strict'`) has the colliding inverse
+  removed and reported. Converting a table that already holds rows is not supported yet (#290).
+  (#288)
+- **`generate --with-typeorm` and `--strict`** — the composed migration from the CLI (#292). Writes
+  one `.ts` file, or with `--output sql` the forward `.sql` file plus a `.sql.down` rollback — named
+  so that no `*.sql` deploy loop can pick the rollback up as a forward migration. Never overwrites an
+  existing migration. Prints every TypeORM statement it removed with the reason (also on a no-change
+  run), reports statements that cannot run in a transaction and the `migrationsTransactionMode:
+'none'` setting they need, and writes nothing when neither half has a change. `--strict` refuses
+  instead of removing. The composed `down()` keeps TypeORM's own inverses, so rolling back a
+  migration that created a table drops it. Also `"withTypeorm": true` in
+  `timescaledb.config.json`. `pull`'s base-DDL caveat now points here.
+
+### Changed
+
+- **`generate --output sql` and `pull --output sql` write one direction per file** (#298):
+  `{timestamp}-{name}.sql` (up) and `{timestamp}-{name}.sql.down` (rollback), the convention
+  `generate --with-typeorm` already used. `renderTimescaleMigrationSql(migration, { section })`
+  renders one direction (default `up`).
+- **`generateTimescaleMigration` takes `existing`** (the `introspect()` state), and `generate`
+  passes it: objects already in the database are omitted from both `up` and `down`, and `up`
+  creates each policy and continuous aggregate only after asserting it is absent
+  (`if_not_exists => FALSE`, no `IF NOT EXISTS`) — it fails, rather than skips, one that appeared
+  between generating and running, so `down` never removes what it did not create. Without
+  `existing`, `up` stays idempotent and `down` no longer removes any policy or drops any continuous
+  aggregate — it raises a `NOTICE` instead. `GeneratedMigration.ownership` (`'asserted'` /
+  `'unproven'`) records which, and the rendered header states it. `planToMigration` takes the same
+  `ownership` option; `generate --with-typeorm` asserts, while `pull` keeps its policy statements
+  idempotent and so removes no policy on rollback (#298). A same-named existing continuous aggregate
+  over a different source is refused instead of silently adopted.
+- **`renderTimescaleMigrationSql` / `renderComposedMigrationSql` reject an unknown `section`**
+  instead of treating anything but `'up'` as the rollback (#298).
+- **`status` exits `2` when migrations are pending** (`0` when all are applied), so it can gate CI
+  like `check` (#298).
+- **`mix` refuses `-o`/`-n`/`--output` without `--apply`.** A preview writes no file, so the flags
+  were accepted and silently did nothing (#298).
+- **Node 20 support is now removed in 0.10.0, not 0.9.0.** 0.8.0 announced removal "in 0.9.0", but
+  0.9.0 still declares `^20.19.0 || >=22.12.0` and installs and runs on Node 20 — the CLI notice and
+  the docs would have told Node 20 users that the release they were running had dropped them. Node
+  20 stays deprecated (EOL 2026-04-30) and the CLI still warns; the notice, the docs and the
+  `NODE_SUPPORT_REMOVED_IN` constant now name 0.10.0, and a test fails if that constant ever names a
+  release that is not newer than the package. (#301)
+
+- **NestJS: `forRoot`/`forRootAsync` register the context globally by default** (`global: true`),
+  the `@nestjs/typeorm` convention. `forFeature` is always a separate dynamic module and could never
+  resolve a context registered with the old default `global: false` — not even when the two were
+  imported side by side, as the docs showed. `global: false` still scopes the context to the
+  importing module for apps that rely on it. (#299)
+- **NestJS: a `forRootAsync` factory result may no longer carry a disagreeing `name` or
+  `global`.** Both are read from the async options because the DI tokens exist before the factory
+  runs; a factory-returned `name: 'timeseries'` used to be ignored silently, registering the
+  context as `'default'`. It is now rejected at startup with the fix in the message. (#299)
+- **A schema-less entity is targeted in the connection's search schema, not an assumed `public`**
+  — in `check`, `push`, `mix`, `generate`, `assertSchema`, rename resolution and the
+  `listChunks` filter. TypeORM creates such a table in the search schema, so with a non-`public`
+  `search_path` these used to report drift that did not exist or target an unrelated `public`
+  table. Output for a `public` search schema is byte-identical. `generate --with-typeorm` no longer
+  needs to refuse this case: a composed migration generated under a non-`public` search schema
+  starts `up` and `down` with a guard that refuses to run under any other `current_schema()`,
+  because TypeORM's statements in it use unqualified names. A `defaultSchema` option that
+  disagrees with the connection's search schema is refused rather than guarded, and a connection
+  whose `search_path` names no existing schema (`current_schema()` is NULL) is refused instead of
+  targeting a schema literally named `null`. (#289, #299)
+
+### Fixed
+
+- **A `.sql` migration no longer rolls itself back.** `generate`/`pull --output sql` wrote `-- Up` and
+  `-- Down` into one file, and psql or any plain SQL runner executed both: running the file applied
+  the migration and then immediately reverted it. Shipped in 0.8.0 (#298).
+- **Rolling back a generated migration no longer destroys objects it did not create.** `up` uses
+  `CREATE MATERIALIZED VIEW IF NOT EXISTS` / `if_not_exists`, so it skips an aggregate or policy
+  that already exists, but `down` dropped and removed unconditionally: reverting a migration that
+  added a second continuous aggregate dropped the first, materialized data included. The same held
+  for refresh, retention and columnstore policies. The generated header also wrongly said `down`
+  "only removes policies" (#298).
+- **`generate` and `pull` never overwrite an existing migration file.** They created files with a
+  plain write; they now create exclusively, like `generate --with-typeorm`, and remove the first file
+  of a `.sql` pair if the second cannot be written (#298).
+- **`generate --with-typeorm` no longer silently discards a rollback index that is not the time
+  index.** A `down` `CREATE INDEX` holding the name `create_hypertable()` gives its time index was
+  always removed; that is only lossless for a plain b-tree on the time column alone. Another
+  column, an expression, a partial, `INCLUDE` or non-b-tree index is now refused with guidance
+  instead. The check reads the index from the catalog, since TypeORM's rebuilt statement omits
+  expression columns (#298).
+- **`generate` adds a declared space dimension to an existing hypertable** instead of skipping the
+  table, and on a hypertable whose columnstore is already enabled adds only the missing policy,
+  without re-asserting (and overwriting) its `segmentby`/`orderby` (#298).
+- **`generate` refuses an existing hypertable partitioned on another time column** than the entity
+  declares, instead of attaching retention or columnstore policies that would act on the wrong
+  timestamp, or one whose time dimension cannot be read; and `existing: null` (or any
+  non-`SchemaStateIR` value, down to a malformed entry) is rejected rather than read as an empty
+  database that the migration then claims to own (#298).
+- **`planToMigration(plan, { ownership: 'unproven' })` keeps every policy statement idempotent**,
+  even when an input step sets `ifNotExists: false` (#298).
+- **Generated headers state the rollback guarantee precisely**: `down` removes what `up` created by
+  name (so revert against the schema the migration left), an alteration's inverse may decline with a
+  `NOTICE`, and dropping an aggregate discards its materialized rows. The composed `.sql` header now
+  also carries the `psql -v ON_ERROR_STOP=1` guidance (#298).
+- **A composed migration name that ends in 13 digits keeps them.** Any 13-digit tail was stripped as
+  if it were the timestamp; now only the migration's own timestamp is (#298).
+- **CommonJS projects were invisible to the CLI.** The package ships ESM and CommonJS builds, and
+  the decorators kept their metadata in a module-scoped map: a CommonJS project's entities
+  (`require`d — the usual NestJS build) wrote into the CJS copy while the ESM CLI read the empty ESM
+  copy, so `check`, `push` and `generate` silently saw no hypertables. Metadata now lives in one
+  process-wide registry, and `instanceof TimescaleError` holds for an error thrown by either copy.
+  (#299)
+- **`getTimeBucket` used the default time column's PROPERTY name as SQL.** Under `@Column({ name })`
+  or a naming strategy the query referenced a column that does not exist (or the wrong one). It now
+  resolves the default exactly like an explicit `timeColumn`. Its refusal of `origin`/gap-fill on a
+  `timestamp without time zone` column now also covers the default column and a `Date` property
+  with no explicit type. (#299)
+- **Repository helpers ran outside the transaction under `manager.withRepository(repo)`.** They
+  captured the original repository, so `txRepo.getTimeBucket(...)` and every other hyperfunction
+  helper queried through the non-transactional manager. They now run against their receiver. (#299)
+- **Toolkit helpers no longer take a second pooled connection inside a transaction.** The
+  toolkit-presence check ran through `dataSource.query()`, so the first toolkit helper called in a
+  transaction waited for another connection and, on a small pool, timed out. It now runs on the
+  calling repository's manager. A probe that succeeds inside a transaction is not cached for the
+  DataSource, since that transaction may have created the extension and then roll back. (#299)
+- **The primary-key check compares physical columns**, so an embedded primary column that shares a
+  property name with the time column no longer satisfies it by name alone. (#299)
+- **NestJS: `forFeature` crashed the boot over a no-op context** (`forRootAsync` factory returning
+  `undefined`). Each repository now resolves `undefined`, as documented. The boot-time drift check
+  can also cover continuous aggregates via a new `continuousAggregates` option. (#299)
+- **`introspect()`'s continuous-aggregate fallback could never run.** The enriched catalog query and
+  its public-view fallback shared one transaction, so a server-side failure aborted it and the
+  fallback always died with `25P02`, while a bare `catch` discarded the real cause. The enriched
+  read now runs under a savepoint; if both fail, the error names both causes. (#299)
+- **An embedded column could hijack a hypertable column.** Property→column maps were keyed by the
+  leaf property name, so an embedded `audit.time` overwrote the top-level `time` and the hypertable
+  was partitioned on `auditTime`. Resolution is now by full property path; a leaf name shared by
+  several embedded columns is refused as ambiguous, as is a name that is one column's property and
+  another column's physical name. The error only suggests names that resolve back to themselves.
+  (#299)
+- `DesiredStateOptions` (the `compileDesiredState` options type) is exported. (#299)
+- **`-n --config <file>` no longer silently ignores the config file.** The CLI's config pre-scan
+  consumed an option-like token as the previous flag's value, so in `generate -n --config cfg.json`
+  `-n` swallowed `--config` and the file was never loaded. It now follows the same arity rule as the
+  argument parser, and a malformed `--config` is reported by the parser, naming the flag that is
+  actually missing its value. (#266)
+- **The version-claims release gate could pass vacuously.** It accepted any occurrence of the
+  current `MAJOR.MINOR` in a page, so a page that still described 0.8.x passed a 0.9 release because
+  it mentioned "removed in 0.9.0" (and `0.1` matches inside `20.19`). Each surface must now make a
+  specific, word-bounded current-line claim — the `What's in X.Y.x` heading, the
+  `current published release line (X.Y.x)` sentence. (#301)
+- **Documentation drift**: the API reference now documents continuous-aggregate diffing,
+  `DiffOptions.continuousAggregateRecreate`, `Plan.advisories` (and that `isEmptyPlan` ignores
+  them), `compileDesiredState`'s options, the `push`/`pull`/`mix` verbs and exit codes, and the
+  lint, push/pull and recompression exports; the README engine example imports from this package;
+  guides no longer send already auto-diffed changes to hand-written SQL; the "never destructive"
+  claims now name the opt-in continuous-aggregate recreate; and the 0.7.0 entry below no longer
+  describes the recompression planner as "decompress → alter → recompress" (the `ALTER` is applied
+  first and separately). (#301, #267)
+- **A collision-suffixed auto index (`readings_time_idx1`) is protected, and the user's index that
+  took the plain name is not.** When a user's index already held `<table>_<time>_idx` at conversion
+  time, Postgres named TimescaleDB's index `..._idx1`; the composer protected the reconstructed name
+  instead, so TypeORM's `DROP` of the real time index survived. For hypertables that already exist,
+  the name is now read from the catalog. (#286)
+- **Policy alter/remove keeps a tuned `schedule_interval`.** These ops remove and re-add the job,
+  which reset a cadence set with `alter_job` to TimescaleDB's default; the diff now carries the
+  current schedule through. When a declared schedule replaces it, `up` installs the new one and a
+  reversible `down` restores the original (new `fromScheduleInterval` on the alter inputs); a
+  retention lengthening keeps its non-destructive notice-only `down`. A schedule-only retention
+  change — the threshold identical, not merely equal under PostgreSQL `=` (`1 month` ≠ `30 days`,
+  whose current text is now kept) — is `online-safe` and rolled back exactly. It is applied in place
+  with `alter_job`, so the job keeps its id and a paused job stays paused. Declared schedules are
+  compared structurally too: `1 month` → `30 days` or `24:00:00` → `1 day` used to produce an empty
+  plan. (#300)
+- **A threshold alter refuses to replace a paused policy job.** Changing a retention or compression
+  threshold removes and re-adds the job, and the new job is enabled — a retention job paused with
+  `alter_job(…, scheduled => false)` came back and dropped the chunks the pause was holding. The
+  generated SQL now raises an exception first when the job is paused. (#300)
+- **One threshold rule per meaning.** `addRetentionPolicySQL` accepted a zero `dropAfter` (drop
+  every chunk on each run) that `alterRetentionPolicySQL` refused, and the alter/remove builders
+  refused a zero they had to read back — so such a policy could be installed but never changed or
+  removed. Installed retention must now be positive (compression may be zero); a value read back
+  from the database only has to be non-negative. **Breaking for a zero `dropAfter`.** (#300)
+- **`typeorm-timescaledb` depends on core as `^<version>`, not an exact pin** (`workspace:^`), so a
+  core patch release dedupes instead of installing a second copy. (#300)
+
+### Security
+
+- **The SQL lexer no longer assumes `standard_conforming_strings = on`.** With the setting `off`, a
+  backslash escapes a quote in a plain literal, so `'a\'';DROP TABLE x;--'` is a literal followed by
+  a real `;` — demonstrated on a live server — while the scan saw two harmless literals and passed
+  it. `findUnquotedToken` (behind `assertSafeFragment` and the continuous-aggregate body check) now
+  scans under both settings and refuses text that exposes a dangerous token, or ends unterminated,
+  under either reading. The cost: some valid text with a backslash before a quote inside a plain
+  literal is now refused — only where the two readings disagree about it, since its meaning depends
+  on a setting the library cannot see. (#300)
+- **The SQL lexer recognises non-ASCII dollar-quote tags.** PostgreSQL accepts `$é$…$é$` (its
+  tag start is `[A-Za-z\200-\377_]`); the ASCII-only pattern missed the tag, opened a `'` literal
+  inside it and hid a real separator. (#300)
+- **The SQL lexer follows a string continued across a newline.** PostgreSQL joins `'a'<newline>'b'`
+  and the continuation keeps the escape mode of the string it continues, so with
+  `standard_conforming_strings = on`, `E'x'<newline>'a\'' || 'b\'; SELECT …` ran the second
+  statement (verified on PG16) while both lexer passes scanned it clean. (#300)
+- **The SQL lexer refuses text with a lone UTF-16 surrogate.** Encoding the SQL as UTF-8 replaces
+  one with U+FFFD after the scan, so `$\uFFFD$ … $\uD800$` were two different dollar-quote tags to
+  the scan and the same tag on the wire — `$\uFFFD$x$\uD800$::text); SELECT 42; --$\uFFFD$` scanned
+  clean and ran a second statement. `findUnquotedToken` now returns `{ kind: 'malformed', index }`
+  (a new `LexResult` member) and `assertSafeFragment` throws `UNSAFE_FRAGMENT`; well-formed
+  supplementary-plane characters are unaffected. (#300)
+- **Eleven toolkit helpers now validate the fragment they wrap.** `candlestickAccessorExpr`,
+  `statsAccessor1DExpr`, `statsAccessor2DExpr`, `approxPercentileExpr`, `approxPercentileRankExpr`,
+  `percentileSketchAccessorExpr`, `tdigestAccessorExpr`, `counterAccessorExpr`,
+  `timeWeightAccessorExpr`, `timeWeightIntegralExpr` and `heartbeatAccessorExpr` interpolated
+  `aggExpr` verbatim while their siblings ran `assertSafeFragment`. A source-level test now fails if
+  any helper taking an `aggExpr` skips the check. (#300)
+- **Release workflows split into an unprivileged build job and a publish-only job.**
+  `id-token: write` was granted to the whole workflow, so install, build and test steps — which run
+  third-party devDependency code — could mint the OIDC token npm accepts for publishing. Only the
+  `publish` job holds it now, and it checks out and installs nothing. Before publishing anything it
+  checks every downloaded tarball against the tag: it reads the raw tar headers and accepts only
+  regular files and directories named `package/` plus single-`/`-separated segments (none empty,
+  `.` or `..`), each unique, and reads the manifest with npm's own `pacote` (npm strips the top
+  directory, so an `other/package.json` would otherwise replace the checked one). It publishes only
+  the paths it verified, because the build job's tag check reads the repository before install and
+  build run, and a compromised build dependency could otherwise rewrite the packed version. The
+  build job also runs the CI gates (format, version claims, lint, typecheck, unit, package smoke)
+  instead of assuming the tagged commit passed CI. (#300)
+- **Supply-chain gates that could not fail now can.** Dependency review blocks a PR that adds a
+  dependency with a high-severity advisory (it was `warn-only`); the malware guard runs before
+  `pnpm install` and `eslint` in CI's `lint-unit` job and in the root `lint` script, as its header
+  always claimed. (#300)
+
+### Internal
+
+- **`ci:local` no longer reports a pass for work it did not do, and no longer edits your checkout**
+  (#302). A job that cannot run (e.g. Docker is down), or with `--full-matrix` a matrix cell that
+  cannot, now exits 3 instead of 0 (`--allow-skip` to accept partial coverage); Ctrl-C exits 130.
+  The working tree is snapshotted into a separate temporary repository and every job and cell runs
+  in its own fresh clone of it, so the integration job's `pnpm add -D typeorm@<matrix>` no longer
+  rewrites both `package.json` files and `pnpm-lock.yaml`, and nothing in your repository — index,
+  refs, stash, config, hooks, worktrees, object store — is written by a step (ci-local's own Node
+  process still honours `NODE_V8_COVERAGE`, so keep that outside the checkout). Each clone is a genuine
+  depth-1 shallow clone, as the default `actions/checkout` gives (`HEAD^` unreachable,
+  `--is-shallow-repository` true), and any other `fetch-depth` is refused. A mid-job Node switch runs on a
+  local Node of that major (nvm or `CI_LOCAL_NODE_<major>`); the container fallback, which could not
+  reach Docker or carry the runner's tools, is gone, and a cell without its Node is reported with
+  the command to fix it. Matrices follow GitHub's `exclude` / `include` semantics; workflow and job
+  `env` and `defaults.run` apply. Anything it cannot reproduce faithfully is refused (exit 2) rather
+  than half-run: reusable workflows, dynamic matrices, `if:`, non-bash shells, non-ubuntu runners,
+  non-`matrix` expressions, Node pins finer than a major, `GITHUB_ENV`-style file commands, step
+  `continue-on-error`, `timeout-minutes`, sparse checkouts. Steps no longer inherit the checkout's
+  `node_modules/.bin` (also when reached through a symlinked path), npm lifecycle variables or
+  `BASH_ENV`; Ctrl-C stops the whole process tree, and a background process a step leaves behind is
+  stopped when its cell ends. `test:node-support` runs its installs asynchronously, so Ctrl-C /
+  SIGTERM reach them and it exits 130 instead of carrying on. The logic is in `ci-local-lib.mjs`, covered by `ci-local.test.mjs`.
+- **Release smoke checks cover what they claim** (#302). `test:package-smoke` imports and
+  typechecks `@blueprime/cross-store/prisma` (previously only its files were listed) and checks the
+  CLI's execute bit with `accessSync(X_OK)` — the old assertion could not fail. `test:node-support`
+  now installs and exercises `@blueprime/cross-store` on Node 20 and 22, which declares the same
+  `engines` range but was never run there, plus the `./nestjs` entrypoint and the CommonJS build.
 
 ## [0.8.0] - 2026-11-18
 
 ### Added
 
 - **A changed continuous-aggregate definition can now be CONVERGED, behind an explicit opt-in**
-  (`--cagg-recreate`, `DiffOptions.continuousAggregateRecreate`). Structural diffing (0.7.x) could
-  only _report_ the drift; TimescaleDB cannot `ALTER` a continuous aggregate's `SELECT`, so
+  (`--cagg-recreate`, `DiffOptions.continuousAggregateRecreate`). Structural diffing (below, also
+  new in 0.8.0 — 0.7.x did not structurally compare an aggregate's `SELECT`) on its own only
+  _reports_ the drift; TimescaleDB cannot `ALTER` a continuous aggregate's `SELECT`, so
   converging means DROP + CREATE and discards the materialized rows — which may be the only
   surviving copy of data whose source chunks retention has already dropped.
 
@@ -188,8 +460,10 @@ One behaviour change is **breaking for CI scripts**; see below.
   destructive run for everyone who later types the command.
 - **Continuous aggregates in the diff** — CAGGs are compiled into the desired state and diffed
   additively, wired into `check` and `push`, with an explicit advisory for what was _not_ compared.
-- **Decompress → alter → recompress planner** — a columnstore change against compressed chunks is
-  planned as an explicit three-phase operation instead of silently applying to future chunks only.
+- **Recompression planner** — after a columnstore change (which applies to future chunks only),
+  `planRecompression` lists the chunks still compressed under the old layout and
+  `applyRecompression` rewrites them (decompress, then compress under the current settings) as an
+  explicit, confirmed operation.
 - **Static plan linter** — `lintPlan(plan)` flags destructive and lock-taking steps (`TSDB001`…)
   before anything runs, with `formatLintFindings` for CLI output.
 - **`assertSafeFragment`** — validates the ~25 pass-through expression builders that previously

@@ -20,7 +20,7 @@ normal example `package.json` without changing the root monorepo lockfile.
 
 ## Prerequisites
 
-- Node `^20.19.0 || >=22.12.0`. Node 20 is **deprecated** (end of life 2026-04-30) and support is removed in 0.9.0; the CLI warns when it runs on it.
+- Node `^20.19.0 || >=22.12.0`. Node 20 is **deprecated** (end of life 2026-04-30) and support is removed in 0.10.0; the CLI warns when it runs on it.
 - Docker with Compose support.
 - npm.
 
@@ -107,6 +107,11 @@ Expected result: a timestamped TypeScript migration appears under
 ```txt
 1700000000000-Timescale.ts
 ```
+
+This example keeps the two steps separate so each is visible. In your own
+project, `typeorm-timescaledb generate --with-typeorm` replaces
+`table:create` + `migration:generate` with one migration that creates the table
+and then converts it.
 
 Run the generated migration:
 

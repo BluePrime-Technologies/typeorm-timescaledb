@@ -20,6 +20,16 @@ A typical NestJS setup uses:
 - `TimescaleModule.forFeature(...)` to register entities.
 - A repository injection helper for services that need hypertable-aware access.
 
+`forRoot` and `forRootAsync` register the context **globally by default** (`global: true`), the
+same convention as `@nestjs/typeorm`, so `forFeature` resolves it from any module. `forFeature` is
+always its own dynamic module: with `global: false` it cannot see the context — not even when both
+are imported side by side in one module — so only set `global: false` when nothing outside the
+importing module needs the context.
+
+The boot-time drift check covers `@Hypertable` entities. Continuous aggregates are not TypeORM
+entities and cannot be discovered from the DataSource; pass them as
+`continuousAggregates: [ReadingHourly, ...]` to have the boot check verify them too.
+
 ## Async setup with `forRootAsync`
 
 `forRoot` requires an already-built `DataSource` at module-definition time. When
@@ -29,11 +39,11 @@ NestJS async-module pattern:
 
 ```ts
 TimescaleModule.forRootAsync({
+  name: 'timeseries',
   imports: [ConfigModule],
   inject: [ConfigService],
   useFactory: (config: ConfigService) => ({
     dataSource: buildDataSource(config),
-    name: 'timeseries',
     assert: 'warn',
   }),
 });
@@ -42,7 +52,10 @@ TimescaleModule.forRootAsync({
 - `useFactory` may be synchronous or return a `Promise`.
 - `inject` lists the providers passed positionally to `useFactory`, resolved from the
   module's own providers plus whatever `imports` brings in.
-- `name` and `global` behave exactly as they do for `forRoot`.
+- `name` and `global` behave exactly as they do for `forRoot`, but they belong on the
+  `forRootAsync` options themselves, not in the object `useFactory` returns: the context's DI
+  token and scope are fixed before the factory runs. A factory result whose `name` or `global`
+  disagrees with the options is rejected at startup rather than silently ignored.
 
 ### Optional / no-op registration
 
@@ -61,10 +74,9 @@ TimescaleModule.forRootAsync({
 });
 ```
 
-Any consumer that injects the context or a `forFeature` repository in an app that may
-run in no-op mode must mark the dependency `@Optional()` — nothing is provided under
-the token when `useFactory` resolves `undefined`, and a non-optional injection would
-fail to resolve at startup:
+In no-op mode the context token resolves to `undefined`, and so does every `forFeature`
+repository registered against it (they no longer crash the boot). Mark those dependencies
+`@Optional()` and type them as possibly `undefined`:
 
 ```ts
 constructor(

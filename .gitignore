@@ -23,3 +23,6 @@ CLAUDE.md
 /packages/typeorm/README.md
 temp_auto_push.bat
 temp_interactive_push.bat
+
+# Scratch space for tests that run the built CLI against a module on disk.
+packages/typeorm/test/.tmp/

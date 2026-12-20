@@ -136,7 +136,7 @@ export class TimescaleSchemaBuilder {
 
   /**
    * The reversible SQL for the queued operations: `up` in insertion order, `down` each op's own
-   * reversible inverse with the operation sequence reversed (never destructive) — the same assembly
+   * inverse with the operation sequence reversed — the same assembly
    * `planToMigration` uses. An empty builder yields empty `up`/`down`.
    */
   build(): CompiledPlan {

@@ -29,7 +29,31 @@ export const TimescaleErrorCode = {
 
 export type TimescaleErrorCode = (typeof TimescaleErrorCode)[keyof typeof TimescaleErrorCode];
 
+/**
+ * Cross-copy brand for {@link TimescaleError}. The packages ship separate ESM and CommonJS builds, so
+ * one process can hold TWO copies of this class (an ESM caller and a CommonJS dependency each load
+ * their own). A plain `instanceof` then answers `false` for an error the other copy threw, and a
+ * `catch (e) { if (e instanceof TimescaleError) ... }` silently stops handling it. `Symbol.for`
+ * returns the same symbol in every copy, so the brand is recognised across them.
+ */
+const TIMESCALE_ERROR_BRAND: unique symbol = Symbol.for(
+  '@blueprime/timescaledb-core.TimescaleError',
+);
+
 export class TimescaleError extends Error {
+  /**
+   * `instanceof TimescaleError` holds for errors thrown by ANY loaded copy of this package (see
+   * {@link TIMESCALE_ERROR_BRAND}). A subclass keeps ordinary prototype-chain semantics.
+   */
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    if (this !== TimescaleError) return Function.prototype[Symbol.hasInstance].call(this, value);
+    return (
+      typeof value === 'object' &&
+      value !== null &&
+      (value as { [TIMESCALE_ERROR_BRAND]?: unknown })[TIMESCALE_ERROR_BRAND] === true
+    );
+  }
+
   readonly code: TimescaleErrorCode;
   readonly context: Readonly<Record<string, unknown>>;
 
@@ -40,3 +64,10 @@ export class TimescaleError extends Error {
     this.context = Object.freeze({ ...context });
   }
 }
+
+Object.defineProperty(TimescaleError.prototype, TIMESCALE_ERROR_BRAND, {
+  value: true,
+  enumerable: false,
+  writable: false,
+  configurable: false,
+});
