@@ -78,7 +78,7 @@ updates:
       # Nest 12 also drags in `file-type@22`, whose own `engines` is `>=22`, against the
       # `^20.19.0 || >=22.12.0` the packages declare — the testcontainers problem again. This half
       # was briefly moot while the floor was `>=22.12.0`, and is LIVE AGAIN: Node 20 was restored as
-      # a deprecated-but-supported leg (removal scheduled for 0.9.0), so `file-type@22` is once more
+      # a deprecated-but-supported leg (removal scheduled for 0.10.0), so `file-type@22` is once more
       # out of range for a runtime we advertise and certify in CI (`node-support` job). The
       # peer-range reason above is independent of all of this and holds either way.
       # REMOVE WHEN: the peer range widens to include ^12.0.0 AND nestjs.test.ts covers the
@@ -100,7 +100,7 @@ updates:
       # floor is `>=22.19.0` against our `>=22.12.0`, so Node 22.12 through 22.18 is a second,
       # independent gap. This was checked rather than assumed, twice: dropping Node 20 was never
       # sufficient to release the hold, and restoring it has made the original reason live again.
-      # REMOVE WHEN: the deprecated leg is removed (0.9.0) AND the floor reaches `>=22.19.0`, or
+      # REMOVE WHEN: the deprecated leg is removed (0.10.0) AND the floor reaches `>=22.19.0`, or
       # testcontainers supports undici 7 again.
       - dependency-name: 'testcontainers'
         versions: ['>=12.0.2']

@@ -32,7 +32,12 @@ Do not publish release copy that presents planned features as shipped functional
 
 1. Bump the version in **both** `packages/core/package.json` and `packages/typeorm/package.json`
    to the same value (they release in lockstep), add a dated `CHANGELOG.md` section for the
-   version (and update its compare links), open a PR, and merge it once CI is green.
+   version (and update its compare links), bump the `typeorm-timescaledb` range in
+   `examples/quickstart/package.json` to the new version — `^X.Y.Z` for a release, `^X.Y.Z-rc.N`
+   for a prerelease (npm only matches a prerelease from a range naming the same `X.Y.Z` with a
+   prerelease tag). On 0.x a caret never crosses a minor, so the example would otherwise keep
+   installing the previous release; `pnpm check:version-claims` fails until the range admits the
+   version being released. Open a PR, and merge it once CI is green.
 2. From an up-to-date `main`:
    ```sh
    git tag v0.1.0        # must equal the package version
@@ -80,7 +85,11 @@ ever hit it manually, the fix is the same one-liner, authenticated as the publis
 - The published `typeorm-timescaledb` README is the repo root `README.md` (copied in via the
   package `prepack` step); `@blueprime/timescaledb-core` ships its own README.
 - Pre-publish quality is already validated on every PR (lint, typecheck, unit, the integration
-  matrix on TimescaleDB 2.18 + latest, and the `test:package-smoke` script). That script packs and
+  matrix on pinned TimescaleDB versions — `2.18.0-pg16` and `2.29.1-pg17` across the Node/TypeORM
+  cross, plus `2.19.0-pg16`, `2.26.0-pg17` and `2.29.1-pg18` legs — and the `test:package-smoke`
+  script). Floating `latest-pg17`/`latest-pg18` run only in the weekly scheduled
+  `integration-latest` job, which is `continue-on-error`: an early warning, not a merge gate and not
+  a compatibility claim. That script packs and
   imports every entrypoint of ALL THREE published packages — `@blueprime/cross-store` was absent
   from it until 0.8.0, so this note previously overstated the coverage it described.
 - The DEPRECATED Node leg (`^20.19.0`) is certified by the `node-support` CI job rather than the
