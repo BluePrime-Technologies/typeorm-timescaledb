@@ -628,7 +628,8 @@ async function withoutDownCollisions(
   }
 
   // The name each converted table's time index will get, when create_hypertable() makes one.
-  const autoNames = new Map<string, string>(); // schema-qualified index name -> owning table
+  // schema-qualified index name -> the converted table that will own it, and its time column
+  const autoNames = new Map<string, { readonly table: string; readonly column: string }>();
   for (const ht of converted) {
     const column = ht.dimensions.find((d) => d.kind === 'time')?.column;
     if (column === undefined) continue;
@@ -655,13 +656,38 @@ async function withoutDownCollisions(
     for (let pass = 0; ; pass++) {
       const name = `${schema}.${makeObjectName(nameOf(ht.table), column, pass === 0 ? 'idx' : `idx${pass}`)}`;
       if (!taken.has(name)) {
-        autoNames.set(name, ht.table);
+        autoNames.set(name, { table: ht.table, column });
         taken.add(name);
         break;
       }
     }
   }
   if (autoNames.size === 0) return migration;
+
+  // The index each down `CREATE INDEX` under an auto name would restore, read from the catalog.
+  // TypeORM rebuilds that statement from its own index metadata, which is lossy (an expression
+  // column is simply absent from its pg_attribute join), so its text alone cannot prove the index
+  // is the plain time index; the catalog can. Up drops the index, so it exists live now.
+  const liveIndexes = new Map(
+    (
+      (await dataSource.query(
+        `SELECT n.nspname || '.' || c.relname AS "name", tn.nspname || '.' || t.relname AS "table",
+                am.amname AS "method", i.indnatts AS "natts", i.indisunique AS "unique",
+                i.indexprs IS NOT NULL AS "expression", i.indpred IS NOT NULL AS "partial",
+                opc.opcdefault AS "defaultOpclass", a.attname AS "column"
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indexrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_class t ON t.oid = i.indrelid
+           JOIN pg_namespace tn ON tn.oid = t.relnamespace
+           JOIN pg_am am ON am.oid = c.relam
+           LEFT JOIN pg_opclass opc ON opc.oid = i.indclass[0]
+           LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+          WHERE n.nspname || '.' || c.relname = ANY($1::text[])`,
+        [[...autoNames.keys()]],
+      )) as LiveIndex[]
+    ).map((row) => [row.name, row]),
+  );
 
   const removed: ComposedMigration['filtered'][number][] = [];
   const refuse = (owner: string, name: string, sql: string, why: string): never => {
@@ -681,7 +707,7 @@ async function withoutDownCollisions(
       const schema = schemaOf(qualify(head.groups['table']!));
       for (const m of sql.matchAll(INDEX_BACKED_CONSTRAINT)) {
         const name = `${schema}.${parseQualified(m.groups!['name']!).name}`;
-        const owner = autoNames.get(name);
+        const owner = autoNames.get(name)?.table;
         if (owner === undefined) continue;
         refuse(
           owner,
@@ -697,8 +723,9 @@ async function withoutDownCollisions(
     if (create?.groups === undefined) return true;
     const schema = schemaOf(qualify(create.groups['table']!));
     const name = `${schema}.${parseQualified(create.groups['name']!).name}`;
-    const owner = autoNames.get(name);
-    if (owner === undefined) return true;
+    const auto = autoNames.get(name);
+    if (auto === undefined) return true;
+    const owner = auto.table;
     if (/^\s*CREATE\s+UNIQUE\b/i.test(sql)) {
       refuse(
         owner,
@@ -706,6 +733,23 @@ async function withoutDownCollisions(
         raw,
         'Dropping that inverse would lose a unique index on rollback. Rename the index in a ' +
           'migration of its own first, then convert the table.',
+      );
+    }
+    // Removing the inverse is only lossless when the index it recreates is the one create_hypertable()
+    // will leave under that name anyway: a plain b-tree on the owner's time column alone. Anything
+    // else — another table's index that happens to hold the name, other columns, a partial, INCLUDE
+    // or non-b-tree index — would vanish on rollback without an equivalent left behind (#298).
+    if (
+      !equivalentToAutoIndex(sql, create.groups, auto, qualify) ||
+      !liveEquivalentToAutoIndex(liveIndexes.get(name), auto)
+    ) {
+      refuse(
+        owner,
+        name,
+        raw,
+        'Dropping that inverse would lose an index that is not equivalent to the time index ' +
+          'create_hypertable() creates. Rename the index in a migration of its own first, then ' +
+          'convert the table.',
       );
     }
     if (mode === 'strict') {
@@ -895,6 +939,69 @@ async function assertConvertedTablesEmpty(
  * than the auto index's (a plain index or a UNIQUE / PRIMARY KEY constraint). create_hypertable()
  * skips its own index then, so an index declared under the auto name is the user's to keep.
  */
+/**
+ * Whether a `CREATE INDEX` (blanked by {@link blankLiterals}) builds what create_hypertable()
+ * leaves under the auto name: a non-unique b-tree on exactly the owner's time column, with no
+ * predicate and no `INCLUDE`. Direction and NULLS ordering do not matter — a b-tree scans both ways.
+ */
+function equivalentToAutoIndex(
+  sql: string,
+  groups: Record<string, string | undefined>,
+  auto: { readonly table: string; readonly column: string },
+  qualify: (raw: string) => string,
+): boolean {
+  if (qualify(groups['table']!) !== auto.table) return false;
+  const using =
+    /\bON\s+(?:ONLY\s+)?(?:"(?:[^"]|"")*"(?:\."(?:[^"]|"")*")*|[^\s(;]+)\s+USING\s+(\w+)/i.exec(
+      sql,
+    )?.[1];
+  if (using !== undefined && using.toLowerCase() !== 'btree') return false;
+  const cols = groups['cols'];
+  if (cols === undefined) return false;
+  // Everything after the column list: a predicate, INCLUDE, or storage options change what it is.
+  const tail = sql.slice(sql.indexOf(`(${cols})`) + cols.length + 2);
+  if (/\b(?:WHERE|INCLUDE)\b/i.test(tail)) return false;
+  const list = cols.split(',').map((c) => c.trim().replace(/\s+(?:ASC|DESC|NULLS)\b.*$/i, ''));
+  return list.length === 1 && parseQualified(list[0]!).name === auto.column;
+}
+
+/** One row of the catalog read in {@link withoutDownCollisions}. */
+interface LiveIndex {
+  readonly name: string;
+  readonly table: string;
+  readonly method: string;
+  readonly natts: number;
+  readonly unique: boolean;
+  readonly expression: boolean;
+  readonly partial: boolean;
+  /** Whether the key column uses its type's default b-tree operator class (its sort order). */
+  readonly defaultOpclass: boolean | null;
+  readonly column: string | null;
+}
+
+/**
+ * The catalog half of {@link equivalentToAutoIndex}: the live index is a non-unique b-tree on the
+ * owner's time column alone — one attribute in total (so no `INCLUDE`), no expression, no
+ * predicate, the default operator class (TypeORM's rebuilt statement drops a custom one). An index
+ * the catalog does not show cannot be proven equivalent.
+ */
+function liveEquivalentToAutoIndex(
+  live: LiveIndex | undefined,
+  auto: { readonly table: string; readonly column: string },
+): boolean {
+  return (
+    live !== undefined &&
+    live.table === auto.table &&
+    live.method === 'btree' &&
+    Number(live.natts) === 1 &&
+    !live.unique &&
+    !live.expression &&
+    !live.partial &&
+    live.defaultOpclass === true &&
+    live.column === auto.column
+  );
+}
+
 function tablesWithOwnTimeIndex(
   up: readonly { readonly sql: string }[],
   fresh: readonly HypertableState[],

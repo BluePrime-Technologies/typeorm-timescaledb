@@ -57,6 +57,12 @@ export interface CreateContinuousAggregateInput {
    * (materialized rows unioned with the latest raw data). `true` → only materialized.
    */
   readonly materializedOnly?: boolean;
+  /**
+   * `IF NOT EXISTS` — make `up` idempotent. Default `true`. Pass `false` when `down` will DROP the
+   * view: `up` then fails on ANY existing relation of that name (an aggregate, or an ordinary view
+   * or table) instead of skipping it, so a rollback can never drop something `up` did not create.
+   */
+  readonly ifNotExists?: boolean;
 }
 
 /** Build one allow-listed `fn(col) AS "alias"` (or `count(*) AS "alias"`) SELECT item. */
@@ -145,7 +151,7 @@ export function createContinuousAggregateSQL(
   // builder's — a migration that must be replay-safe cannot also be the thing that refuses on
   // conflict.
   const up = [
-    `CREATE MATERIALIZED VIEW IF NOT EXISTS ${view.ident} ` +
+    `CREATE MATERIALIZED VIEW ${input.ifNotExists === false ? '' : 'IF NOT EXISTS '}${view.ident} ` +
       `WITH (timescaledb.continuous, timescaledb.materialized_only = ${materializedOnly ? 'TRUE' : 'FALSE'}) AS ` +
       `${body} WITH NO DATA;`,
   ];
@@ -214,6 +220,11 @@ export interface ContinuousAggregatePolicyInput {
   /** CAGG view name, optionally `schema.view`. */
   readonly view: string;
   /**
+   * `if_not_exists` on the policy — make `up` idempotent. Default `true`. Pass `false` when `down`
+   * will remove the policy, so `up` fails on an existing one instead of skipping it.
+   */
+  readonly ifNotExists?: boolean;
+  /**
    * How far back from *now* the refresh window starts, as an INTERVAL literal
    * (e.g. `'1 month'`). `null` = open (refresh from the beginning of time — expensive).
    */
@@ -264,7 +275,7 @@ export function addContinuousAggregatePolicySQL(
       `schedule_interval => INTERVAL ${quoteLiteral(assertParsableInterval(input.scheduleInterval, 'scheduleInterval', { positive: true }))}`,
     );
   }
-  args.push('if_not_exists => TRUE');
+  args.push(`if_not_exists => ${input.ifNotExists === false ? 'FALSE' : 'TRUE'}`);
 
   const up = [`SELECT add_continuous_aggregate_policy(${args.join(', ')});`];
   const down = [`SELECT remove_continuous_aggregate_policy(${v.regclass}, if_exists => TRUE);`];

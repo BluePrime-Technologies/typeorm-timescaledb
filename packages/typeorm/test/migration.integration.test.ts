@@ -12,6 +12,7 @@ import {
   assertSchema,
   createTimescaleMigration,
   generateTimescaleMigration,
+  introspect,
   TimescaleError,
 } from '../src/index.js';
 
@@ -88,7 +89,10 @@ describe.skipIf(!IMAGE)('TimescaleDB migration integration', () => {
   };
 
   it('applies up (hypertable + policies), reverts non-destructively, and re-applies idempotently', async () => {
-    const migration = createTimescaleMigration(generateTimescaleMigration(ds, { timestamp: TS }));
+    // Generated against the live schema, so down knows these policies are its own (#298).
+    const migration = createTimescaleMigration(
+      generateTimescaleMigration(ds, { timestamp: TS, existing: await introspect(ds) }),
+    );
     const qr = ds.createQueryRunner();
     try {
       // --- up ---

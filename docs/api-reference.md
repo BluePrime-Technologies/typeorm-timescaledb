@@ -167,13 +167,49 @@ const migration = generateTimescaleMigration(AppDataSource, {
 Each CAGG's `source` must be a `@Hypertable` entity registered on the
 DataSource, or another `@ContinuousAggregate` in the same `continuousAggregates`
 array (hierarchical CAGG). Generation topologically orders hierarchical CAGGs
-(parent after child) and throws on a circular `source` dependency.
+so each is created after the aggregate it reads from (its `source`), and throws
+on a circular `source` dependency.
 
-Continuous aggregates are out of scope for the diff engine below —
-`compileDesiredState()` does not compile them, so `check`/`diffSchemaState`
-never detect or convert CAGG drift. Emit and evolve CAGG DDL through
-`generateTimescaleMigration` (or a hand-written migration), not the migration
-engine.
+The [migration engine](#migration-engine) below also covers continuous
+aggregates, but only the ones you pass it — CAGG classes are not TypeORM
+entities, so they cannot be discovered from the DataSource. Pass them as
+`compileDesiredState(dataSource, { continuousAggregates })` (or
+`pushSchema`'s `continuousAggregates` option); the CLI reads them from a named
+`continuousAggregates` export of your DataSource module. With them, the diff:
+
+- creates a declared aggregate the database lacks (plus its refresh policy), and
+  attaches a declared refresh policy missing from an existing one (additive,
+  since 0.7.0);
+- compares an existing aggregate's definition **structurally** (since 0.8.0),
+  as parsed facets. A definition the parser cannot read is an informational
+  `not-compared` advisory. A difference is, by default, a blocking
+  `not-expressible` advisory, so `check` exits `2`. Converging it means DROP +
+  CREATE, which discards materialized rows, so a recreate step is emitted only
+  on request (`continuousAggregateRecreate: 'plan' | 'apply'`, CLI
+  `--cagg-recreate`) — and never for the parent of a hierarchical aggregate,
+  which stays an advisory. The step is `refuse-by-default`: `'plan'` shows it
+  and nothing will run it (`pushSchema` holds it back, and compiling it throws);
+  `'apply'` lets it run through `pushSchema` with `allowRefused: true` (CLI
+  `--allow-refused`) or `applyDirect` with `allowRefuseByDefault: true`. Note
+  that `planToMigration` / `compilePlan` have no such gate: an `'apply'`-mode
+  step is compiled into the migration file as its DROP + CREATE, so review the
+  generated migration before running it.
+- on an aggregate that is kept (not recreated) and declares a refresh policy,
+  reports a changed refresh policy as a blocking advisory rather than
+  converging it. An aggregate that declares no refresh policy is not compared on
+  that facet, so omitting one does not remove it in an ordinary diff — but a
+  recreate drops the aggregate's refresh job with the view and re-attaches only
+  a DECLARED policy, so an undeclared one does not survive a recreate.
+- one exception to the above: when a recreate is requested but refused because
+  hierarchical aggregates depend on the drifted one, that aggregate's other
+  facets (`materialized_only`, the refresh policy) are not compared in that run
+  — fix the definition drift first.
+
+Without them, nothing about CAGGs is compared. `check`, `push`, `mix` and
+`pushSchema` say so with a `not-compared` advisory rather than implying "no
+drift"; a direct `diffSchemaState` call cannot tell an omitted list from a
+project that declares none, so it only names each live aggregate that is not
+declared.
 
 ### Re-exported core builders
 
@@ -459,9 +495,12 @@ for the end-to-end workflow; this section is the API surface.
   (dimensions, columnstore config, compression/retention/refresh policies,
   continuous aggregates), normalized so Postgres's interval reformatting and
   engine-filled defaults never read as drift.
-- `compileDesiredState(dataSource): SchemaStateIR` — reduces the `@Hypertable`
-  decorators registered on a `DataSource` to the same `SchemaStateIR` shape, so
-  it can be compared against `introspect()`'s output.
+- `compileDesiredState(dataSource, options?): SchemaStateIR` — reduces the
+  `@Hypertable` decorators registered on a `DataSource` to the same
+  `SchemaStateIR` shape, so it can be compared against `introspect()`'s output.
+  `options.continuousAggregates` lists the `@ContinuousAggregate` classes to
+  compile; omit it and no aggregate is compiled (they cannot be discovered from
+  the DataSource — see [Continuous aggregates](#continuous-aggregates-040)).
 - `collectRenames(dataSource): ReadonlyMap<string, string>` — collects
   `@Hypertable({ renamedFrom })` declarations into the desired-table → old-table
   map that `diffSchemaState`'s `renames` option consumes.
@@ -490,15 +529,38 @@ interface DiffOptions {
   /**
    * Opt in to emitting the safe, reversible policy removals — `removeRetentionPolicy` /
    * `removeCompressionPolicy` — for a policy present in the database but absent from your
-   * entities. Default `false`: no drop is ever emitted, so omitting a decorator option is
-   * never silently destructive. Destructive drops (dropping a hypertable, disabling a
-   * columnstore) are never emitted even with `allowDrops: true`.
+   * entities. Default `false`: no policy removal is emitted, so omitting a decorator option
+   * is never silently destructive. Destructive drops (dropping a hypertable, disabling a
+   * columnstore) are never emitted even with `allowDrops: true`. `allowDrops` does not
+   * govern the continuous-aggregate recreate (DROP + CREATE) — that is
+   * `continuousAggregateRecreate`.
    */
   readonly allowDrops?: boolean;
+  /**
+   * A continuous aggregate whose DEFINITION drifted can only converge by DROP + CREATE, which
+   * discards its materialized rows. 'advise' (default): blocking advisory, no step. 'plan': also
+   * emit the refuse-by-default recreate step, which is never run (`pushSchema` holds it back and
+   * compiling it throws). 'apply': allow it to run — still only with `allowRefused` (pushSchema) /
+   * `allowRefuseByDefault` (applyDirect).
+   */
+  readonly continuousAggregateRecreate?: 'advise' | 'plan' | 'apply';
 }
 
 interface Plan {
   readonly steps: readonly PlanStep[];
+  /** Facts that are not steps. Omitted when there is nothing to say. */
+  readonly advisories?: readonly PlanAdvisory[];
+}
+
+interface PlanAdvisory {
+  /**
+   * 'not-compared' — deliberately unexamined (informational, not drift).
+   * 'not-expressible' — a real divergence the engine will not guess at. This IS drift:
+   * `check` exits 2 on it even when `steps` is empty.
+   */
+  readonly kind: 'not-compared' | 'not-expressible';
+  readonly object: string;
+  readonly detail: string;
 }
 
 interface PlanStep {
@@ -514,14 +576,19 @@ changed chunk interval, and a changed columnstore segment-by/order-by
 configuration — plus hypertable renames via the `renames` map. It throws
 `TimescaleError` rather than silently under-converging on a space-dimension
 divergence, an integer-time policy threshold, or an ambiguous/colliding rename.
-Continuous aggregates are out of scope (the diff is hypertable-scoped — see
-[Continuous aggregates](#continuous-aggregates-040) above).
+Continuous aggregates passed in `desired` are diffed as described in
+[Continuous aggregates](#continuous-aggregates-040) above.
 
-- `isEmptyPlan(plan): boolean` — `true` when `plan.steps.length === 0` (no
-  drift). Reflects only what the diff engine currently detects, not a guarantee
-  of full convergence.
-- `compilePlan(plan): CompiledPlan` — compiles every step's operation to
-  reversible SQL: `up` in step order, `down` in the exact reverse.
+- `isEmptyPlan(plan): boolean` — `true` when `plan.steps.length === 0`. It
+  **ignores `plan.advisories`**, so it is not a drift gate on its own: a plan
+  with no steps can still carry a blocking `not-expressible` advisory. A deploy
+  gate must check both — `!isEmptyPlan(plan) ||
+(plan.advisories ?? []).some((a) => a.kind === 'not-expressible')` is
+  exactly the condition `check` exits `2` on.
+- `compilePlan(plan): CompiledPlan` — compiles every step's operation to SQL:
+  `up` in step order, `down` with the steps reversed. It throws on a
+  `'plan'`-mode continuous-aggregate recreate step, which must never be
+  compiled into something runnable.
 
 ### Safety classification
 
@@ -539,9 +606,10 @@ function classifyOperation(operation: Operation): OperationSafety; // typeorm-ti
 - **`online-safe`** — applies without rewriting data or a notable lock, and is
   cleanly reversible (e.g. adding/removing a policy, a chunk-interval change, a
   rename).
-- **`needs-recompress`** — not data-losing, but applying requires
-  decompressing/recompressing existing chunks (a columnstore segment-by/order-by
-  change).
+- **`needs-recompress`** — not data-losing; applying changes the catalog at once
+  and affects only future chunks, so existing compressed chunks keep the old
+  layout until a separate decompress/recompress rewrites them (a columnstore
+  segment-by/order-by change).
 - **`one-way`** — safe to apply but not cleanly reversible; `down()` is a
   non-destructive notice rather than a true undo (hypertable conversion,
   enabling the columnstore, creating a continuous aggregate).
@@ -587,24 +655,107 @@ npx typeorm-timescaledb check -d src/data-source.ts
 ```
 
 Introspects the live database, diffs it against your `@Hypertable`
-declarations, prints a readable drift preview, and exits non-zero if drift is
-found — distinct from the `status` verb, which reports pending _TypeORM_
+declarations (and the continuous aggregates your DataSource module exports as
+`continuousAggregates`), prints a readable drift preview, and exits `2` if
+there is drift — a plan step or a blocking advisory — and `1` if the command
+itself failed. It is distinct from the `status` verb, which reports pending _TypeORM_
 migrations rather than live-schema drift. See [CLI commands](#cli-commands)
 below.
+
+### `pushSchema` and `pullSchema`: the programmatic `push`/`pull`
+
+- `pushSchema(dataSource, options?): Promise<PushResult>` — introspect, diff,
+  and (only with `apply: true`) converge through `applyDirect`. **Previews by
+  default**: without `apply` nothing is written. Options: `apply`,
+  `allowDrops`, `allowRefused`, `continuousAggregateRecreate`,
+  `continuousAggregates`. The result carries `plan`, `applied`, the
+  `statements` that ran, and `heldBack` (steps not applied, each with a
+  reason). `applied === false` covers "preview", "already converged" and "every
+  step was held back"; `isEmptyPlan(plan)`, the advisories (above) and
+  `heldBack` tell them apart, together with whether you passed `apply` (an empty
+  plan returns the same result either way).
+- `pullSchema(dataSource, options?): Promise<PullResult>` — read-only: reproduce
+  the live database's TimescaleDB layer as a migration, ignoring your entity
+  decorators entirely (for adopting a schema nobody modelled in code). Returns
+  the introspected `ir`, the `plan`, the renderable `migration`, and
+  `coverage` (`hypertablesFound`, `continuousAggregatesFound`,
+  `operationsEmitted`, `skipped`, `complete`).
+- `formatPullCoverage(coverage): string` — the human-readable coverage report
+  the CLI prints.
+- `PULL_BASE_DDL_CAVEAT: string` — the unconditional limit of `pull`: base
+  relational DDL (tables, columns, indexes, constraints, …) is not reproduced,
+  nor are a few facets introspection cannot see. The CLI prints it on every
+  `pull`; `complete: true` is scoped by it.
+
+### Plan linting: `lintPlan`
+
+- `lintPlan(plan): LintFinding[]` — static analysis of a `Plan` with no
+  database: plan-level interactions, lock characterisation, operations that
+  apply only to future data, and application-compatibility hazards (a rename
+  breaking running apps). Findings come back most-severe first. They **inform,
+  never block** — refusal stays with the safety classification and
+  `allowRefuseByDefault`.
+- `formatLintFindings(findings): string` — the human-readable rendering.
+- `ANALYZERS: readonly Analyzer[]` — the full rule set (codes `TSDB…`), exported
+  so what is and is not checked is inspectable rather than assumed.
+- Types: `LintFinding` (`code`, `severity`, `title`, `detail`, optional
+  `remediation`, `object`, `step`), `LintSeverity`
+  (`'error' | 'warning' | 'info'`), `Analyzer`.
+
+### Recompressing existing chunks: `planRecompression`
+
+A changed columnstore segment-by/order-by applies to newly compressed chunks
+only. These rewrite chunks that were compressed under the old layout:
+
+- `planRecompression(dataSource, table): Promise<RecompressionPlan>` — lists the
+  stale compressed chunks. `precision: 'exact'` means the candidate list is
+  exact (per-chunk settings were compared, or the table has no compressed
+  chunks at all); `'unknown'` means the settings catalog could not be read, so every
+  compressed chunk is listed as a candidate (with `imprecisionReason`) rather
+  than reporting "nothing to do".
+- `applyRecompression(dataSource, plan, { confirm: true, onProgress? }):
+Promise<RecompressionResult>` — decompresses and recompresses each listed
+  chunk. IO-heavy and potentially hours long, so `confirm: true` is required.
+  A failed chunk is recorded in `failed` and the run continues.
+- `formatRecompressionPlan(plan): string` — the human-readable plan.
+
+### `assertSafeFragment(fragment, role)`
+
+The guard for hand-built SQL expression fragments passed to the toolkit
+builders. It refuses a statement separator (`;`) or comment introducer (`--`,
+`/*`) at top level — outside string literals and quoted identifiers — and an
+empty fragment, and one that ends inside an unterminated string literal, quoted
+identifier, block comment or dollar-quoted block (which would swallow whatever
+is composed after it), throwing `TimescaleError` (`UNSAFE_FRAGMENT` /
+`INVALID_ARGUMENT`); otherwise it returns the fragment. It is not a SQL parser:
+it narrows what an untrusted fragment can do, it does not make one trustworthy.
 
 ## Migration generation
 
 - `generateTimescaleMigration(dataSource, options?)` — generates an in-memory,
   additive/desired-state TimescaleDB migration from initialized DataSource
-  metadata.
+  metadata. Pass `existing: await introspect(dataSource)` so `down` undoes only
+  what `up` creates: objects already in the database are omitted from both
+  directions, and each policy or continuous aggregate `up` creates is asserted
+  absent (`if_not_exists => FALSE`, no `IF NOT EXISTS`), so `up` fails rather
+  than skips one that appeared since (`ownership: 'asserted'`). Without it,
+  `up` stays idempotent, and `down` cannot prove ownership, so it removes no
+  policy and drops no continuous aggregate (it raises a `NOTICE` instead;
+  `ownership: 'unproven'`). Hypertable and columnstore conversions are never
+  reverted either way; dropping an aggregate discards its materialized rows.
 - `planToMigration(plan, options?)` — turns a diff `Plan` (from
   `diffSchemaState`, see [Migration engine](#migration-engine) above) into the
   same `GeneratedMigration` shape, so the engine's diff output becomes a
-  committable migration rather than only a `check` preview.
+  committable migration rather than only a `check` preview. `ownership`
+  defaults to `'asserted'` (as above). `'unproven'` keeps policy statements
+  idempotent and its `down` removes no policy or aggregate; it accepts only a
+  plan that purely creates (`pull` uses it).
 - `renderTimescaleMigration(migration)` — renders a generated migration as
   TypeORM migration TypeScript source.
-- `renderTimescaleMigrationSql(migration)` — renders a generated migration as a
-  raw, reviewable `.sql` artifact (the `generate --output sql` emit target).
+- `renderTimescaleMigrationSql(migration, { section? })` — renders ONE direction
+  (`'up'`, the default, or `'down'`) of a generated migration as a raw,
+  reviewable `.sql` artifact (the `generate --output sql` emit target). One
+  direction per artifact, so the file is safe to run end to end.
 - `createTimescaleMigration(migration)` — creates a runnable TypeORM
   `MigrationInterface` object from an in-memory generated migration.
 - `TimescaleSchemaBuilder` — a fluent, hand-authoring alternative to diffing:
@@ -616,11 +767,15 @@ below.
   hand-authored SQL is byte-identical to the generated/diffed path.
 
 ```ts
+type MigrationOwnership = 'asserted' | 'unproven';
+
 interface GeneratedMigration {
   readonly name: string;
   readonly timestamp: number;
   readonly up: readonly string[];
   readonly down: readonly string[];
+  /** What down may remove; stated in the rendered header. Absent means 'asserted'. */
+  readonly ownership?: MigrationOwnership;
 }
 
 interface GenerateMigrationOptions {
@@ -629,11 +784,16 @@ interface GenerateMigrationOptions {
   /** `@ContinuousAggregate` classes to emit CAGG DDL for (0.4.0). See
    * [Continuous aggregates](#continuous-aggregates-040) above. */
   readonly continuousAggregates?: ReadonlyArray<abstract new (...args: never[]) => unknown>;
+  /** The live TimescaleDB layer (`await introspect(dataSource)`). With it the
+   * migration is 'asserted'; without it, 'unproven'. */
+  readonly existing?: SchemaStateIR;
 }
 
 interface PlanMigrationOptions {
   readonly name?: string;
   readonly timestamp?: number;
+  /** Default 'asserted'. 'unproven' accepts only a plan that purely creates. */
+  readonly ownership?: MigrationOwnership;
 }
 ```
 
@@ -642,9 +802,12 @@ interface PlanMigrationOptions {
 - `generateComposedMigration(dataSource, options?)` — **async**. Returns ONE
   migration whose `up` creates TypeORM's tables first and then converts them
   (hypertables, policies, continuous aggregates). `down` runs in reverse order:
-  the TimescaleDB inverses first, then TypeORM's own `down`. The TimescaleDB
-  side is non-destructive, so a hypertable conversion is not undone — rolling
-  back a migration that converted an EXISTING table leaves it a hypertable.
+  the TimescaleDB inverses first, then TypeORM's own `down`. A hypertable or
+  columnstore conversion is not undone — rolling back a migration that
+  converted an EXISTING table leaves it a hypertable — but the policies and
+  continuous aggregates it created are removed, and dropping an aggregate
+  discards its materialized rows. Like `generate`, it asserts each one is
+  absent when `up` runs.
   Both halves are diffs against the live database: on a fresh database that is
   the whole schema, on a later run only the change. TypeORM statements that
   target objects TimescaleDB owns — above all the time index
@@ -741,7 +904,11 @@ interface ComposedStatement {
 The CLI is exposed through the package binary. It supports:
 
 - `generate` — write a new additive/desired-state migration file from your
-  `@Hypertable` entities (`--output ts|sql`, default `ts`).
+  `@Hypertable` entities (`--output ts|sql`, default `ts`). It reads the live
+  database and omits what already exists, so `down` never removes an object
+  `up` did not create. `--output sql` writes `{timestamp}-{name}.sql` (up) and
+  `{timestamp}-{name}.sql.down` (rollback). It never overwrites an existing
+  migration file; `pull` (and `mix --apply`) follow the same rules.
   - `--with-typeorm` — write ONE migration holding TypeORM's own schema diff
     (tables, columns, indexes) followed by the TimescaleDB layer, through
     [`generateComposedMigration`](#migration-engine). Unlike plain `generate`
@@ -757,7 +924,7 @@ The CLI is exposed through the package binary. It supports:
     `{timestamp}-{name}.sql.down` (rollback) — one direction per file, because a
     plain SQL runner would run a down section straight after up, and a rollback
     name that does not end in `.sql`, so a `migrations/*.sql` deploy loop never
-    runs it (apply it explicitly, e.g. `psql -f …sql.down`). It never
+    runs it (apply it explicitly, e.g. `psql -v ON_ERROR_STOP=1 -f …sql.down`). It never
     overwrites an existing migration file. `--output sql` refuses, writing
     nothing, on two kinds of statement: one carrying bound parameters (a
     `@ViewEntity`; use `--output ts`) and one that cannot run in a transaction
@@ -770,13 +937,42 @@ The CLI is exposed through the package binary. It supports:
   `DataSource.runMigrations()`.
 - `revert` — revert the most recently applied migration.
 - `status` — report whether any _TypeORM_ migrations are pending (a tracking
-  question, not a live-schema comparison).
+  question, not a live-schema comparison). Exits `2` when some are pending and
+  `0` when all are applied, so it can gate CI like `check`.
 - `check` — the migration-engine drift gate: introspect the live database,
   diff it against your `@Hypertable` declarations, print the drift, and exit
-  non-zero if any is found. See [Migration engine](#migration-engine) above.
+  `2` if any is found (a plan step or a blocking advisory). See
+  [Migration engine](#migration-engine) above. `--cagg-recreate plan` also
+  shows the recreate step a drifted aggregate would need.
   `status` and `check` answer different questions and are not interchangeable:
   a database can have zero pending TypeORM migrations and still have drifted
   from your entities (or vice versa, mid-rollout).
+- `push` — converge the live database to your entities through
+  [`pushSchema`](#pushschema-and-pullschema-the-programmatic-pushpull).
+  **Previews by default**; `--apply` runs it. `--allow-drops` also applies the
+  reversible policy removals; `--allow-refused` also applies steps classified
+  `refuse-by-default`; `--cagg-recreate advise|plan|apply` controls a drifted
+  continuous aggregate (`apply` needs `--allow-refused` too, and discards the
+  aggregate's materialized rows).
+- `pull` — read-only: reproduce the live database's TimescaleDB layer as a
+  migration in `--outDir` (`-n`, `--output ts|sql` as for `generate`), and
+  print what could not be reproduced.
+- `mix` — `pull` then `push`: first a snapshot of the live database's
+  reproducible TimescaleDB layer (everything `pull` would reproduce, whether or
+  not your code declares it), then the normal desired-state `push` comparison.
+  Preview by default; with `--apply` it converges the push half and writes the
+  pulled migration. Accepts `push`'s flags.
+
+Exit codes: `0` success / nothing to do; `1` the command itself failed (bad
+arguments, the DataSource module failed to load, a database error); `2` the
+command ran but the schema is not converged — `check` found drift; `push`
+previewed drift, held a step back, left a blocking advisory, or applied a
+`needs-recompress` columnstore change — always, without inspecting chunks,
+because already-compressed chunks keep the old layout until rewritten and a
+later `check` looks clean either way; `planRecompression` tells you whether any
+chunk actually needs it; `pull`'s reproduction is partial; or
+`mix` needs attention. `-h`/`--help` prints the full
+option list.
 
 For TypeScript DataSource files, run the CLI through a TypeScript loader. For
 compiled JavaScript DataSources, call the package binary directly.
@@ -849,9 +1045,10 @@ The current public API does not include automatic destructive migrations
 migration engine's `allowDrops`/`allowRefuseByDefault` opt-ins), `@RollupColumn`
 ergonomic sugar for hierarchical continuous-aggregate rollups (expressible
 today via `@AggregateColumn`, see [Continuous aggregates](#continuous-aggregates-040)
-above), structural diffing of continuous aggregates or in-place reconciliation
-of space (hash) dimensions (both still need a hand-written migration — see
-[Migration engine](#migration-engine) above), experimental toolkit aggregates
+above), in-place reconciliation of space (hash) dimensions or an automatic
+non-destructive change to a continuous aggregate's definition (a drifted
+definition is detected, but converging it is an opt-in DROP + CREATE — see
+[Continuous aggregates](#continuous-aggregates-040) above), experimental toolkit aggregates
 (`gauge_agg`, `freq_agg`, `compact_state_agg`), or stable Toolkit aggregates not
 listed above.
 

@@ -62,7 +62,7 @@ jobs:
     # The unit matrix cannot run here: vitest 5 declares `engines: ^22.12.0 || ^24.0.0 || >=26.0.0`,
     # and raising the published floor to satisfy a devDependency is what briefly turned a tooling
     # constraint into a runtime requirement for consumers. The range was restored and removal
-    # scheduled for 0.9.0 — but a support claim this repo does not test is exactly the kind of
+    # scheduled for 0.10.0 — but a support claim this repo does not test is exactly the kind of
     # unverified public claim `check:version-claims` exists to prevent. So the deprecated leg is
     # certified the honest way: build on a current Node, then install the packed tarballs on Node 20
     # and exercise real logic plus the deprecation notice. No vitest involved.

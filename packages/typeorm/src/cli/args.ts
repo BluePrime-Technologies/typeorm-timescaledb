@@ -85,7 +85,7 @@ Commands:
              (--with-typeorm: one migration for TypeORM's tables AND the TimescaleDB layer)
   run        Apply pending migrations
   revert     Revert the last applied migration
-  status     Show whether migrations are pending
+  status     Show whether migrations are pending; exit 2 if any are
   check      Diff the live DB against @Hypertable declarations; exit non-zero on drift (CI gate)
   push       Converge the live DB to your entities — PREVIEWS by default, --apply to run it
   mix        Pull what the DB has, then push what your code declares (preview by default)
@@ -96,9 +96,10 @@ Options:
                             (required unless set in timescaledb.config.json)
       --config <path>       Config file to use (default: nearest timescaledb.config.json,
                             searched upward from the current directory)
-  -o, --outDir <dir>        Output dir for 'generate'/'pull' (default: migrations)
-  -n, --name <name>         Migration class-name prefix for 'generate'/'pull'
-      --output <ts|sql>     Emit format for 'generate'/'pull' (default: ts)
+  -o, --outDir <dir>        Output dir for 'generate'/'pull'/'mix --apply' (default: migrations)
+  -n, --name <name>         Migration class-name prefix for 'generate'/'pull'/'mix --apply'
+      --output <ts|sql>     Emit format for 'generate'/'pull'/'mix --apply' (default: ts);
+                            sql writes <name>.sql (up) and <name>.sql.down (rollback)
       --with-typeorm        'generate': also include TypeORM's own schema diff, composed with
                             the TimescaleDB layer into one migration (reads the live database)
       --strict              'generate --with-typeorm': refuse, instead of removing, a TypeORM
@@ -295,6 +296,23 @@ export function parseArgs(argv: readonly string[], config: TimescaleConfig = {})
       throw new CliError(
         `Option ${flag} is only valid for 'generate', 'pull' or 'mix'.\n\n${USAGE}`,
       );
+    }
+  }
+
+  // `mix` writes its reproduced migration only with --apply (a bare `mix` is a preview and leaves
+  // nothing behind), so on a preview these flags would be accepted and silently do nothing — the
+  // same drop the check above refuses on other verbs (#298).
+  if (command === 'mix' && !flags.apply) {
+    for (const [flag, provided] of [
+      ['-o, --outDir', values.outDir !== undefined],
+      ['-n, --name', values.name !== undefined],
+      ['--output', values.output !== undefined],
+    ] as const) {
+      if (provided) {
+        throw new CliError(
+          `Option ${flag} only takes effect on 'mix --apply' (a 'mix' preview writes no file).\n\n${USAGE}`,
+        );
+      }
     }
   }
 
