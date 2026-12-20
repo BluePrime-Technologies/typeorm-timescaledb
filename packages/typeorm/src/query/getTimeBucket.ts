@@ -304,7 +304,10 @@ export function getTimeBucket<T extends ObjectLiteral>(
  * The driver's own `normalizeType` is used when the repository has one, so aliases such as
  * `timestamptz` resolve exactly as TypeORM will create the column.
  */
-function timeColumnTypeName(repo: Repository<ObjectLiteral>, column: string): string | undefined {
+function timeColumnTypeName(
+  repo: Pick<Repository<ObjectLiteral>, 'metadata'>,
+  column: string,
+): string | undefined {
   const meta = repo.metadata as {
     findColumnWithPropertyName(p: string): { type?: unknown } | undefined;
     findColumnWithDatabaseName?(n: string): { type?: unknown } | undefined;
