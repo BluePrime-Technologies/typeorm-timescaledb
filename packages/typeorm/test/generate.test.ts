@@ -314,6 +314,31 @@ describe('planToMigration — diff Plan → GeneratedMigration bridge', () => {
     expect(gen.up.join('\n')).not.toContain('if_not_exists => FALSE');
   });
 
+  it('the asserted header exempts a reproduced raw aggregate, whose down only raises a NOTICE', () => {
+    const reproduce = {
+      steps: [
+        {
+          operation: {
+            kind: 'createContinuousAggregateRaw',
+            view: 'public.metric_hourly',
+            definition:
+              "SELECT time_bucket('1 hour', ts) AS bucket, count(*) AS n FROM public.metric GROUP BY 1",
+          },
+          safety: 'online-safe',
+          reason: 'reproduce',
+        },
+      ],
+    } as unknown as Plan;
+    const gen = planToMigration(reproduce, { timestamp: TS });
+    expect(gen.ownership).toBe('asserted');
+    expect(gen.down.join('\n')).not.toContain('DROP MATERIALIZED VIEW');
+    expect(gen.down.join('\n')).toContain('RAISE NOTICE');
+    for (const rendered of [renderTimescaleMigration(gen), renderTimescaleMigrationSql(gen)]) {
+      expect(rendered).toContain('A continuous aggregate reproduced from another');
+      expect(rendered).toContain('database (pull) is never dropped: down raises a NOTICE.');
+    }
+  });
+
   it('the asserted header distinguishes new objects from alterations whose inverse declines', () => {
     const alter = diffSchemaState(
       ir({
@@ -750,7 +775,23 @@ describe('generateTimescaleMigration — rollback ownership (#298)', () => {
   });
 
   it('rejects a null or malformed existing snapshot instead of claiming ownership of everything', () => {
-    for (const bad of [null, {}, { hypertables: [] }, { continuousAggregates: [] }, 'x']) {
+    const empty = { hypertables: [], continuousAggregates: [] };
+    for (const bad of [
+      null,
+      {},
+      { hypertables: [] },
+      { continuousAggregates: [] },
+      'x',
+      // Entry-level: each of these would otherwise read as "nothing exists yet".
+      { ...empty, hypertables: [{}] },
+      { ...empty, hypertables: [null] },
+      { ...empty, hypertables: [{ table: 'public.trades' }] },
+      { ...empty, hypertables: [{ table: 'public.trades', dimensions: [null] }] },
+      { ...empty, hypertables: [{ table: 'public.trades', dimensions: [{ column: 'time' }] }] },
+      { ...empty, continuousAggregates: [{}] },
+      { ...empty, continuousAggregates: [null] },
+      { ...empty, continuousAggregates: [{ viewName: 'public.v' }] },
+    ]) {
       expect(() =>
         generateTimescaleMigration(tradesDs(), {
           timestamp: TS,
@@ -773,6 +814,22 @@ describe('generateTimescaleMigration — rollback ownership (#298)', () => {
       });
     expect(generate).toThrow(TimescaleError);
     expect(generate).toThrow(/partitioned on "created_at".*declares time column "time"/);
+  });
+
+  it.each([
+    ['no dimensions', []],
+    ['only a space dimension', [{ column: 'symbol', kind: 'space' as const, numPartitions: 4 }]],
+  ])('refuses an existing hypertable with %s: its partitioning cannot be proven', (_, dims) => {
+    const generate = () =>
+      generateTimescaleMigration(tradesDs(), {
+        timestamp: TS,
+        existing: {
+          hypertables: [{ table: 'public.trades', dimensions: dims }],
+          continuousAggregates: [],
+        },
+      });
+    expect(generate).toThrow(TimescaleError);
+    expect(generate).toThrow(/time dimension could not be read/);
   });
 
   it('down finds what up created by name: a same-named replacement made after up is removed too', () => {
