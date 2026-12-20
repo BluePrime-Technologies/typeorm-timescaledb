@@ -197,7 +197,7 @@ describe('release-cross-store.yml core pre-check', () => {
 // names (bsdtar drops a file's trailing slash), which would hide exactly the shapes under test.
 const ustar = (entries) => {
   const blocks = [];
-  for (const { name, body = '', type = '0', prefix } of entries) {
+  for (const { name, body = '', type = '0', prefix, size, checksum } of entries) {
     const data = Buffer.from(body);
     const h = Buffer.alloc(512);
     // A Buffer name is written as raw bytes (for invalid-UTF-8 cases).
@@ -206,7 +206,9 @@ const ustar = (entries) => {
     h.write(type === '5' ? '0000755\0' : '0000644\0', 100);
     h.write('0000000\0', 108);
     h.write('0000000\0', 116);
+    // `size` / `checksum` (Buffers) overwrite the field raw, for malformed-number cases.
     h.write(`${(type === '5' ? 0 : data.length).toString(8).padStart(11, '0')}\0`, 124);
+    if (size) size.copy(h, 124);
     h.write('00000000000\0', 136);
     h.write('        ', 148);
     h.write(type, 156);
@@ -216,6 +218,7 @@ const ustar = (entries) => {
     let sum = 0;
     for (const b of h) sum += b;
     h.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148);
+    if (checksum) checksum(sum).copy(h, 148);
     blocks.push(h);
     if (type !== '5' && data.length > 0) {
       blocks.push(data, Buffer.alloc((512 - (data.length % 512)) % 512));
@@ -610,6 +613,42 @@ describe.each(Object.entries(VERIFY_CASES))('%s publish-side manifest check', (f
         ),
       );
       expect(r.status).not.toBe(0);
+    });
+
+    // Codex sixth round (#300): numeric fields went through latin1 + String#trim(), which also
+    // strips U+00A0, so a 0xA0 byte inside an octal field was accepted. Parsed byte by byte now.
+    const sizeField = (...bytes) => Buffer.concat([Buffer.from('0000000000'), Buffer.from(bytes)]);
+    it.each([
+      [
+        'a 0xA0 byte after the size digits',
+        { size: Buffer.from([...Buffer.from('00000000001'), 0xa0]) },
+      ],
+      ['a stray letter in the size', { size: Buffer.from('0000000z001\0') }],
+      ['a base-256 (GNU) size', { size: Buffer.from([0x80, ...Buffer.alloc(10), 0x01]) }],
+      [
+        'a 0xA0 byte in the checksum',
+        {
+          checksum: (sum) =>
+            Buffer.from([...Buffer.from(sum.toString(8).padStart(6, '0')), 0xa0, 0]),
+        },
+      ],
+      ['a digit after the terminator', { size: sizeField(0x20, 0x31) }],
+    ])('refuses %s', (_, fields) => {
+      const r = run(withManifest({ name: 'package/a.js', body: 'x', ...fields }));
+      expect(r.status).not.toBe(0);
+    });
+
+    it('accepts octal fields padded the ways real tars write them', () => {
+      const ok = [
+        { size: Buffer.from('00000000001\0') }, // ustar: NUL-terminated
+        { size: Buffer.from('          1') }, // leading spaces
+        { size: Buffer.from('1 \0\0\0\0\0\0\0\0\0') }, // trailing space then NULs
+        { checksum: (sum) => Buffer.from(`${sum.toString(8).padStart(6, '0')}\0 `) },
+        { checksum: (sum) => Buffer.from(` ${sum.toString(8).padStart(6, ' ')}\0`) },
+      ];
+      for (const fields of ok) {
+        expect(run(withManifest({ name: 'package/a.js', body: 'x', ...fields })).status).toBe(0);
+      }
     });
 
     it('refuses a file and a directory with the same path', () => {

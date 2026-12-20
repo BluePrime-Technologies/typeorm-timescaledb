@@ -183,10 +183,26 @@ jobs:
                 const z = b.indexOf(0);
                 return b.subarray(0, z < 0 ? b.length : z);
               };
+              // Numeric header fields, byte by byte: optional leading ASCII spaces, ASCII octal
+              // digits, then only ASCII space or NUL. Nothing is trimmed or decoded first —
+              // String#trim() also strips U+00A0 and friends, so a 0xA0 byte got through.
+              // GNU base-256 (high bit set in the first byte) is refused outright.
               const octal = (b, what) => {
-                const t = field(b).toString("latin1").trim();
-                if (!/^[0-7]*$/.test(t)) refuse("bad " + what, t);
-                return t === "" ? 0 : parseInt(t, 8);
+                if (b[0] & 0x80) refuse("base-256 " + what + " is not supported", b.toString("hex"));
+                let i = 0;
+                while (i < b.length && b[i] === 0x20) i++;
+                let value = 0;
+                let digits = 0;
+                while (i < b.length && b[i] >= 0x30 && b[i] <= 0x37) {
+                  value = value * 8 + (b[i] - 0x30);
+                  digits++;
+                  i++;
+                }
+                for (; i < b.length; i++) {
+                  if (b[i] !== 0x20 && b[i] !== 0x00) refuse("bad " + what, b.toString("hex"));
+                }
+                if (digits === 0 && what === "checksum") refuse("empty checksum", b.toString("hex"));
+                return value;
               };
               const PAX_KEYS = new Set(["path", "mtime", "atime", "ctime", "uid", "gid", "uname", "gname"]);
               const seen = new Set();
