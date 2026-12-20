@@ -17,6 +17,7 @@ import {
   AggregateColumn,
   getContinuousAggregateMeta,
   TimescaleError,
+  TimescaleErrorCode,
 } from '../src/index.js';
 
 /**
@@ -774,6 +775,14 @@ describe('generateTimescaleMigration — rollback ownership (#298)', () => {
     expect(elsewhere.up).toHaveLength(1);
   });
 
+  const validAggregate = {
+    viewName: 'public.other',
+    source: 'public.metrics',
+    hierarchical: false,
+    materializedOnly: true,
+    definition: 'SELECT 1',
+  };
+
   it('rejects a null or malformed existing snapshot instead of claiming ownership of everything', () => {
     const empty = { hypertables: [], continuousAggregates: [] };
     for (const bad of [
@@ -791,14 +800,49 @@ describe('generateTimescaleMigration — rollback ownership (#298)', () => {
       { ...empty, continuousAggregates: [{}] },
       { ...empty, continuousAggregates: [null] },
       { ...empty, continuousAggregates: [{ viewName: 'public.v' }] },
+      // An aggregate entry is complete only with its booleans and definition.
+      { ...empty, continuousAggregates: [{ viewName: 'public.other', source: 'public.metrics' }] },
+      {
+        ...empty,
+        continuousAggregates: [{ ...validAggregate, hierarchical: 'false' as unknown as boolean }],
+      },
+      {
+        ...empty,
+        continuousAggregates: [{ ...validAggregate, materializedOnly: undefined }],
+      },
+      { ...empty, continuousAggregates: [{ ...validAggregate, definition: null }] },
+      // Sparse arrays: forEach would skip the hole and let it through to map construction.
+      { ...empty, hypertables: new Array(1) },
+      { ...empty, continuousAggregates: new Array(1) },
+      {
+        ...empty,
+        hypertables: [{ table: 'public.trades', dimensions: new Array(1) }],
+      },
     ]) {
-      expect(() =>
+      let thrown: unknown;
+      try {
         generateTimescaleMigration(tradesDs(), {
           timestamp: TS,
           existing: bad as unknown as SchemaStateIR,
-        }),
-      ).toThrow(/existing must be the SchemaStateIR introspect\(\) returns/);
+        });
+      } catch (e) {
+        thrown = e;
+      }
+      expect(thrown, JSON.stringify(bad)).toBeInstanceOf(TimescaleError);
+      expect((thrown as TimescaleError).code).toBe(TimescaleErrorCode.INVALID_ARGUMENT);
+      expect((thrown as Error).message).toMatch(
+        /existing must be the SchemaStateIR introspect\(\) returns/,
+      );
     }
+  });
+
+  it('accepts a complete aggregate entry (the validator is not over-strict)', () => {
+    expect(() =>
+      generateTimescaleMigration(tradesDs(), {
+        timestamp: TS,
+        existing: { hypertables: [], continuousAggregates: [validAggregate] },
+      }),
+    ).not.toThrow();
   });
 
   it('refuses to attach policies to an existing hypertable partitioned on another column', () => {
