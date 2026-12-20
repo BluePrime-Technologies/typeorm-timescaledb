@@ -5,6 +5,7 @@
  * Plain Node built-ins only: node-support-check imports this on Node 20, outside the workspace.
  */
 import { spawnSync } from 'node:child_process';
+import { rmSync } from 'node:fs';
 
 /**
  * Classify a process group from `ps -A -o pid=,pgid=,stat=` output. A group whose every member is
@@ -68,4 +69,39 @@ export async function stopGroup(pgid, sig = 'SIGTERM', opts) {
     return true;
   }
   return reapGroup(pgid, opts);
+}
+
+/**
+ * Deletes a temporary directory at the end — unless something marked it as KEPT, i.e. a process
+ * that may still be using it survived SIGKILL. Removing files under a live process is the failure
+ * this exists to prevent; the path is printed instead so the developer can inspect and remove it.
+ */
+export function workspaceGuard(
+  dir,
+  {
+    remove = (d) => rmSync(d, { recursive: true, force: true }),
+    log = (m) => console.error(m),
+  } = {},
+) {
+  const reasons = [];
+  let done = false;
+  return {
+    keep(reason) {
+      reasons.push(reason);
+    },
+    get kept() {
+      return reasons.length > 0;
+    },
+    /** Remove the directory once; returns false (and says why) if it was kept. */
+    cleanup() {
+      if (done) return reasons.length === 0;
+      done = true;
+      if (reasons.length > 0) {
+        log(`left ${dir} in place: ${reasons.join('; ')}`);
+        return false;
+      }
+      remove(dir);
+      return true;
+    },
+  };
 }

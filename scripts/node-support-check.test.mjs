@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -25,13 +25,12 @@ const tmp = (prefix) => {
   return d;
 };
 
+// Zombie-aware, as the code under test: where PID 1 does not reap orphans (a bare Linux
+// container), a killed process lingers as a zombie and kill(pid, 0) still succeeds.
 const alive = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+  const ps = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+  const stat = ps.stdout.trim();
+  return ps.status === 0 && stat !== '' && !stat.startsWith('Z');
 };
 
 describe('node-support-check interruption', () => {

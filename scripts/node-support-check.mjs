@@ -15,11 +15,11 @@
  *   node scripts/node-support-check.mjs        (after `pnpm build`)
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { stopGroup } from './process-group.mjs';
+import { stopGroup, workspaceGuard } from './process-group.mjs';
 import { readFileSync } from 'node:fs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -64,6 +64,7 @@ function spawnCollect(cmd, args, opts = {}) {
       if (interrupted) return;
       currentGroup = undefined;
       if (!reaped) {
+        workGuard.keep(`${cmd}: process group ${child.pid} survived SIGKILL`);
         fail(new Error(`${cmd}: process group ${child.pid} survived SIGKILL`));
         return;
       }
@@ -115,10 +116,14 @@ assert(
 
 // ONE temporary parent, cleaned up from the moment it exists: on a pass, a failed assertion
 // (process.exit), a thrown error, or Ctrl-C / SIGTERM (which otherwise skip 'exit' handlers).
+// Except when a subprocess survived SIGKILL: its directory is then KEPT (and its path printed),
+// never deleted under a process that may still be using it.
 const workDir = mkdtempSync(join(tmpdir(), 'tsdb-nodesupport-'));
-process.on('exit', () => {
-  if (process.env.KEEP_NODE_SUPPORT_TMP !== '1') rmSync(workDir, { recursive: true, force: true });
+const workGuard = workspaceGuard(workDir, {
+  log: (m) => console.error(`node-support-check: ${m}`),
 });
+if (process.env.KEEP_NODE_SUPPORT_TMP === '1') workGuard.keep('KEEP_NODE_SUPPORT_TMP=1');
+process.on('exit', () => workGuard.cleanup());
 let stopping;
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
@@ -129,7 +134,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     stopping ??= (async () => {
       const pgid = currentGroup;
       if (pgid && !(await stopGroup(pgid, sig))) {
-        console.error(`node-support-check: process group ${pgid} survived SIGKILL`);
+        workGuard.keep(`process group ${pgid} survived SIGKILL`);
       }
       process.exit(130);
     })();

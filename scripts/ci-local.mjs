@@ -91,7 +91,7 @@ import {
   stepsFor,
   withoutGitLocalEnv,
 } from './ci-local-lib.mjs';
-import { groupRunning, reapGroup, stopGroup } from './process-group.mjs';
+import { groupRunning, reapGroup, stopGroup, workspaceGuard } from './process-group.mjs';
 
 const WORKFLOW = '.github/workflows/ci.yml';
 
@@ -255,11 +255,10 @@ if (isWithin(workParent, repoRoot) || isWithin(workParent, commonDir)) {
   process.exit(2);
 }
 const runRoot = realpathSync(mkdtempSync(join(workParent, 'ci-local-')));
-let cleaned = false;
+// Kept, not deleted, if a step's process group survives SIGKILL: it may still be using the files.
+const runGuard = workspaceGuard(runRoot, { log: (m) => console.error(`ci-local: ${m}`) });
 function cleanup() {
-  if (cleaned) return;
-  cleaned = true;
-  rmSync(runRoot, { recursive: true, force: true });
+  runGuard.cleanup();
 }
 process.on('exit', cleanup);
 
@@ -386,7 +385,7 @@ function stopStep(sig) {
     // already gone
   }
   reaping ??= reapGroup(pid).then((ok) => {
-    if (!ok) console.error(`ci-local: process group ${pid} survived SIGKILL`);
+    if (!ok) runGuard.keep(`process group ${pid} survived SIGKILL`);
   });
 }
 /**
@@ -542,14 +541,23 @@ try {
         // As the runner's "Cleaning up orphan processes" at the end of a job: a step may leave a
         // background process (`server &`) for later steps, but none may outlive the cell and keep
         // running against — or writing into — a workspace that is about to be deleted.
-        const orphans = await reapOrphans(ws.groups);
+        let orphans;
+        try {
+          orphans = await reapOrphans(ws.groups);
+        } catch (err) {
+          // Leave this cell's files where a surviving process may still be using them.
+          if (err.stuck) runGuard.keep(err.message);
+          throw err;
+        }
         if (orphans > 0) {
           console.log(
             `\u001b[2m  stopped ${orphans} background process group(s) left by the cell\u001b[0m`,
           );
         }
-        rmSync(ws.dir, { recursive: true, force: true });
-        rmSync(ws.tmp, { recursive: true, force: true });
+        if (!runGuard.kept) {
+          rmSync(ws.dir, { recursive: true, force: true });
+          rmSync(ws.tmp, { recursive: true, force: true });
+        }
       }
       result.ran += 1;
     }
@@ -608,4 +616,6 @@ try {
 } finally {
   cleanup();
 }
+// A run that had to leave files behind (a process survived SIGKILL) did not finish cleanly.
+if (runGuard.kept && exitCode === 0) exitCode = 1;
 process.exit(exitCode);
