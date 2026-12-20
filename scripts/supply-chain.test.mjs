@@ -11,7 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 
 // Wiring tests for the publish path (#300). The workflows cannot run here, so these pin the
@@ -200,7 +200,9 @@ const ustar = (entries) => {
   for (const { name, body = '', type = '0' } of entries) {
     const data = Buffer.from(body);
     const h = Buffer.alloc(512);
-    h.write(name, 0, 100, 'utf8');
+    // A Buffer name is written as raw bytes (for invalid-UTF-8 cases).
+    if (Buffer.isBuffer(name)) name.copy(h, 0, 0, 100);
+    else h.write(name, 0, 100, 'utf8');
     h.write(type === '5' ? '0000755\0' : '0000644\0', 100);
     h.write('0000000\0', 108);
     h.write('0000000\0', 116);
@@ -220,6 +222,15 @@ const ustar = (entries) => {
   }
   blocks.push(Buffer.alloc(1024));
   return Buffer.concat(blocks);
+};
+
+// One PAX record: "<len> <key>=<value>\n", where <len> counts the BYTES of the whole record,
+// itself included.
+const paxRecord = (key, value) => {
+  const body = Buffer.concat([Buffer.from(` ${key}=`), Buffer.from(value), Buffer.from('\n')]);
+  let len = body.length + 1;
+  while (String(len).length + body.length !== len) len = String(len).length + body.length;
+  return Buffer.concat([Buffer.from(String(len)), body]);
 };
 
 const VERIFY_CASES = {
@@ -292,7 +303,9 @@ describe.each(Object.entries(VERIFY_CASES))('%s publish-side manifest check', (f
     try {
       mkdirSync(join(dir, 'release-tarballs'));
       for (const [name, manifests] of Object.entries(files)) {
-        if (manifests?.raw) {
+        if (manifests?.file) {
+          writeFileSync(join(dir, 'release-tarballs', name), readFileSync(manifests.file));
+        } else if (manifests?.raw) {
           writeFileSync(join(dir, 'release-tarballs', name), gzipSync(ustar(manifests.raw)));
         } else {
           pack(join(dir, 'release-tarballs'), name, [manifests].flat());
@@ -457,6 +470,102 @@ describe.each(Object.entries(VERIFY_CASES))('%s publish-side manifest check', (f
     ])('%s (type %s) is %s', (name, type, verdict) => {
       const r = run(withManifest({ name, type, body: type === '0' ? 'x' : '' }));
       expect(r.status === 0 ? 'passed' : 'refused').toBe(verdict);
+    });
+
+    // Codex fourth confirmation (#300): PAX lengths are BYTES, but the parser sliced a decoded
+    // string by them, so a multibyte path followed by another record was misread and a legitimate
+    // tarball refused.
+    it('accepts a multibyte PAX path followed by another record', () => {
+      const pax = Buffer.concat([paxRecord('path', 'package/ééééé.js'), paxRecord('mtime', '10')]);
+      expect(pax.subarray(0, 3).toString()).toBe('30 '); // the byte length, as tar writes it
+      const r = run(
+        withManifest(
+          { name: 'PaxHeaders/x', type: 'x', body: pax },
+          { name: 'package/placeholder.js', body: 'x' },
+        ),
+      );
+      expect(r.status).toBe(0);
+    });
+
+    it('still refuses a PAX path that collides, or is not canonical, when multibyte', () => {
+      const dup = (path) =>
+        run(
+          withManifest(
+            { name: 'package/é.js', body: 'a' },
+            { name: 'PaxHeaders/x', type: 'x', body: paxRecord('path', path) },
+            { name: 'package/other.js', body: 'b' },
+          ),
+        ).status;
+      expect(dup('package/é.js')).not.toBe(0);
+      expect(dup('package//é.js')).not.toBe(0);
+      expect(dup('package/ü/ä.js')).toBe(0);
+    });
+
+    it('refuses invalid UTF-8 in a PAX path and in a header name', () => {
+      const badPax = Buffer.concat([
+        Buffer.from('22 path=package/'),
+        Buffer.from([0xc3, 0x28]), // invalid continuation byte
+        Buffer.from('.js\n'),
+      ]);
+      expect(badPax.length).toBe(22);
+      expect(
+        run(
+          withManifest(
+            { name: 'PaxHeaders/x', type: 'x', body: badPax },
+            { name: 'package/a.js', body: 'x' },
+          ),
+        ).status,
+      ).not.toBe(0);
+      // An encoded lone surrogate (ED A0 80) is invalid UTF-8 too.
+      const name = Buffer.concat([Buffer.from('package/'), Buffer.from([0xed, 0xa0, 0x80])]);
+      expect(run(withManifest({ name, body: 'x' })).status).not.toBe(0);
+    });
+
+    it.each([
+      ['a length that is not a number', Buffer.from('xx path=package/a.js\n')],
+      ['a length past the end', Buffer.from('99 path=package/a.js\n')],
+      ['a record without its newline', Buffer.from('19 path=package/a.js ')],
+      ['an unsupported key', paxRecord('size', '1')],
+    ])('refuses a PAX header with %s', (_, body) => {
+      const r = run(
+        withManifest(
+          { name: 'PaxHeaders/x', type: 'x', body },
+          { name: 'package/a.js', body: 'x' },
+        ),
+      );
+      expect(r.status).not.toBe(0);
+    });
+
+    it('accepts a real `tar --format=pax` archive with a multibyte file name', () => {
+      const [first, m] = Object.entries(c.good)[0];
+      const src = mkdtempSync(join(tmpdir(), 'verify-pax-'));
+      try {
+        mkdirSync(join(src, 'package'));
+        writeFileSync(join(src, 'package', 'package.json'), JSON.stringify(m));
+        writeFileSync(join(src, 'package', 'ééééé.js'), 'x');
+        const tgz = join(src, 'real.tgz');
+        execFileSync(
+          'tar',
+          [
+            '--no-xattrs',
+            '--format=pax',
+            '-czf',
+            tgz,
+            '-C',
+            src,
+            'package/package.json',
+            'package/ééééé.js',
+          ],
+          { env: { ...process.env, COPYFILE_DISABLE: '1' } },
+        );
+        // Prove the fixture really carries a multibyte PAX path record.
+        const raw = gunzipSync(readFileSync(tgz)).toString('utf8');
+        expect(raw).toContain('30 path=package/ééééé.js\n');
+        const r = run({ ...c.good, [first]: { file: tgz } });
+        expect(r.status).toBe(0);
+      } finally {
+        rmSync(src, { recursive: true, force: true });
+      }
     });
 
     it('refuses a file and a directory with the same path', () => {
