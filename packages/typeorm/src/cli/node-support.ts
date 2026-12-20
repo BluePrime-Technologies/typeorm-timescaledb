@@ -26,7 +26,7 @@ export const SUPPORTED_NODE_MAJOR = 22;
 const SUPPORTED_NODE_MIN_MINOR = 12;
 
 /** The release that removes the deprecated leg. Named here so the message and docs cannot drift. */
-export const NODE_SUPPORT_REMOVED_IN = '0.9.0';
+export const NODE_SUPPORT_REMOVED_IN = '0.10.0';
 
 /** Node 20's end-of-life date, per the official Node release schedule. */
 export const NODE_20_EOL = '2026-04-30';

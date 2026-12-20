@@ -61,7 +61,7 @@ Run:
 npx tsx node_modules/typeorm-timescaledb/dist/cli/main.js generate \
   -d src/data-source.ts \
   -o src/migrations \
-  -n add-reading-hypertable
+  -n AddReadingHypertable
 ```
 
 Say:
@@ -110,10 +110,13 @@ Mention that raw results should be coerced with helpers like `toDate()` and
 
 Say:
 
-"The package is pre-1.0, so the docs are explicit about what is supported. It
-does not promise complete TimescaleDB coverage or automatic live config
-auto-diffing. For production changes, read the production guide, review generated
-migrations, and write manual migrations when needed."
+"The package is pre-1.0, so the docs are explicit about what is supported. The
+migration engine auto-diffs the supported live configuration — thresholds, chunk
+interval, columnstore layout, renames — with every step safety-classified and
+the risky ones refused unless you opt in. It does not promise complete
+TimescaleDB coverage. For production changes, read the production guide, review
+generated migrations, and write manual migrations for what the engine leaves to
+you."
 
 ### 9. Call to action
 

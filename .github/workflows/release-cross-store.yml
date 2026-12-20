@@ -7,28 +7,32 @@ on:
   push:
     tags: ['cross-store-v*']
 
+# Least privilege by default. Only the `publish` job below is granted `id-token: write`.
 permissions:
   contents: read
-  id-token: write # npm provenance + OIDC
 
 concurrency:
   group: release-cross-store-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: publish @blueprime/cross-store to npm
+  # Runs every third-party-code step (install, build, tests) WITHOUT the ability to mint the npm
+  # OIDC publish token, and runs the gates CI runs rather than assuming the tag passed CI (#300).
+  build:
+    name: verify + pack @blueprime/cross-store
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      # SHA-pinned like the main release workflow — this job holds publish credentials.
+      # SHA-pinned like the main release workflow — this workflow leads to a publish.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          registry-url: https://registry.npmjs.org
           cache: pnpm
 
       - name: Verify tag is on main
@@ -37,10 +41,6 @@ jobs:
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::tag $GITHUB_REF_NAME ($GITHUB_SHA) is not an ancestor of main — releases must come from main"; exit 1
           fi
-
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-      - run: pnpm test:unit
 
       # The tag must match the cross-store package version (cross-store-v0.1.0 -> 0.1.0).
       - name: Verify tag matches @blueprime/cross-store version
@@ -52,16 +52,259 @@ jobs:
           fi
           echo "tag $GITHUB_REF_NAME matches version $TAG"
 
-      # Publish @blueprime/cross-store. Its `@blueprime/timescaledb-core` workspace:* dependency is
-      # rewritten by pnpm to the concrete published core version. Idempotent: skips a version already
-      # on npm so a half-failed release can be re-run on the same tag. Auth: NPM_TOKEN, or OIDC if unset.
+      - run: sh scripts/malware-guard.sh .
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm check:version-claims
+      - run: pnpm check:turbo-env
+      # The workflow-wiring tests (scripts/*.test.mjs) — including the ones that pin THIS job's
+      # permissions and the publish job's shape. CI runs them; a release must not skip them.
+      - run: pnpm test:scripts
+      - run: pnpm lint
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm test:unit
+      - run: mkdir -p "$RUNNER_TEMP/package-smoke"
+      # The smoke test packs every package into os.tmpdir() and imports from those tarballs. Point
+      # TMPDIR at a known directory and keep it, so the files uploaded below are the ones it TESTED —
+      # not a second `pnpm pack`, which would re-run pack hooks and could differ unseen.
+      - run: pnpm test:package-smoke
+        env:
+          TMPDIR: ${{ runner.temp }}/package-smoke
+          KEEP_PACKAGE_SMOKE_TMP: '1'
+
+      # `pnpm pack` (inside the smoke test) rewrites the `workspace:^` core dependency to
+      # `^<repo core version>` — the same rewrite `pnpm publish` performs.
+      - name: Collect the smoke-tested tarball
+        run: |
+          mkdir -p release-tarballs
+          set -- "$RUNNER_TEMP"/package-smoke/typeorm-timescaledb-package-smoke-*/packs/blueprime-cross-store-*.tgz
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+            echo "::error::expected exactly one smoke-tested cross-store tarball, found: $*"; exit 1
+          fi
+          cp "$1" release-tarballs/
+          ls -l release-tarballs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cross-store-tarball
+          path: release-tarballs/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  # Publishes the verified tarball. No checkout, no install: no repository or dependency code runs
+  # while the publish credentials exist.
+  publish:
+    name: publish @blueprime/cross-store to npm
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm provenance + OIDC
+    steps:
+      # Node 24, not 22: npm trusted publishing (tokenless OIDC) needs npm >= 11.5.1, and Node 22
+      # bundles npm 10.x — so with NPM_TOKEN unset the advertised OIDC path could not work. Node 24
+      # bundles npm 11.x, which keeps this job free of any `npm install -g`. The build job stays on
+      # 22; this job only runs npm itself.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Require an npm that supports trusted publishing
+        run: |
+          V=$(npm --version)
+          if ! node -e 'const [a,b,c]=process.argv[1].split(".").map(Number);process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$V"; then
+            echo "::error::npm $V is older than 11.5.1 — tokenless (OIDC) publishing would fail"; exit 1
+          fi
+          echo "npm $V supports trusted publishing"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cross-store-tarball
+          path: release-tarballs
+
+      # The build job checked the tag against the REPOSITORY's package.json files, before install and
+      # build ran. A compromised build dependency could still rewrite a manifest after that check, and
+      # the artifact's file name proves nothing about what is inside it. So check the manifests this
+      # job is about to hand to npm, against the tag, BEFORE publishing anything (#300). The publish
+      # steps then use the path and version verified here instead of re-reading the tarball.
+      - name: Verify the downloaded tarballs are the tagged packages
+        id: verified
+        run: |
+          TAG="${GITHUB_REF_NAME#cross-store-v}"
+          verify() { # <expected package name> <output key> <matching files...>
+            NAME=$1; KEY=$2; shift 2
+            if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+              echo "::error::expected exactly one $NAME tarball, found: $*"; exit 1
+            fi
+            # Layout first, as an ALLOW-list. npm extracts with the first path component STRIPPED,
+            # whatever it is, then normalises the rest — so `other/package.json`, `./package/x` vs
+            # `package/package/x`, and `package//x` vs `package/x` each made a second entry land on
+            # an already-checked file (all reproduced with npm's own pacote/tar). Rather than
+            # recognise bad shapes one at a time, accept only one: `package/` + segments joined by
+            # single `/`, each non-empty, not `.` or `..`, no backslash or NUL; a single trailing `/`
+            # only on a directory; only regular files and directories; every remainder unique.
+            # The headers are read HERE, raw — name, ustar prefix, pax/GNU long names and typeflag
+            # — because a host `tar -t` listing tidies names and reinterprets types, which is
+            # exactly what this check must not do. Anything it does not understand is refused.
+            if ! node -e '
+              const buf = require("zlib").gunzipSync(require("fs").readFileSync(process.argv[1]));
+              const refuse = (why, what) => {
+                console.error(why + ": " + JSON.stringify(what));
+                process.exit(1);
+              };
+              // The ONE decoder for names. Fatal: a name that is not valid UTF-8 (which is also
+              // how a lone surrogate would arrive) is refused, never replaced with U+FFFD.
+              // ignoreBOM: a leading U+FEFF is kept, not stripped — stripping it made a prefix
+              // "package" + name "\uFEFFx" decode the same as "package/\uFEFFx". Decoding is
+              // only for the grammar check: uniqueness is keyed on the raw BYTES below, so no
+              // decoder behaviour can ever merge two entries.
+              const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+              const decode = (b, what) => {
+                try {
+                  return utf8.decode(b);
+                } catch {
+                  return refuse("invalid UTF-8 in " + what, b.toString("hex"));
+                }
+              };
+              const field = (b) => {
+                const z = b.indexOf(0);
+                return b.subarray(0, z < 0 ? b.length : z);
+              };
+              // Numeric header fields, byte by byte: optional leading ASCII spaces, ASCII octal
+              // digits, then only ASCII space or NUL. Nothing is trimmed or decoded first —
+              // String#trim() also strips U+00A0 and friends, so a 0xA0 byte got through.
+              // GNU base-256 (high bit set in the first byte) is refused outright.
+              const octal = (b, what) => {
+                if (b[0] & 0x80) refuse("base-256 " + what + " is not supported", b.toString("hex"));
+                let i = 0;
+                while (i < b.length && b[i] === 0x20) i++;
+                let value = 0;
+                let digits = 0;
+                while (i < b.length && b[i] >= 0x30 && b[i] <= 0x37) {
+                  value = value * 8 + (b[i] - 0x30);
+                  digits++;
+                  i++;
+                }
+                for (; i < b.length; i++) {
+                  if (b[i] !== 0x20 && b[i] !== 0x00) refuse("bad " + what, b.toString("hex"));
+                }
+                if (digits === 0 && what === "checksum") refuse("empty checksum", b.toString("hex"));
+                return value;
+              };
+              const PAX_KEYS = new Set(["path", "mtime", "atime", "ctime", "uid", "gid", "uname", "gname"]);
+              const seen = new Set();
+              let off = 0;
+              let longName;
+              for (;;) {
+                if (off + 512 > buf.length) refuse("truncated archive", off);
+                const h = buf.subarray(off, off + 512);
+                if (h.every((b) => b === 0)) break;
+                let sum = 0;
+                for (let k = 0; k < 512; k++) sum += k >= 148 && k < 156 ? 32 : h[k];
+                if (sum !== octal(h.subarray(148, 156), "checksum")) refuse("bad checksum", off);
+                const type = h[156] === 0 ? "0" : String.fromCharCode(h[156]);
+                const size = octal(h.subarray(124, 136), "size");
+                if (off + 512 + size > buf.length) refuse("truncated entry", off);
+                const data = buf.subarray(off + 512, off + 512 + size);
+                off += 512 + Math.ceil(size / 512) * 512;
+                if (type === "x" || type === "L") {
+                  if (longName !== undefined) refuse("stacked extended headers", off);
+                  if (type === "L") {
+                    longName = field(data);
+                    continue;
+                  }
+                  // PAX records are "<len> <key>=<value>\n" where <len> counts BYTES of the
+                  // whole record, so they are walked on the Buffer and each value decoded alone —
+                  // slicing a decoded string by that length broke on any multibyte path.
+                  let p = 0;
+                  while (p < data.length) {
+                    const sp = data.indexOf(0x20, p);
+                    const digits = sp < 0 ? "" : data.subarray(p, sp).toString("latin1");
+                    if (!/^[1-9][0-9]*$/.test(digits)) refuse("bad pax record length", p);
+                    const len = Number(digits);
+                    const end = p + len;
+                    if (end > data.length || data[end - 1] !== 0x0a) refuse("bad pax record", p);
+                    const rec = data.subarray(sp + 1, end - 1);
+                    const eq = rec.indexOf(0x3d);
+                    if (eq < 1) refuse("bad pax record", p);
+                    const key = decode(rec.subarray(0, eq), "pax key");
+                    if (!PAX_KEYS.has(key)) refuse("unsupported pax key", key);
+                    if (key === "path") longName = rec.subarray(eq + 1);
+                    p = end;
+                  }
+                  if (longName === undefined) longName = null;
+                  continue;
+                }
+                const ustar = field(h.subarray(257, 263)).toString("latin1") === "ustar";
+                const prefix = ustar ? field(h.subarray(345, 500)) : Buffer.alloc(0);
+                const name = field(h.subarray(0, 100));
+                const base = prefix.length ? Buffer.concat([prefix, Buffer.from("/"), name]) : name;
+                const bytes = Buffer.isBuffer(longName) ? longName : base;
+                longName = undefined;
+                const raw = decode(bytes, "entry name");
+                if (type !== "0" && type !== "5") refuse("not a regular file or directory (type " + type + ")", raw);
+                if (!raw.startsWith("package/")) refuse("outside package/", raw);
+                let rest = raw.slice("package/".length);
+                let restBytes = bytes.subarray("package/".length);
+                if (type === "5" && rest.endsWith("/")) {
+                  rest = rest.slice(0, -1);
+                  restBytes = restBytes.subarray(0, -1);
+                }
+                const root = type === "5" && rest === "";
+                const ok = rest.split("/").every((g) => g !== "" && g !== "." && g !== ".." && !/[\\\0]/.test(g));
+                if (!root && !ok) refuse("non-canonical path", raw);
+                const key = restBytes.toString("hex");
+                if (seen.has(key)) refuse("duplicate path", raw);
+                seen.add(key);
+              }
+              if (longName !== undefined) refuse("extended header with no entry", off);
+            ' "$1"; then
+              echo "::error::$1 has an entry that is not a unique canonical package/ file or directory"; exit 1
+            fi
+            # Then the manifest npm itself will publish, read with npm's bundled pacote: the code npm
+            # runs when it publishes a tarball, not a second opinion of what is inside.
+            PACOTE="$(dirname "$(dirname "$(realpath "$(command -v npm)")")")/node_modules/pacote"
+            GOT=$(node -e 'require(process.argv[1]).manifest("file:" + process.argv[2]).then((m) => process.stdout.write(m.name + "@" + m.version), (e) => { console.error(e.message); process.exit(1); })' "$PACOTE" "$1") || {
+              echo "::error::$1 has no manifest npm can read"; exit 1
+            }
+            if [ "$GOT" != "$NAME@$TAG" ]; then
+              echo "::error::$1 contains $GOT, but tag $GITHUB_REF_NAME releases $NAME@$TAG"; exit 1
+            fi
+            echo "${KEY}_tgz=$1" >> "$GITHUB_OUTPUT"
+            echo "verified $1 = $GOT"
+          }
+          set -- release-tarballs/*
+          if [ "$#" -ne 1 ]; then
+            echo "::error::expected 1 tarball(s) in the artifact, found $#: $*"; exit 1
+          fi
+          verify @blueprime/cross-store cross_store release-tarballs/blueprime-cross-store-*.tgz
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+
+      # cross-store's core dependency is rewritten from the REPO's core version at pack time. If core
+      # was bumped on main but not yet released, that range names a core nobody can install, and the
+      # published cross-store would be uninstallable. Refuse instead (#300).
+      - name: Verify the core range it depends on is installable from npm
+        run: |
+          RANGE=$(tar -xzOf "$TGZ" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).dependencies['@blueprime/timescaledb-core']")
+          case "$RANGE" in
+            ''|undefined|workspace:*) echo "::error::packed core dependency is '$RANGE' — workspace protocol was not rewritten"; exit 1 ;;
+          esac
+          # Exit status, not output: `npm view --json` prints its E404 error object to STDOUT, so a
+          # non-empty-output test passes on a range that matches nothing.
+          if ! FOUND=$(npm view "@blueprime/timescaledb-core@$RANGE" version 2>/dev/null) || [ -z "$FOUND" ]; then
+            echo "::error::@blueprime/timescaledb-core@$RANGE is not on npm — release core (the v* tag) first"; exit 1
+          fi
+          echo "core $RANGE resolves on npm: $FOUND"
+        env:
+          TGZ: ${{ steps.verified.outputs.cross_store_tgz }}
+
+      # Idempotent: skips a version already on npm so a half-failed release can be re-run on the same
+      # tag. Auth: NPM_TOKEN, or OIDC if unset.
       - name: Publish @blueprime/cross-store
         run: |
-          V=$(node -p "require('./packages/cross-store/package.json').version")
           if npm view "@blueprime/cross-store@$V" version >/dev/null 2>&1; then
             echo "cross-store@$V already published — skipping"
           else
-            pnpm --filter @blueprime/cross-store publish --no-git-checks --access public --provenance
+            npm publish "$TGZ" --access public --provenance
             # A scoped package's FIRST publish under an org can 404 for anonymous installs until
             # access is (re)asserted. INSIDE the else, and NON-FATAL: npm restricts 2FA-bypass
             # tokens from account changes, so this 403s. Run unconditionally and fatally, it took
@@ -74,3 +317,5 @@ jobs:
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TGZ: ${{ steps.verified.outputs.cross_store_tgz }}
+          V: ${{ steps.verified.outputs.version }}

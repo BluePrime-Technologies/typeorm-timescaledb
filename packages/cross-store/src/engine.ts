@@ -268,13 +268,6 @@ export async function resolveReferences(
 }
 
 /**
- * Postgres SQLSTATEs that mean "the referenced object does not exist" — a mis-declared registry
- * entry (wrong table/column/schema), NOT a transient outage. Deliberately an explicit allowlist, not
- * the whole SQLSTATE class 42: class 42 also includes `42501` (insufficient_privilege — a
- * grant/role-rotation issue that can be operational/transient) and `42601` (syntax_error — our bug,
- * not the caller's registry), which must NOT be labelled "check the registry declaration".
- */
-/**
  * Postgres SQLSTATEs that mean "one of the supplied VALUES is not representable in the target
  * column's type" — e.g. a non-uuid string sent to a `uuid` column, or a number out of range. The
  * batch resolves every id for a group in ONE `= ANY($1::uuid[])` statement, so a single bad id makes
@@ -286,6 +279,13 @@ const INVALID_VALUE_SQLSTATES: ReadonlySet<string> = new Set([
   '22003', // numeric_value_out_of_range
 ]);
 
+/**
+ * Postgres SQLSTATEs that mean "the referenced object does not exist" — a mis-declared registry
+ * entry (wrong table/column/schema), NOT a transient outage. Deliberately an explicit allowlist, not
+ * the whole SQLSTATE class 42: class 42 also includes `42501` (insufficient_privilege — a
+ * grant/role-rotation issue that can be operational/transient) and `42601` (syntax_error — our bug,
+ * not the caller's registry), which must NOT be labelled "check the registry declaration".
+ */
 const MISCONFIGURED_SQLSTATES: ReadonlySet<string> = new Set([
   '42P01', // undefined_table
   '42703', // undefined_column
@@ -339,6 +339,37 @@ function permanentSqlState(cause: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * Freeze a snapshot row and every plain object / array reachable from it (a `jsonb` column, an array
+ * column). `Object.freeze` alone is shallow: `row.meta.owner = 'x'` in one validator was visible to
+ * every sibling check sharing the deduplicated row.
+ *
+ * Only PLAIN containers are walked. A `Date`, `Buffer`/typed array or class instance is left as-is:
+ * typed arrays cannot be frozen at all (`Object.freeze` throws on a view with elements), and freezing
+ * a `Date` does not stop `setTime` — its value lives in an internal slot. Treat those as read-only by
+ * convention; the guarantee covers everything a driver returns for json/jsonb and array columns.
+ */
+function freezeRow(row: SnapshotRow): SnapshotRow {
+  const seen = new WeakSet<object>([row]);
+  for (const key of Reflect.ownKeys(row)) {
+    deepFreeze((row as Record<string | symbol, unknown>)[key], seen);
+  }
+  // The row itself is frozen whatever its prototype, as before; only its CHILDREN are plain-only.
+  return Object.freeze(row);
+}
+
+function deepFreeze<T>(value: T, seen: WeakSet<object>): T {
+  if (value === null || typeof value !== 'object' || seen.has(value)) return value;
+  seen.add(value);
+  const proto: unknown = Object.getPrototypeOf(value);
+  const plain = Array.isArray(value) || proto === Object.prototype || proto === null;
+  if (!plain) return value;
+  for (const key of Reflect.ownKeys(value)) {
+    deepFreeze((value as Record<string | symbol, unknown>)[key], seen);
+  }
+  return Object.freeze(value);
+}
+
 /** Fetch one group's rows in a single round-trip and write a verdict for each member. */
 async function resolveGroup(
   group: Group,
@@ -364,13 +395,16 @@ async function resolveGroup(
     // Index by the key column. A row whose key column is SQL NULL/absent is NOT indexed — a
     // reference value can never legitimately be null (scalar-guarded), so a null-keyed row must
     // not be matchable (else a literal `"null"` string value could false-resolve against it).
-    // Rows are frozen: a validator cannot mutate the snapshot a sibling check then reads.
+    // Rows are DEEP-frozen: a validator cannot mutate the snapshot a sibling check then reads —
+    // including a nested jsonb object or array, which a shallow freeze left writable (#300). The
+    // limit is in freezeRow's doc: a Date/Buffer value cannot be frozen and stays shared, so a
+    // validator must treat those as read-only.
     rowByValue = new Map();
     for (const row of rows) {
       const keyValue = row[group.column];
       if (keyValue === null || keyValue === undefined) continue;
       const k = valueKey(keyValue, group.columnType);
-      if (!rowByValue.has(k)) rowByValue.set(k, Object.freeze(row));
+      if (!rowByValue.has(k)) rowByValue.set(k, freezeRow(row));
     }
   } catch (cause) {
     // A PERMANENT "object does not exist" SQL error (undefined table/column/schema) means the

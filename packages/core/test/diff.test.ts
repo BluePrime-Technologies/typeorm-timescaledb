@@ -1177,6 +1177,28 @@ describe('diffSchemaState — CAGG advisories', () => {
     expect(plan.advisories?.some((a) => a.kind === 'not-expressible')).toBe(true);
   });
 
+  it('treats a refresh schedule of 1 month vs 30 days as a change (structural, Codex review #300)', () => {
+    const at = (scheduleInterval: string) =>
+      withCaggs(
+        cagg({
+          refresh: {
+            kind: 'refresh',
+            startOffset: '1 month',
+            endOffset: '1 hour',
+            scheduleInterval,
+          },
+        }),
+      );
+    // A refresh alter has no operation yet, so a real difference surfaces as not-expressible.
+    const differs = (cur: string, want: string) =>
+      (diffSchemaState(at(cur), at(want)).advisories ?? []).some(
+        (a) => a.kind === 'not-expressible',
+      );
+    expect(differs('1 month', '30 days')).toBe(true);
+    expect(differs('24:00:00', '1 day')).toBe(true);
+    expect(differs('01:00:00', '1 hour')).toBe(false);
+  });
+
   it('throws on an integer-time refresh offset instead of emitting a wrong policy', () => {
     const desired = { kind: 'refresh' as const, startOffset: 1000, scheduleInterval: '1 hour' };
     expect(() => diffSchemaState(withCaggs(), withCaggs(cagg({ refresh: desired })))).toThrow(
@@ -1470,5 +1492,202 @@ describe('diffSchemaState — CAGG definitions are now compared structurally', (
     const qualified = DECLARED.replace('FROM sensor_reading', 'FROM "metrics"."sensor_reading"');
     const plan = diffSchemaState(ir(SERVER), ir(qualified));
     expect(plan.advisories ?? []).toEqual([]);
+  });
+});
+
+describe('policy alter/remove preserve a tuned schedule_interval (#300)', () => {
+  // These ops remove and re-add the job; without the schedule, the new job runs at TimescaleDB's
+  // default cadence and the user's alter_job tuning is silently lost (and not restored on down).
+  const tuned = (): HypertableState => ({
+    ...metric(),
+    compressionPolicy: { kind: 'compression', after: '7 days', scheduleInterval: '6 hours' },
+    retentionPolicy: { kind: 'retention', after: '90 days', scheduleInterval: '2 days' },
+  });
+
+  it('carries the current schedule on alterRetentionPolicy and alterCompressionPolicy', () => {
+    const plan = diffSchemaState(ir(tuned()), ir(metric()));
+    expect(ops(plan)).toEqual([
+      {
+        kind: 'alterCompressionPolicy',
+        table: 'public.metric',
+        from: '7 days',
+        to: '30 days',
+        scheduleInterval: '6 hours',
+      },
+      {
+        kind: 'alterRetentionPolicy',
+        table: 'public.metric',
+        from: '90 days',
+        to: '365 days',
+        scheduleInterval: '2 days',
+      },
+    ]);
+    const sql = compilePlan(plan);
+    expect(sql.up.join('\n')).toContain("schedule_interval => INTERVAL '6 hours'");
+    expect(sql.up.join('\n')).toContain("schedule_interval => INTERVAL '2 days'");
+  });
+
+  it('carries the current schedule on guarded removals so down restores the cadence', () => {
+    const desired: HypertableState = { ...metric() };
+    delete (desired as { retentionPolicy?: unknown }).retentionPolicy;
+    delete (desired as { compressionPolicy?: unknown }).compressionPolicy;
+    const plan = diffSchemaState(ir(tuned()), ir(desired), { allowDrops: true });
+    expect(ops(plan)).toEqual([
+      {
+        kind: 'removeRetentionPolicy',
+        table: 'public.metric',
+        restoreAfter: '90 days',
+        scheduleInterval: '2 days',
+      },
+      {
+        kind: 'removeCompressionPolicy',
+        table: 'public.metric',
+        restoreAfter: '7 days',
+        scheduleInterval: '6 hours',
+      },
+    ]);
+    expect(compilePlan(plan).down.join('\n')).toContain("schedule_interval => INTERVAL '2 days'");
+  });
+
+  it('installs a schedule the desired side declares, and restores the current one on down', () => {
+    // Codex review: preferring the desired schedule for BOTH directions lost the original cadence
+    // on rollback (down re-added the job at the new schedule).
+    const desired: HypertableState = {
+      ...metric(),
+      compressionPolicy: { kind: 'compression', after: '30 days', scheduleInterval: '1 day' },
+    };
+    const current: HypertableState = {
+      ...metric(),
+      compressionPolicy: { kind: 'compression', after: '7 days', scheduleInterval: '6 hours' },
+    };
+    const plan = diffSchemaState(ir(current), ir(desired));
+    expect(ops(plan)).toEqual([
+      expect.objectContaining({
+        kind: 'alterCompressionPolicy',
+        scheduleInterval: '1 day',
+        fromScheduleInterval: '6 hours',
+      }),
+    ]);
+    const sql = compilePlan(plan);
+    expect(sql.up.join('\n')).toContain("schedule_interval => INTERVAL '1 day'");
+    expect(sql.up.join('\n')).not.toContain("'6 hours'");
+    expect(sql.down.join('\n')).toContain("schedule_interval => INTERVAL '6 hours'");
+    expect(sql.down.join('\n')).not.toContain("INTERVAL '1 day'");
+  });
+
+  it('makes a schedule-only RETENTION change reversible and online-safe', () => {
+    // Same drop_after, different cadence: down re-installs the same threshold, so nothing becomes
+    // newly droppable — the lengthening/shortening refusal must not apply.
+    const desired: HypertableState = {
+      ...metric(),
+      retentionPolicy: { kind: 'retention', after: '365 days', scheduleInterval: '1 day' },
+    };
+    const current: HypertableState = {
+      ...metric(),
+      retentionPolicy: { kind: 'retention', after: '365 days', scheduleInterval: '2 days' },
+    };
+    const plan = diffSchemaState(ir(current), ir(desired));
+    expect(plan.steps).toHaveLength(1);
+    expect(plan.steps[0]!.safety).toBe('online-safe');
+    const sql = compilePlan(plan);
+    expect(sql.up.join('\n')).toContain("schedule_interval => INTERVAL '1 day'");
+    expect(sql.down.join('\n')).toContain("schedule_interval => INTERVAL '2 days'");
+    expect(sql.down.join('\n')).not.toMatch(/RAISE NOTICE/);
+    // In place, never remove-then-add: a new job would be enabled even if this one was paused.
+    for (const dir of [sql.up, sql.down]) {
+      expect(dir.join('\n')).toContain('PERFORM alter_job(jid, schedule_interval =>');
+      expect(dir.join('\n')).not.toMatch(/remove_retention_policy|add_retention_policy/);
+    }
+  });
+
+  // Codex review (#300): schedules were compared with PG `=`, under which these pairs are equal, so a
+  // declared change with an unchanged threshold produced an EMPTY plan.
+  it.each([
+    ['1 month', '30 days'],
+    ['24:00:00', '1 day'],
+    ['30 days', '1 month'],
+  ])('a schedule-only change %s → %s is planned, not dropped as equal', (cur, want) => {
+    for (const kind of ['retention', 'compression'] as const) {
+      const key = kind === 'retention' ? 'retentionPolicy' : 'compressionPolicy';
+      const plan = diffSchemaState(
+        ir({ ...metric(), [key]: { kind, after: '90 days', scheduleInterval: cur } }),
+        ir({ ...metric(), [key]: { kind, after: '90 days', scheduleInterval: want } }),
+      );
+      expect(ops(plan)).toEqual([
+        expect.objectContaining({
+          from: '90 days',
+          to: '90 days',
+          scheduleInterval: want,
+          fromScheduleInterval: cur,
+        }),
+      ]);
+      const sql = compilePlan(plan);
+      expect(sql.up.join('\n')).toContain(`schedule_interval => INTERVAL '${want}'`);
+      expect(sql.down.join('\n')).toContain(`schedule_interval => INTERVAL '${cur}'`);
+      expect(sql.up.join('\n')).toContain('alter_job');
+    }
+  });
+
+  it('still treats a re-spelled but structurally identical schedule as no change', () => {
+    const plan = diffSchemaState(
+      ir({
+        ...metric(),
+        retentionPolicy: { kind: 'retention', after: '90 days', scheduleInterval: '01:00:00' },
+      }),
+      ir({
+        ...metric(),
+        retentionPolicy: { kind: 'retention', after: '90 days', scheduleInterval: '1 hour' },
+      }),
+    );
+    expect(ops(plan)).toEqual([]);
+  });
+
+  it('carries fromScheduleInterval only when the schedule TEXT really differs', () => {
+    const plan = (cur: string, want: string) =>
+      ops(
+        diffSchemaState(
+          ir({
+            ...metric(),
+            retentionPolicy: { kind: 'retention', after: '90 days', scheduleInterval: cur },
+          }),
+          ir({
+            ...metric(),
+            retentionPolicy: { kind: 'retention', after: '365 days', scheduleInterval: want },
+          }),
+        ),
+      )[0];
+    // Same interval, different spelling: nothing to restore.
+    expect(plan('1 days', '1 day')).not.toHaveProperty('fromScheduleInterval');
+    // `24:00:00` = `1 day` under PG `=`, but not across a DST change — restore it exactly.
+    expect(plan('24:00:00', '1 day')).toMatchObject({ fromScheduleInterval: '24:00:00' });
+  });
+
+  it('a schedule-only alter keeps a calendar-month threshold instead of installing `30 days`', () => {
+    // Codex review: `1 month` = `30 days` under PG `=`, so the diff sees only the schedule change —
+    // but installing the desired TEXT would move a calendar-month window to a fixed 30 days.
+    const plan = diffSchemaState(
+      ir({
+        ...metric(),
+        retentionPolicy: { kind: 'retention', after: '1 month', scheduleInterval: '1 day' },
+      }),
+      ir({
+        ...metric(),
+        retentionPolicy: { kind: 'retention', after: '30 days', scheduleInterval: '6 hours' },
+      }),
+    );
+    expect(ops(plan)).toEqual([
+      expect.objectContaining({ kind: 'alterRetentionPolicy', from: '1 month', to: '1 month' }),
+    ]);
+    expect(plan.steps[0]!.safety).toBe('online-safe');
+    expect(compilePlan(plan).up.join('\n')).not.toContain("'30 days'");
+  });
+
+  it('omits an integer schedule (integer-time hypertables), which the builders cannot express', () => {
+    const current: HypertableState = {
+      ...metric(),
+      retentionPolicy: { kind: 'retention', after: '90 days', scheduleInterval: 3600 },
+    };
+    const [op] = ops(diffSchemaState(ir(current), ir(metric())));
+    expect(op).not.toHaveProperty('scheduleInterval');
   });
 });

@@ -17,7 +17,7 @@ This page lists the public compatibility surface for the current package scope.
 Node 20 reached end of life on **2026-04-30** and receives no security patches. It remains in the
 supported range because the published runtime genuinely works on it — the floor was briefly raised
 to `>=22.12.0` to unblock vitest 5, a devDependency, which published a tooling constraint as a
-consumer-facing requirement. **Support is removed in 0.9.0.** The CLI prints a deprecation notice on
+consumer-facing requirement. **Support is removed in 0.10.0.** The CLI prints a deprecation notice on
 stderr when it runs on Node 20.
 
 What "supported" means for this leg specifically: the unit matrix cannot run on Node 20 (vitest 5

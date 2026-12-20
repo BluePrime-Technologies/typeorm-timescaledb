@@ -23,6 +23,10 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      # Before install AND before eslint executes eslint.config.mjs: an infected config must never
+      # load. The standalone Malware Gate workflow only blocks a merge where branch protection
+      # requires it; this makes the CI job itself refuse (#300).
+      - run: sh scripts/malware-guard.sh .
       - run: pnpm install --frozen-lockfile
       - run: pnpm format:check
       # Fails when a public "what ships" page still advertises an older release line. Four such
@@ -47,6 +51,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - run: sh scripts/malware-guard.sh . # before install — see lint-unit
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm test:package-smoke
@@ -57,7 +62,7 @@ jobs:
     # The unit matrix cannot run here: vitest 5 declares `engines: ^22.12.0 || ^24.0.0 || >=26.0.0`,
     # and raising the published floor to satisfy a devDependency is what briefly turned a tooling
     # constraint into a runtime requirement for consumers. The range was restored and removal
-    # scheduled for 0.9.0 — but a support claim this repo does not test is exactly the kind of
+    # scheduled for 0.10.0 — but a support claim this repo does not test is exactly the kind of
     # unverified public claim `check:version-claims` exists to prevent. So the deprecated leg is
     # certified the honest way: build on a current Node, then install the packed tarballs on Node 20
     # and exercise real logic plus the deprecation notice. No vitest involved.
@@ -77,6 +82,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - run: sh scripts/malware-guard.sh . # before install — see lint-unit
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       # Now switch the RUNTIME to the Node under certification and exercise the tarballs there.
@@ -134,6 +140,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: pnpm
+      - run: sh scripts/malware-guard.sh . # before install — see lint-unit
       - run: pnpm install --frozen-lockfile
       # Override the version on every package that imports typeorm (not the root), so the matrix
       # actually exercises 0.3.20 — a root -w add leaves each package's own devDep. @blueprime/
@@ -183,6 +190,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - run: sh scripts/malware-guard.sh . # before install — see lint-unit
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       # timescaledb-ha bundles timescaledb_toolkit (candlesticks / approx_count_distinct).
@@ -222,6 +230,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - run: sh scripts/malware-guard.sh . # before install — see lint-unit
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm --filter typeorm-timescaledb test

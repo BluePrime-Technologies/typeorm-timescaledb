@@ -12,7 +12,10 @@ pnpm build
 pnpm test
 ```
 
-- **Node:** >= 22.12
+- **Node:** 22 (`>=22.12`) or 24 to develop — the unit suite runs on vitest 5, whose engines are
+  `^22.12.0 || ^24.0.0 || >=26.0.0`; Node 20, 23 and 25 are not supported for running the tests. The published packages (and the root `engines`, which
+  mirrors them) still declare `^20.19.0 || >=22.12.0`: Node 20 is deprecated for CONSUMERS, certified
+  by the `node-support` job against the packed tarballs, and removed in 0.10.0.
 - **Package manager:** pnpm (via corepack)
 - Integration tests require Docker (Testcontainers spins up a real TimescaleDB).
 

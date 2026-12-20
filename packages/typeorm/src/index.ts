@@ -212,12 +212,15 @@ export {
   // exists that does not".
   ANALYZERS,
   // Half of the documented preview-vs-converged idiom, whose other half (`pushSchema`) is already
-  // exported from this package. `PushResult.applied === false` covers both "preview" and "already
-  // converged"; `isEmptyPlan(plan)` is what tells them apart.
+  // exported from this package. `PushResult.applied === false` covers "preview", "already converged"
+  // and "every step held back"; `isEmptyPlan(plan)`, the blocking (`not-expressible`) advisories and
+  // `heldBack` tell them apart together with the caller's own `apply` flag (an empty plan returns the
+  // same result whether or not `apply` was set) — `isEmptyPlan` alone ignores advisories.
   isEmptyPlan,
   // The rest of the documented migration-engine surface, so the whole
   // introspect -> diff -> classify -> compile -> lint workflow is reachable from the ONE package a
-  // user installs. Each is documented as public API in `docs/api-reference.md`; splitting them
+  // user installs. Each — and the lint, push/pull and recompression exports above — is documented
+  // as public API in `docs/api-reference.md`; splitting them
   // across two packages made the reference's own example need a second import for no reason a
   // reader could see.
   compilePlan,

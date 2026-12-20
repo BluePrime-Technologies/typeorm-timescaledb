@@ -73,6 +73,8 @@ d('cross-store resolve over two separate DataSource instances', () => {
        ($1,'w1','open'), ($2,'w1','closed'), ($3,'w2','open')`,
       [A1, A2, A3],
     );
+    await canonicalDS.query('CREATE TABLE badges (code char(8) PRIMARY KEY, label text)');
+    await canonicalDS.query(`INSERT INTO badges (code, label) VALUES ('AB','two'), ('A','one')`);
     await canonicalDS.query('CREATE TABLE ledger (entry bigint PRIMARY KEY, memo text)');
     await canonicalDS.query(`INSERT INTO ledger (entry, memo) VALUES (1001,'a'), (1002,'b')`);
     // A mixed-case, quote-DDL'd key column: proves row-indexing survives case (the quoted WHERE
@@ -117,6 +119,30 @@ d('cross-store resolve over two separate DataSource instances', () => {
     });
     expect(v?.status).toBe('not_found');
   });
+
+  it.each(['char', 'bpchar'])(
+    'resolves a char(8) key declared with columnType %j — no truncating cast (#300)',
+    async (columnType) => {
+      // `ANY($1::char[])` truncated every probe to one character, so 'AB' looked up 'A' and a row
+      // that exists was reported not_found. 'A' is seeded too, to prove the probe is not truncated
+      // into matching the WRONG row either.
+      const BADGE = { store: 'canonical', table: 'badges', column: 'code' };
+      const reg = new ReferenceRegistry().register({ ...BADGE, columnType });
+      const [ab, a, cd] = await resolveReferences(
+        [
+          { ref: BADGE, value: 'AB' },
+          { ref: BADGE, value: 'A' },
+          { ref: BADGE, value: 'CD' },
+        ],
+        { registry: reg, adapters: [canonical] },
+      );
+      expect(ab?.status).toBe('resolved');
+      expect(ab?.row?.label).toBe('two');
+      expect(a?.status).toBe('resolved');
+      expect(a?.row?.label).toBe('one');
+      expect(cd?.status).toBe('not_found');
+    },
+  );
 
   it('resolves a uuid target declared with columnType via the param-cast (= ANY($1::uuid[]))', async () => {
     // proves the index-preserving `$1::uuid[]` cast is valid SQL against a real uuid column, and
