@@ -98,8 +98,8 @@ and released in lockstep.
   `id-token: write` was granted to the whole workflow, so install, build and test steps — which run
   third-party devDependency code — could mint the OIDC token npm accepts for publishing. Only the
   `publish` job holds it now, and it checks out and installs nothing. Before publishing anything it
-  checks every downloaded tarball against the tag — every entry under `package/`, no duplicate
-  path, no links, and the manifest as npm's own `pacote` reads it (npm strips the top directory, so
+  checks every downloaded tarball against the tag — every entry literally `package/<canonical
+  path>` and unique once npm strips that prefix, no links, and the manifest as npm's own `pacote` reads it (npm strips the top directory, so
   an `other/package.json` would otherwise replace the checked one) — and publishes only the paths it
   verified: the build job's tag check reads the repository before install and build
   run, so a compromised build dependency could otherwise rewrite the packed version. The build job also runs the CI

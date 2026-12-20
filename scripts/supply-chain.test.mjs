@@ -230,7 +230,10 @@ describe.each(Object.entries(VERIFY_CASES))('%s publish-side manifest check', (f
         const src = mkdtempSync(join(tmpdir(), 'verify-src-'));
         srcs.push(src);
         const target = join(src, item.path);
+        // Both the resolved parent and the literal one, so `package/a/../x` can be archived as-is.
         mkdirSync(dirname(target), { recursive: true });
+        const literal = item.path.split('/').filter((x) => x !== '.' && x !== '..');
+        mkdirSync(join(src, ...literal.slice(0, -1)), { recursive: true });
         if (item.link !== undefined) symlinkSync(item.link, target);
         else writeFileSync(target, item.body);
         execFileSync('tar', [srcs.length === 1 ? '-cf' : '-rf', raw, '-C', src, item.path]);
@@ -340,6 +343,34 @@ describe.each(Object.entries(VERIFY_CASES))('%s publish-side manifest check', (f
       body: JSON.stringify({ ...m, version: '9.0.0' }),
     };
     expect(run({ ...c.good, [first]: [m, dup] }).status).not.toBe(0);
+  });
+
+  // Codex second confirmation (#300): npm STRIPS the first component and only then normalises, so
+  // `./package/index.js` and `package/package/index.js` both extract to `package/index.js` —
+  // reproduced with npm's bundled tar (the second overwrote the first). Uniqueness checked after
+  // dropping `.` segments missed it.
+  it('refuses ./package/x next to package/package/x (same file once npm strips and normalises)', () => {
+    const [first, m] = Object.entries(c.good)[0];
+    const items = [
+      m,
+      { path: './package/index.js', body: 'honest' },
+      { path: 'package/package/index.js', body: 'EVIL' },
+    ];
+    expect(run({ ...c.good, [first]: items }).status).not.toBe(0);
+  });
+
+  it.each(['./package/index.js', 'package/./index.js', 'package/a/../index.js'])(
+    'refuses a non-canonical entry name on its own (%s)',
+    (path) => {
+      const [first, m] = Object.entries(c.good)[0];
+      expect(run({ ...c.good, [first]: [m, { path, body: '' }] }).status).not.toBe(0);
+    },
+  );
+
+  it('still passes a nested package/package/ directory that collides with nothing', () => {
+    const [first, m] = Object.entries(c.good)[0];
+    const items = [m, { path: 'package/package/index.js', body: '' }];
+    expect(run({ ...c.good, [first]: items }).status).toBe(0);
   });
 
   it('refuses a symlink entry', () => {

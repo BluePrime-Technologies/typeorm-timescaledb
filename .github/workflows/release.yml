@@ -149,22 +149,28 @@ jobs:
             if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
               echo "::error::expected exactly one $NAME tarball, found: $*"; exit 1
             fi
-            # Layout first. npm extracts with the top directory STRIPPED, whatever it is called, so
-            # `other/package.json` after `package/package.json` REPLACES the manifest that gets published
-            # while a reader of `package/package.json` sees the first one (reproduced with npm's own
-            # pacote). Require every entry under `package/`, no duplicate path after normalising,
-            # nothing escaping, and only regular files and directories (no links).
+            # Layout first. npm extracts with the first path component STRIPPED, whatever it is,
+            # then normalises the rest: `other/package.json` after `package/package.json` REPLACES
+            # the manifest that gets published, and `./package/index.js` lands on the same file as
+            # `package/package/index.js` (both reproduced with npm's own pacote and tar). So every
+            # entry must be literally `package/<canonical path>` — no `./`, empty or `.` segments,
+            # no `..`, no backslash — and the stripped paths must be unique. Links and special
+            # files are refused below.
             if ! tar -tzf "$1" | node -e '
+              const { posix } = require("path");
               const seen = new Set();
               for (const raw of require("fs").readFileSync(0, "utf8").split("\n")) {
                 if (raw === "") continue;
-                const parts = raw.split("/").filter((p) => p !== "" && p !== ".");
-                const bad = raw.startsWith("/") || parts.includes("..") || parts[0] !== "package";
-                const key = parts.join("/");
-                if (bad || seen.has(key)) { console.error("refused entry: " + JSON.stringify(raw)); process.exit(1); }
-                seen.add(key);
+                const rest = raw.startsWith("package/") ? raw.slice(8).replace(/\/$/, "") : null;
+                const canonical =
+                  rest !== null && !raw.includes("\\") &&
+                  (rest === "" || (rest === posix.normalize(rest) && !rest.split("/").includes("..")));
+                if (!canonical || seen.has(rest)) {
+                  console.error("refused entry: " + JSON.stringify(raw)); process.exit(1);
+                }
+                seen.add(rest);
               }'; then
-              echo "::error::$1 has an entry outside package/, a duplicate path, or an escaping path"; exit 1
+              echo "::error::$1 has an entry that is not a unique canonical package/ path"; exit 1
             fi
             if tar -tvzf "$1" | cut -c1 | grep -qv '^[-d]$'; then
               echo "::error::$1 contains a link or special file"; exit 1
