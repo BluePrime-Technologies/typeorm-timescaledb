@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { quoteLiteral, TimescaleError, TimescaleErrorCode } from '../src/index.js';
 
 /** Reverse of quoteLiteral for round-trip testing: handles both '…' and E'…' forms. */
