@@ -78,6 +78,7 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   classifyJobs,
   exitCodeFor,
@@ -90,6 +91,7 @@ import {
   stepsFor,
   withoutGitLocalEnv,
 } from './ci-local-lib.mjs';
+import { groupRunning, reapGroup, stopGroup } from './process-group.mjs';
 
 const WORKFLOW = '.github/workflows/ci.yml';
 
@@ -348,7 +350,11 @@ function createWorkspace(snap) {
   // A genuine shallow clone at depth 1 — what actions/checkout gives by default: `HEAD^` is
   // unreachable and `git rev-parse --is-shallow-repository` says true. file:// forces the real
   // transport (a plain path would hard-link and ignore --depth); only the snapshot's tree is copied.
-  git(['clone', '--quiet', '--depth=1', '--template=', `file://${snap}`, dir], { isolated: true });
+  // pathToFileURL, not `file://${snap}`: git percent-DECODES the URL, so a literal `%20` in the
+  // path (CI_LOCAL_WORKDIR) would name a different directory.
+  git(['clone', '--quiet', '--depth=1', '--template=', pathToFileURL(snap).href, dir], {
+    isolated: true,
+  });
   // In the clone's own config, so a step's `git commit` cannot reach a GLOBAL hooks directory.
   git(['config', 'core.hooksPath', '/dev/null'], { cwd: dir, isolated: true });
   // No way back to the shared snapshot: a step's `git push` must not reach the next cell.
@@ -379,40 +385,25 @@ function stopStep(sig) {
   } catch {
     // already gone
   }
-  reaping ??= reapGroup(pid);
+  reaping ??= reapGroup(pid).then((ok) => {
+    if (!ok) console.error(`ci-local: process group ${pid} survived SIGKILL`);
+  });
 }
-const groupAlive = (pid) => {
-  try {
-    process.kill(-pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-/** Wait up to the grace period for a process group to exit, then SIGKILL what is left. */
-async function reapGroup(pid, graceMs = 5000) {
-  const deadline = Date.now() + graceMs;
-  while (groupAlive(pid) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
-  if (!groupAlive(pid)) return;
-  try {
-    process.kill(-pid, 'SIGKILL');
-  } catch {
-    // gone between the check and the kill
-  }
-  while (groupAlive(pid)) await new Promise((r) => setTimeout(r, 20));
-}
-/** SIGTERM, then (after the grace period) SIGKILL, every step group of a cell still alive. */
+/**
+ * SIGTERM, then (after the grace period) SIGKILL, every step group of a cell still running.
+ * Returns how many there were; throws if one survived SIGKILL, rather than delete its workspace.
+ */
 async function reapOrphans(groups) {
-  const alive = groups.filter(groupAlive);
-  for (const pid of alive) {
-    try {
-      process.kill(-pid, 'SIGTERM');
-    } catch {
-      // gone between the check and the signal
-    }
+  const running = groups.filter(groupRunning);
+  const results = await Promise.all(running.map((pid) => stopGroup(pid)));
+  const stuck = running.filter((_, i) => !results[i]);
+  if (stuck.length > 0) {
+    throw Object.assign(
+      new Error(`process group(s) ${stuck.join(', ')} survived SIGKILL (uninterruptible?)`),
+      { stuck: true },
+    );
   }
-  await Promise.all(alive.map((pid) => reapGroup(pid)));
-  return alive.length;
+  return running.length;
 }
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
@@ -613,7 +604,7 @@ try {
   }
 } catch (err) {
   console.error(`ci-local: ${err.message}`);
-  exitCode = 2;
+  exitCode = err.stuck ? 1 : 2; // a step that will not die is a failed run, not a usage error
 } finally {
   cleanup();
 }

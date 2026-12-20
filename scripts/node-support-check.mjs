@@ -19,6 +19,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stopGroup } from './process-group.mjs';
 import { readFileSync } from 'node:fs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -30,27 +31,6 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
  */
 let currentGroup;
 let interrupted = false;
-const groupAlive = (pgid) => {
-  try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-/** Wait up to the grace period for the group to exit, then SIGKILL what is left and wait for it. */
-async function reapGroup(pgid, graceMs = 5000) {
-  const deadline = Date.now() + graceMs;
-  while (groupAlive(pgid) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
-  if (groupAlive(pgid)) {
-    try {
-      process.kill(-pgid, 'SIGKILL');
-    } catch {
-      // gone between the check and the kill
-    }
-    while (groupAlive(pgid)) await new Promise((r) => setTimeout(r, 20));
-  }
-}
 /**
  * Run a command ASYNCHRONOUSLY. A synchronous child (execFileSync) blocks the event loop, so a
  * SIGINT/SIGTERM handler cannot run until the child is done — `npm install` would keep going and
@@ -78,15 +58,15 @@ function spawnCollect(cmd, args, opts = {}) {
       // the caller treat a killed child as a result and carry on.
       if (interrupted) return;
       // A descendant left running (e.g. backgrounded) must not outlive its step.
-      if (child.pid && groupAlive(child.pid)) {
-        try {
-          process.kill(-child.pid, 'SIGTERM');
-        } catch {
-          // gone
-        }
-        await reapGroup(child.pid);
-      }
+      const reaped = child.pid ? await stopGroup(child.pid) : true;
+      // A signal may have arrived DURING that wait. Re-check, or the next subprocess would start
+      // after the signal handler decided there was nothing left to stop.
+      if (interrupted) return;
       currentGroup = undefined;
+      if (!reaped) {
+        fail(new Error(`${cmd}: process group ${child.pid} survived SIGKILL`));
+        return;
+      }
       done({ code: code ?? (signal ? 128 : 1), stdout, stderr });
     });
   });
@@ -148,13 +128,8 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     // signal-resistant descendant is still writing into.
     stopping ??= (async () => {
       const pgid = currentGroup;
-      if (pgid) {
-        try {
-          process.kill(-pgid, sig);
-        } catch {
-          // already gone
-        }
-        await reapGroup(pgid);
+      if (pgid && !(await stopGroup(pgid, sig))) {
+        console.error(`node-support-check: process group ${pgid} survived SIGKILL`);
       }
       process.exit(130);
     })();

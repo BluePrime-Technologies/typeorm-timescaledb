@@ -941,6 +941,15 @@ if git push origin pushed-by-cell 2>/dev/null; then exit 1; fi`,
     expect(r.status, r.stdout + r.stderr).toBe(0);
   });
 
+  it('clones correctly from a work directory whose path contains a literal %20', () => {
+    const work = join(tmp('ci-local-pct-'), 'a%20b');
+    mkdirSync(work);
+    const dir = fixture(oneJob('grep -q clean tracked.txt'));
+    const r = runCli(dir, [], { CI_LOCAL_WORKDIR: work });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(readdirSync(work)).toEqual([]);
+  });
+
   it('checks out a genuine depth-1 shallow clone, as the default actions/checkout does', () => {
     const dir = fixture(
       oneJob(`if git rev-parse -q --verify HEAD^ >/dev/null; then exit 1; fi

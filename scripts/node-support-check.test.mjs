@@ -103,4 +103,42 @@ while :; do sleep 1; done
     expect(still).toBe(false);
     expect(readdirSync(scratch).filter((f) => f.startsWith('tsdb-nodesupport-'))).toEqual([]);
   }, 30_000);
+  it('starts no further subprocess when a signal arrives while a finished step is being reaped', async () => {
+    // The first `pnpm` exits 0 but leaves a SIGTERM-ignoring descendant, so the close handler is
+    // inside its 5s grace wait when the signal lands. Resuming from that wait must not start the
+    // next `pnpm` (which would record itself in `later`).
+    const bin = tmp('nsc-bin-');
+    const pids = tmp('nsc-pid-');
+    const gpidFile = join(pids, 'gpid');
+    const later = join(pids, 'later');
+    writeFileSync(
+      join(bin, 'pnpm'),
+      `#!/bin/sh
+case "$*" in
+  *packages/core*)
+    sh -c 'trap "" TERM INT; echo $$ > "${gpidFile}"; while :; do sleep 1; done' >/dev/null 2>&1 </dev/null &
+    exit 0 ;;
+  *) echo "$*" >> "${later}"; exit 0 ;;
+esac
+`,
+    );
+    chmodSync(join(bin, 'pnpm'), 0o755);
+    const scratch = tmp('nsc-tmp-');
+    const child = spawn(process.execPath, [SCRIPT], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: scratch },
+      stdio: 'ignore',
+    });
+    const closed = new Promise((done) => child.on('close', (code) => done(code)));
+    while (!existsSync(gpidFile) || readFileSync(gpidFile, 'utf8').trim() === '') {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const grandchild = Number(readFileSync(gpidFile, 'utf8'));
+    await new Promise((r) => setTimeout(r, 300)); // the close handler is now waiting on the group
+    child.kill('SIGTERM');
+    expect(await closed).toBe(130);
+    await new Promise((r) => setTimeout(r, 500)); // a wrongly started `pnpm` would have run by now
+    expect(existsSync(later) ? readFileSync(later, 'utf8') : '').toBe('');
+    expect(alive(grandchild)).toBe(false);
+    expect(readdirSync(scratch).filter((f) => f.startsWith('tsdb-nodesupport-'))).toEqual([]);
+  }, 30_000);
 });
