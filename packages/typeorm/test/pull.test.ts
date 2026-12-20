@@ -156,6 +156,13 @@ describe('pullSchema', () => {
     expect(create).toBeDefined();
     expect(create).not.toContain('IF NOT EXISTS');
     expect(migration.down.join('\n')).not.toContain('DROP MATERIALIZED VIEW');
+    // ...and the inverse is not silently omitted: it is the aggregate-specific notice.
+    const notice = migration.down.find(
+      (s) => s.includes('RAISE NOTICE') && s.includes('continuous aggregate'),
+    );
+    expect(notice).toBeDefined();
+    expect(notice).toContain('metrics_hourly');
+    expect(notice).toContain('reverting would lose data');
   });
 
   it('classifies every step (safety comes from the operation, not the caller)', async () => {

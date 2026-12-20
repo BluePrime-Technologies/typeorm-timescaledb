@@ -106,8 +106,9 @@ and released in lockstep.
   without re-asserting (and overwriting) its `segmentby`/`orderby` (#298).
 - **`generate` refuses an existing hypertable partitioned on another time column** than the entity
   declares, instead of attaching retention or columnstore policies that would act on the wrong
-  timestamp; and `existing: null` (or any non-`SchemaStateIR` value) is rejected rather than read as
-  an empty database that the migration then claims to own (#298).
+  timestamp, or one whose time dimension cannot be read; and `existing: null` (or any
+  non-`SchemaStateIR` value, down to a malformed entry) is rejected rather than read as an empty
+  database that the migration then claims to own (#298).
 - **`planToMigration(plan, { ownership: 'unproven' })` keeps every policy statement idempotent**,
   even when an input step sets `ifNotExists: false` (#298).
 - **Generated headers state the rollback guarantee precisely**: `down` removes what `up` created by

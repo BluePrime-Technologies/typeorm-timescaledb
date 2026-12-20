@@ -196,19 +196,7 @@ export function generateTimescaleMigration(
   const existing = options.existing;
   // A nullable introspection result (`existing: null`) must not become "an empty database" — that
   // would claim ownership of everything without having looked (#298).
-  if (
-    existing !== undefined &&
-    (existing === null ||
-      typeof existing !== 'object' ||
-      !Array.isArray((existing as Partial<SchemaStateIR>).hypertables) ||
-      !Array.isArray((existing as Partial<SchemaStateIR>).continuousAggregates))
-  ) {
-    throw new TimescaleError(
-      TimescaleErrorCode.INVALID_ARGUMENT,
-      'existing must be the SchemaStateIR introspect() returns ({ hypertables, continuousAggregates }), ' +
-        `or omitted for an ownership-unproven migration; got: ${existing === null ? 'null' : typeof existing}`,
-    );
-  }
+  if (existing !== undefined) assertSchemaSnapshot(existing);
   const existingTables = new Map(existing?.hypertables.map((h) => [h.table, h]));
   const existingViews = new Map(existing?.continuousAggregates.map((c) => [c.viewName, c]));
   /**
@@ -253,6 +241,17 @@ export function generateTimescaleMigration(
     // An existing hypertable partitioned on another column is not this declaration: attaching the
     // declared retention/columnstore policy to it would expire or compress chunks by the wrong time.
     const liveTime = current?.dimensions.find((d) => d.kind === 'time');
+    if (current !== undefined && liveTime === undefined) {
+      // No readable time dimension (none reported, or only a space one): its partitioning cannot be
+      // proven to match, so policies are not attached on trust.
+      throw new TimescaleError(
+        TimescaleErrorCode.INVALID_ARGUMENT,
+        `${catalogKey} is already a hypertable, but its time dimension could not be read, so it ` +
+          `cannot be shown to be partitioned on the declared "${toDb(timeColumn)}". Re-introspect, ` +
+          'or check timescaledb_information.dimensions for the table.',
+        { table: catalogKey, declaredTimeColumn: toDb(timeColumn) },
+      );
+    }
     if (liveTime !== undefined && liveTime.column !== toDb(timeColumn)) {
       throw new TimescaleError(
         TimescaleErrorCode.INVALID_ARGUMENT,
@@ -437,6 +436,44 @@ export function generateTimescaleMigration(
   return { name, timestamp, up, down, ownership: asserted ? 'asserted' : 'unproven' };
 }
 
+/**
+ * Refuse anything that is not a usable {@link SchemaStateIR}, down to each entry. A malformed
+ * snapshot (`null`, missing arrays, an entry without its key) would otherwise read as "nothing
+ * exists yet" and yield a rollback that claims ownership of objects it never looked for (#298).
+ */
+function assertSchemaSnapshot(existing: unknown): asserts existing is SchemaStateIR {
+  const fail = (detail: string): never => {
+    throw new TimescaleError(
+      TimescaleErrorCode.INVALID_ARGUMENT,
+      'existing must be the SchemaStateIR introspect() returns ({ hypertables, continuousAggregates }), ' +
+        `or omitted for an ownership-unproven migration; ${detail}`,
+    );
+  };
+  const isObject = (v: unknown): v is Record<string, unknown> =>
+    typeof v === 'object' && v !== null && !Array.isArray(v);
+  const nonEmpty = (v: unknown): boolean => typeof v === 'string' && v.length > 0;
+  if (!isObject(existing)) fail(`got: ${existing === null ? 'null' : typeof existing}`);
+  const snap = existing as Record<string, unknown>;
+  if (!Array.isArray(snap.hypertables) || !Array.isArray(snap.continuousAggregates)) {
+    fail('hypertables and continuousAggregates must both be arrays');
+  }
+  (snap.hypertables as unknown[]).forEach((h, i) => {
+    if (!isObject(h) || !nonEmpty(h.table) || !Array.isArray(h.dimensions)) {
+      fail(`hypertables[${i}] needs a table name and a dimensions array`);
+    }
+    for (const d of (h as { dimensions: unknown[] }).dimensions) {
+      if (!isObject(d) || !nonEmpty(d.column) || (d.kind !== 'time' && d.kind !== 'space')) {
+        fail(`hypertables[${i}] has a malformed dimension`);
+      }
+    }
+  });
+  (snap.continuousAggregates as unknown[]).forEach((c, i) => {
+    if (!isObject(c) || !nonEmpty(c.viewName) || !nonEmpty(c.source)) {
+      fail(`continuousAggregates[${i}] needs a viewName and a source`);
+    }
+  });
+}
+
 /** Options for {@link planToMigration} — just the name/timestamp knobs (no CAGG discovery: a diff
  * {@link Plan} already carries every operation, including CAGGs, so nothing is discovered here). */
 export interface PlanMigrationOptions {
@@ -586,8 +623,10 @@ function downContract(migration: GeneratedMigration): readonly string[] {
         '(it fails rather than skips one that exists), and down removes those, by name: revert',
         'only against the schema this migration left. A step that alters or recreates an',
         'existing object is undone by its own inverse, which declines (raising a NOTICE) where',
-        'restoring the old state could lose data. Dropping a continuous aggregate discards its',
-        'materialized rows, including any whose source chunks a retention policy has since dropped.',
+        'restoring the old state could lose data. A continuous aggregate reproduced from another',
+        'database (pull) is never dropped: down raises a NOTICE. Dropping one this migration created',
+        'discards its materialized rows, including any whose source chunks a retention policy has',
+        'since dropped.',
       ];
 }
 
