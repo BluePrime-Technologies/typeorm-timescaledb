@@ -457,21 +457,39 @@ function assertSchemaSnapshot(existing: unknown): asserts existing is SchemaStat
   if (!Array.isArray(snap.hypertables) || !Array.isArray(snap.continuousAggregates)) {
     fail('hypertables and continuousAggregates must both be arrays');
   }
-  (snap.hypertables as unknown[]).forEach((h, i) => {
+  // Indexed loops, not forEach: forEach skips the holes of a sparse array, which would let an
+  // `Array(1)` through validation and then break map construction.
+  const hypertables = snap.hypertables as unknown[];
+  for (let i = 0; i < hypertables.length; i++) {
+    const h = hypertables[i];
     if (!isObject(h) || !nonEmpty(h.table) || !Array.isArray(h.dimensions)) {
       fail(`hypertables[${i}] needs a table name and a dimensions array`);
     }
-    for (const d of (h as { dimensions: unknown[] }).dimensions) {
+    const dims = (h as { dimensions: unknown[] }).dimensions;
+    for (let j = 0; j < dims.length; j++) {
+      const d = dims[j];
       if (!isObject(d) || !nonEmpty(d.column) || (d.kind !== 'time' && d.kind !== 'space')) {
-        fail(`hypertables[${i}] has a malformed dimension`);
+        fail(`hypertables[${i}].dimensions[${j}] needs a column and a kind of 'time' or 'space'`);
       }
     }
-  });
-  (snap.continuousAggregates as unknown[]).forEach((c, i) => {
-    if (!isObject(c) || !nonEmpty(c.viewName) || !nonEmpty(c.source)) {
-      fail(`continuousAggregates[${i}] needs a viewName and a source`);
+  }
+  const aggregates = snap.continuousAggregates as unknown[];
+  for (let i = 0; i < aggregates.length; i++) {
+    const c = aggregates[i];
+    if (
+      !isObject(c) ||
+      !nonEmpty(c.viewName) ||
+      !nonEmpty(c.source) ||
+      typeof c.hierarchical !== 'boolean' ||
+      typeof c.materializedOnly !== 'boolean' ||
+      typeof c.definition !== 'string'
+    ) {
+      fail(
+        `continuousAggregates[${i}] needs viewName, source, definition and the hierarchical and ` +
+          'materializedOnly booleans',
+      );
     }
-  });
+  }
 }
 
 /** Options for {@link planToMigration} — just the name/timestamp knobs (no CAGG discovery: a diff
