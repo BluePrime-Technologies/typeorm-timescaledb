@@ -1,6 +1,19 @@
 import type { SchemaStateIR } from '@blueprime/timescaledb-core';
 import { TimescaleError, TimescaleErrorCode } from '@blueprime/timescaledb-core';
+import {
+  CREATE_INDEX_TAIL,
+  QUALIFIED,
+  RENAME_TO,
+  parseIndexElements,
+  parseQualified,
+  qualifiedKey,
+  splitCatalogKey,
+  type QualifiedName,
+} from './sql-grammar.js';
 import type { TypeormDiff, TypeormStatement } from './typeorm-diff.js';
+
+export { parseQualified };
+export type { QualifiedName };
 
 /**
  * The protective filter — slice 2 of M4.5 (#235).
@@ -94,10 +107,6 @@ export function makeObjectName(name1: string, name2: string, label: string): str
 }
 
 /** A parsed, schema-qualified object name with Postgres's quoting rules already applied. */
-export interface QualifiedName {
-  readonly schema?: string;
-  readonly name: string;
-}
 
 /** Objects TimescaleDB created and owns, derived from a live {@link SchemaStateIR}. */
 export interface TimescaleOwnedObjects {
@@ -176,7 +185,7 @@ export function timescaleOwnedObjects(
   options: OwnedObjectOptions = {},
 ): TimescaleOwnedObjects {
   const defaultSchema = options.defaultSchema ?? 'public';
-  const qualify = (raw: string): string => key(parseCatalogName(raw), defaultSchema);
+  const qualify = (raw: string): string => qualifiedKey(splitCatalogKey(raw), defaultSchema);
 
   const hypertables = new Set<string>();
   const autoIndexes = new Set<string>();
@@ -189,8 +198,8 @@ export function timescaleOwnedObjects(
   const catalog = options.catalogAutoIndexes ?? new Map<string, readonly string[]>();
 
   for (const ht of state.hypertables) {
-    const parsed = parseCatalogName(ht.table);
-    const htKey = key(parsed, defaultSchema);
+    const parsed = splitCatalogKey(ht.table);
+    const htKey = qualifiedKey(parsed, defaultSchema);
     hypertables.add(htKey);
 
     if (catalog.has(htKey)) continue;
@@ -212,7 +221,7 @@ export function timescaleOwnedObjects(
     // anything else must come from the catalog via `catalogAutoIndexes`.
     for (const dim of ht.dimensions) {
       if (dim.kind !== 'time') continue;
-      const k = key(
+      const k = qualifiedKey(
         { ...parsed, name: makeObjectName(parsed.name, dim.column, 'idx') },
         defaultSchema,
       );
@@ -313,48 +322,8 @@ const INTERNAL_SCHEMAS = new Set([
 /** Extensions whose lifecycle this library owns, not TypeORM's entity metadata. */
 const OWNED_EXTENSIONS = new Set(['timescaledb', 'timescaledb_toolkit']);
 
-/**
- * A possibly schema-qualified object name.
- *
- * Quoted identifiers are matched first and understand Postgres's doubled-quote escape, so
- * `"users"("id" ...)` yields `users` and `"a""b"` yields the single identifier `a"b` rather than
- * stopping at the inner quote. A space-delimited fallback covers unquoted names.
- */
-const QUOTED = String.raw`"(?:[^"]|"")*"`;
-const OBJ = String.raw`(?<obj>${QUOTED}(?:\.${QUOTED})*|[^\s(;]+)`;
-
-/**
- * `ALTER <kind> <obj> RENAME TO "new"` — the destination of a rename.
- *
- * ANCHORED to the head of the statement rather than searched for anywhere in the text. A free
- * `\bRENAME\s+TO\b` scan also matches inside string literals and comments, so a legitimate
- * `CREATE VIEW "notes" AS SELECT 'RENAME TO "readings_hourly"'` looked like a rename onto an owned
- * aggregate and was silently filtered — the over-filtering direction again.
- */
-const RENAME_TO = new RegExp(
-  String.raw`^\s*ALTER\s+(?:INDEX|TABLE|(?:MATERIALIZED\s+)?VIEW)\s+(?:ONLY\s+|IF\s+EXISTS\s+)?` +
-    String.raw`(?:${QUOTED}(?:\.${QUOTED})*|[^\s(;]+)\s+RENAME\s+TO\s+(?<dest>${QUOTED}|[^\s(;]+)`,
-  'i',
-);
-
-/**
- * The `ON <table> [USING m] (<cols>)` tail of a `CREATE INDEX`, matched against the text AFTER the
- * index name has already been consumed.
- *
- * Anchored with `^` on the remainder rather than scanned from the head of the statement. A lazy
- * `[\s\S]*?\bON\s+` scan could match an `ON` occurring INSIDE a quoted index name — so
- * `CREATE INDEX "foo ON _timescaledb_internal.x" ON "analytics"."events" ("ts")` resolved the
- * user's analytics index into an internal schema and silently filtered it.
- *
- * `cols` deliberately refuses to match nested parentheses. An expression index such as
- * `(lower(name))` therefore yields no column list, and an unparsed definition is treated as
- * "cannot prove this is the auto index" rather than assumed to be one.
- */
-const CREATE_INDEX_TAIL = new RegExp(
-  String.raw`^\s*ON\s+(?:ONLY\s+)?(?<table>${QUOTED}(?:\.${QUOTED})*|[^\s(;]+)` +
-    String.raw`(?:\s+USING\s+(?<using>\w+))?\s*(?:\((?<cols>[^()]*)\))?(?<rest>[\s\S]*)$`,
-  'i',
-);
+/** The statement's target object, possibly schema-qualified — see {@link QUALIFIED}. */
+const OBJ = String.raw`(?<obj>${QUALIFIED})`;
 
 /**
  * Column names from an index column list, or `undefined` if the list carries anything this filter
@@ -365,15 +334,13 @@ const CREATE_INDEX_TAIL = new RegExp(
  * one (`createIndexSql` joins bare `"col"` names), so refusing costs nothing real.
  */
 function indexColumns(cols: string): string[] | undefined {
+  const elements = parseIndexElements(cols, (ident) =>
+    ident.startsWith('"') ? parseQualified(ident).name : ident.toLowerCase(),
+  );
   const out: string[] = [];
-  for (const raw of cols.split(',')) {
-    const part = raw
-      .trim()
-      .replace(/\s+DESC$/i, '')
-      .trim();
-    if (part.length === 0) return undefined;
-    if (/\s/.test(part.replace(/^"(?:[^"]|"")*"$/, ''))) return undefined; // ASC / NULLS / expression
-    out.push(part.startsWith('"') ? parseQualified(part).name : part.toLowerCase());
+  for (const e of elements) {
+    if (e.column === undefined || e.direction === 'ASC' || e.nulls !== undefined) return undefined;
+    out.push(e.column);
   }
   return out.length > 0 ? out : undefined;
 }
@@ -425,7 +392,7 @@ const RECOGNISED = [
   recognise(String.raw`ALTER\s+INDEX\s+(?:IF\s+EXISTS\s+)?${OBJ}`, 'index'),
   recognise(String.raw`CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?${OBJ}`, 'table'),
   recognise(String.raw`DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?${OBJ}`, 'table'),
-  recognise(String.raw`ALTER\s+TABLE\s+(?:ONLY\s+)?${OBJ}`, 'table'),
+  recognise(String.raw`ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?${OBJ}`, 'table'),
   recognise(
     String.raw`CREATE\s+(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?${OBJ}`,
     'view',
@@ -495,7 +462,7 @@ export function createdTableKeys(
   const created = new Set<string>();
   for (const sql of statements) {
     const target = CREATE_TABLE_TARGET.exec(sql)?.groups?.['obj'];
-    if (target !== undefined) created.add(key(parseQualified(target), defaultSchema));
+    if (target !== undefined) created.add(qualifiedKey(parseQualified(target), defaultSchema));
   }
   return created;
 }
@@ -544,7 +511,7 @@ export function classifyTypeormStatement(
     parsed.schema === undefined ? parseQualified(tail?.groups?.['table'] ?? '').schema : undefined;
   const resolved: QualifiedName =
     indexSchema !== undefined ? { schema: indexSchema, name: parsed.name } : parsed;
-  const qualified = key(resolved, owned.defaultSchema);
+  const qualified = qualifiedKey(resolved, owned.defaultSchema);
 
   // Internal-object NAMES only establish ownership inside an internal SCHEMA. TimescaleDB puts
   // chunks, materialization hypertables and partial/direct views exclusively in its own schemas, so
@@ -553,7 +520,7 @@ export function classifyTypeormStatement(
   // Uses RESOLVED, not `parsed`. For `CREATE INDEX "n" ON "_timescaledb_internal"."t"` the index
   // name cannot be qualified, so `parsed.schema` is undefined and this guard silently did not fire
   // — leaving an index creation against a Timescale-owned internal table in the migration.
-  // `?? owned.defaultSchema` because that is how `key()` resolves an unqualified name. Without it
+  // `?? owned.defaultSchema` because that is how `qualifiedKey()` resolves an unqualified name. Without it
   // the two disagreed: with `defaultSchema: '_timescaledb_internal'`, `DROP TABLE "_hyper_1_1_chunk"`
   // keyed into an internal schema but was classified as ordinary user DDL.
   const effectiveSchema = resolved.schema ?? owned.defaultSchema;
@@ -605,8 +572,8 @@ export function classifyTypeormStatement(
       const onTable = parseQualified(tail?.groups?.['table'] ?? '');
       const owner = owned.autoIndexTables.get(qualified);
       const mismatch =
-        owner !== undefined && key(onTable, owned.defaultSchema) !== owner
-          ? `this one is on ${key(onTable, owned.defaultSchema)}, not on the hypertable ${owner}`
+        owner !== undefined && qualifiedKey(onTable, owned.defaultSchema) !== owner
+          ? `this one is on ${qualifiedKey(onTable, owned.defaultSchema)}, not on the hypertable ${owner}`
           : autoIndexMismatch(sql, tail, expected);
       if (mismatch !== undefined) {
         return {
@@ -729,11 +696,11 @@ function renameDestination(
   source: QualifiedName,
   defaultSchema: string,
 ): string | undefined {
-  const dest = RENAME_TO.exec(sql)?.groups?.['dest'];
+  const dest = RENAME_TO.exec(sql)?.groups?.['to'];
   if (dest === undefined) return undefined;
   // Postgres forbids qualifying the new name, so it inherits the source's schema.
   const name = parseQualified(dest).name;
-  return key(
+  return qualifiedKey(
     source.schema !== undefined ? { schema: source.schema, name } : { name },
     defaultSchema,
   );
@@ -787,69 +754,4 @@ function autoIndexMismatch(
   }
 
   return undefined;
-}
-
-/** `{ schema, name }` → the `schema.name` string both sides of a comparison are keyed by. */
-function key(n: QualifiedName, defaultSchema: string): string {
-  return `${n.schema ?? defaultSchema}.${n.name}`;
-}
-
-/**
- * Parse a name that came from the CATALOG rather than from SQL text.
- *
- * `SchemaStateIR` holds raw catalog values — `public.Readings` means a table genuinely named
- * `Readings`, not an unquoted token to be case-folded. Running these through
- * {@link parseQualified} lower-cased them, so a mixed-case hypertable's owned entry never matched
- * the quoted `"public"."Readings_time_idx"` TypeORM emits, and the destructive DROP survived.
- *
- * So: split on the last dot, strip surrounding quotes defensively, and preserve case exactly.
- */
-function parseCatalogName(raw: string): QualifiedName {
-  const unquote = (s: string): string => s.replace(/^"(.*)"$/s, '$1');
-  const dot = raw.lastIndexOf('.');
-  if (dot === -1) return { name: unquote(raw) };
-  return { schema: unquote(raw.slice(0, dot)), name: unquote(raw.slice(dot + 1)) };
-}
-
-/**
- * Parse a possibly-qualified identifier the way Postgres reads one.
- *
- * Quoted parts keep their case and may contain dots or doubled quotes (`"a""b"` is the single
- * identifier `a"b`); unquoted parts fold to lower case. A naive `split('.')` gets all three wrong,
- * and each mistake resolves to no owned object — which falls through to `keep`, the destructive
- * direction for this module.
- */
-export function parseQualified(raw: string, options: { dropLast?: number } = {}): QualifiedName {
-  const parts: string[] = [];
-  let i = 0;
-
-  while (i < raw.length) {
-    if (raw[i] === '"') {
-      let out = '';
-      let j = i + 1;
-      while (j < raw.length) {
-        if (raw[j] === '"') {
-          if (raw[j + 1] !== '"') break;
-          out += '"';
-          j += 2;
-          continue;
-        }
-        out += raw[j];
-        j++;
-      }
-      parts.push(out);
-      i = j + 1; // past the closing quote
-      if (raw[i] === '.') i++;
-    } else {
-      let j = i;
-      while (j < raw.length && raw[j] !== '.') j++;
-      parts.push(raw.slice(i, j).toLowerCase());
-      i = j + 1;
-    }
-  }
-
-  const kept = options.dropLast === undefined ? parts : parts.slice(0, -options.dropLast);
-  const name = kept[kept.length - 1] ?? '';
-  const schema = kept.length > 1 ? kept[kept.length - 2] : undefined;
-  return schema !== undefined ? { schema, name } : { name };
 }

@@ -3,7 +3,8 @@ import type { GeneratedMigration } from './generate.js';
 import { resolveMigrationName } from './generate.js';
 import type { TypeormDiff } from './typeorm-diff.js';
 import type { FilteredStatement, FilterMode, TimescaleOwnedObjects } from './typeorm-filter.js';
-import { createdTableKeys, filterTypeormDiff, parseQualified } from './typeorm-filter.js';
+import { createdTableKeys, filterTypeormDiff } from './typeorm-filter.js';
+import { RENAME_TO, parseQualified, renamesTable } from './sql-grammar.js';
 
 /**
  * The composer — slice 3 of M4.5 (#235).
@@ -135,10 +136,6 @@ export function composeMigration(
   };
 }
 
-/** `ALTER TABLE a RENAME TO b` — the TimescaleDB half's `renameHypertable` SQL. */
-const RENAME_TABLE =
-  /^\s*ALTER\s+TABLE\s+(?:ONLY\s+)?(?<from>"(?:[^"]|"")*"(?:\."(?:[^"]|"")*")*|[^\s(;]+)\s+RENAME\s+TO\s+(?<to>"(?:[^"]|"")*"|[^\s(;]+)/i;
-
 /**
  * Schema-qualified key of a rename's DESTINATION, or `undefined` if the statement is not a rename.
  *
@@ -157,7 +154,8 @@ const RENAME_TABLE =
  * shape the producer cannot emit — the exact habit that let the previous guard certify itself.
  */
 function renameDestinationKey(sql: string, defaultSchema: string): string | undefined {
-  const m = RENAME_TABLE.exec(sql);
+  const m = RENAME_TO.exec(sql);
+  if (!renamesTable(m)) return undefined;
   const from = m?.groups?.['from'];
   const to = m?.groups?.['to'];
   if (from === undefined || to === undefined) return undefined;

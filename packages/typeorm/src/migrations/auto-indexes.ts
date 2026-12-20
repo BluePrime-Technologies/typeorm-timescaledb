@@ -1,6 +1,7 @@
 import type { DataSource } from 'typeorm';
 import type { HypertableState } from '@blueprime/timescaledb-core';
 import { TimescaleError, TimescaleErrorCode } from '@blueprime/timescaledb-core';
+import { splitCatalogKey } from './sql-grammar.js';
 
 /**
  * Read the REAL names of the indexes `create_hypertable()` made — #286.
@@ -166,15 +167,6 @@ export function classifyAutoIndexes(
   return { owned: found, declared: setAside };
 }
 
-/** Split a catalog `schema.table` the way `SchemaStateIR` stores it (case preserved). */
-function splitCatalog(raw: string, defaultSchema: string): { schema: string; table: string } {
-  const unquote = (s: string): string => s.replace(/^"(.*)"$/s, '$1');
-  const dot = raw.lastIndexOf('.');
-  return dot === -1
-    ? { schema: defaultSchema, table: unquote(raw) }
-    : { schema: unquote(raw.slice(0, dot)), table: unquote(raw.slice(dot + 1)) };
-}
-
 /**
  * Read the auto-index names of every EXISTING hypertable, keyed by schema-qualified hypertable.
  *
@@ -195,7 +187,9 @@ export async function readCatalogAutoIndexes(
   if (hypertables.length === 0) return { owned: result, declared: setAside };
 
   const targets: AutoIndexTarget[] = hypertables.map((ht) => {
-    const { schema, table } = splitCatalog(ht.table, defaultSchema);
+    const parsed = splitCatalogKey(ht.table);
+    const schema = parsed.schema ?? defaultSchema;
+    const table = parsed.name;
     const time = ht.dimensions.find((d) => d.kind === 'time');
     return {
       schema,

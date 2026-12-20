@@ -14,15 +14,35 @@ import { readCatalogAutoIndexes } from './auto-indexes.js';
 import { composeMigration, type ComposedMigration } from './compose.js';
 import { planToMigration } from './generate.js';
 import { readTypeormDiff } from './typeorm-diff.js';
+import {
+  CREATE_INDEX,
+  DROP_COLUMN,
+  DROP_CONSTRAINT,
+  DROP_INDEX,
+  DROP_NOT_NULL,
+  EXCLUDE_CONSTRAINT,
+  INDEX_BACKED_CONSTRAINT,
+  KEY_CONSTRAINT,
+  RENAME_COLUMN,
+  RENAME_TO,
+  TABLE_HEAD,
+  VIEW_HEAD,
+  blankLiterals,
+  keyName,
+  keySchema,
+  parseBlankedQualified as parseQualified,
+  indexColumnNames,
+  isSingleColumnIndex,
+  qualifiedKey,
+  renamesTable,
+} from './sql-grammar.js';
 import type { FilterMode } from './typeorm-filter.js';
 import {
   classifyTypeormStatement,
   createdTableKeys,
   makeObjectName,
-  parseQualified as parseQualifiedName,
   timescaleOwnedObjects,
 } from './typeorm-filter.js';
-import type { QualifiedName } from './typeorm-filter.js';
 
 type Ctor = abstract new (...args: never[]) => unknown;
 
@@ -402,11 +422,11 @@ async function assertNoExclusionUnderColumnstore(
     if (head?.groups === undefined) continue;
     const table = qualify(head.groups['table']!);
     // A renamed table keeps its constraints (renamedFrom).
-    const renamed = RENAME_TABLE_TO.exec(sql);
-    if (renamed?.groups !== undefined) {
+    const renamed = RENAME_TO.exec(sql);
+    if (renamesTable(renamed) && renamed?.groups !== undefined) {
       const set = exclusions.get(table);
       exclusions.delete(table);
-      const to = `${table.slice(0, table.lastIndexOf('.'))}.${parseQualified(renamed.groups['to']!).name}`;
+      const to = `${keySchema(table)}.${parseQualified(renamed.groups['to']!).name}`;
       if (set !== undefined) exclusions.set(to, set);
       continue;
     }
@@ -427,120 +447,6 @@ async function assertNoExclusionUnderColumnstore(
   }
 }
 
-/** `CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] "name" ON [ONLY] table`. */
-const CREATE_INDEX_HEAD =
-  /^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?<name>"(?:[^"]|"")*"|[^\s(;]+)\s+ON\s+(?:ONLY\s+)?(?<table>"(?:[^"]|"")*"(?:\."(?:[^"]|"")*")*|[^\s(;]+)(?:\s+USING\s+\w+)?\s*(?:\((?<cols>[^()]*)\))?/i;
-/** `ALTER TABLE [ONLY] table DROP CONSTRAINT [IF EXISTS] name`. */
-const DROP_CONSTRAINT =
-  /^\s*ALTER\s+TABLE\s+(?:ONLY\s+)?(?<table>"(?:[^"]|"")*"(?:\."(?:[^"]|"")*")*|[^\s(;]+)\s+DROP\s+CONSTRAINT\s+(?:IF\s+EXISTS\s+)?(?<name>"(?:[^"]|"")*"|[^\s(;,]+)/i;
-/** Every `CONSTRAINT name UNIQUE|PRIMARY KEY (cols)` in a statement: each creates index `name`. */
-const KEY_CONSTRAINT =
-  /\bCONSTRAINT\s+(?<name>"(?:[^"]|"")*"|[^\s(;,]+)\s+(?:UNIQUE|PRIMARY\s+KEY)\s*\((?<cols>[^()]*)\)/gi;
-/** `CONSTRAINT name EXCLUDE [USING method] (elements)`; `body` absent when it nests parentheses. */
-const EXCLUDE_CONSTRAINT =
-  /\bCONSTRAINT\s+(?<name>"(?:[^"]|"")*"|[^\s(;,]+)\s+EXCLUDE\b(?:\s+USING\s+\w+)?\s*(?:\((?<body>[^()]*)\)(?!\s*\())?/gi;
-/** Undoes blankLiterals()' shift of punctuation inside quoted identifiers. */
-function unshift(text: string): string {
-  return text.replace(/[\ue000-\ue07f]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xe000));
-}
-
-/** parseQualified() over text that may have passed through blankLiterals(). */
-function parseQualified(raw: string, options?: { dropLast?: number }): QualifiedName {
-  const q = parseQualifiedName(raw, options);
-  return q.schema === undefined
-    ? { name: unshift(q.name) }
-    : { schema: unshift(q.schema), name: unshift(q.name) };
-}
-
-/** Postgres identifier characters (scan.l `ident_start` / `ident_cont`); bytes >= 0x80 count. */
-const isIdentStart = (c: string | undefined): boolean =>
-  c !== undefined && (/[A-Za-z_]/.test(c) || c.charCodeAt(0) > 0x7f);
-const isIdentCont = (c: string | undefined): boolean =>
-  isIdentStart(c) || (c !== undefined && /[0-9$]/.test(c));
-
-/**
- * The statement with every string literal blanked (`''`) and every comment replaced by a space,
- * so that the SQL matchers below never read a default, CHECK text or comment as DDL. Follows the
- * Postgres lexer: quoted identifiers are kept whole (they may contain quotes or comment markers);
- * E'...' strings honour backslash escapes, standard strings only double their quotes;
- * `$tag$...$tag$` runs to its own closing tag (Unicode tags included); `--` comments end at the
- * line, and block comments nest. An unterminated literal or comment runs to the end.
- */
-export function blankLiterals(sql: string): string {
-  let out = '';
-  let i = 0;
-  const n = sql.length;
-  const skipQuoted = (from: number, quote: string, backslash: boolean): number => {
-    let j = from;
-    while (j < n) {
-      const c = sql[j]!;
-      if (backslash && c === '\\') j += 2;
-      else if (c === quote && sql[j + 1] === quote) j += 2;
-      else if (c === quote) return j + 1;
-      else j++;
-    }
-    return n;
-  };
-  while (i < n) {
-    const c = sql[i]!;
-    const afterIdent = i > 0 && isIdentCont(sql[i - 1]);
-    if (c === '"') {
-      const end = skipQuoted(i + 1, '"', false);
-      // Punctuation inside the identifier is shifted into the private-use area, so no matcher
-      // reads `"CONSTRAINT x UNIQUE (time)"` or `"value (raw)"` as syntax; parseQualified() below
-      // shifts it back.
-      out += sql
-        .slice(i, end)
-        .replace(/(?<=.)[^A-Za-z0-9_"\u0080-\uffff](?=[\s\S])/g, (ch) =>
-          String.fromCharCode(0xe000 + ch.charCodeAt(0)),
-        );
-      i = end;
-    } else if (c === '-' && sql[i + 1] === '-') {
-      const eol = sql.indexOf('\n', i);
-      out += ' ';
-      i = eol < 0 ? n : eol;
-    } else if (c === '/' && sql[i + 1] === '*') {
-      let depth = 1;
-      let j = i + 2;
-      while (j < n && depth > 0) {
-        if (sql.startsWith('/*', j)) {
-          depth++;
-          j += 2;
-        } else if (sql.startsWith('*/', j)) {
-          depth--;
-          j += 2;
-        } else {
-          j++;
-        }
-      }
-      out += ' ';
-      i = j;
-    } else if (c === '$' && !afterIdent && (sql[i + 1] === '$' || isIdentStart(sql[i + 1]))) {
-      let j = i + 1;
-      while (j < n && sql[j] !== '$' && isIdentCont(sql[j])) j++;
-      if (sql[j] !== '$') {
-        out += c; // not a dollar quote, e.g. a positional parameter
-        i++;
-        continue;
-      }
-      const tag = sql.slice(i, j + 1);
-      const close = sql.indexOf(tag, j + 1);
-      out += "''";
-      i = close < 0 ? n : close + tag.length;
-    } else if ((c === 'e' || c === 'E') && sql[i + 1] === "'" && !afterIdent) {
-      out += "''";
-      i = skipQuoted(i + 2, "'", true);
-    } else if (c === "'") {
-      out += "''";
-      i = skipQuoted(i + 1, "'", false);
-    } else {
-      out += c;
-      i++;
-    }
-  }
-  return out;
-}
-
 /** An EXCLUDE body's elements (`col WITH op, ...`) as a column list; undefined when unparseable. */
 function exclusionColumns(body: string | undefined): string | undefined {
   return body
@@ -548,30 +454,9 @@ function exclusionColumns(body: string | undefined): string | undefined {
     .map((e) => e.replace(/\s+WITH\b[\s\S]*$/i, '').trim())
     .join(', ');
 }
-/** `CREATE [OR REPLACE] [MATERIALIZED] VIEW name` or `DROP [MATERIALIZED] VIEW [IF EXISTS] name`. */
-const VIEW_HEAD =
-  /^\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?|(?<drop>DROP)\s+)(?:MATERIALIZED\s+)?VIEW\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?<name>(?:"(?:[^"]|"")*"|[^\s(."]+)(?:\.(?:"(?:[^"]|"")*"|[^\s(."]+))?)/i;
 /** `ALTER TABLE ... SET (timescaledb.enable_columnstore = true ...)` (or legacy `compress`). */
 const ENABLE_COLUMNSTORE =
   /\btimescaledb\.(?:enable_columnstore|compress)\s*(?:=\s*(?:true|on|'true'|'on')\b|[,)])/i;
-/** `... RENAME TO name` of an ALTER TABLE (not RENAME COLUMN / CONSTRAINT). */
-const RENAME_TABLE_TO = new RegExp(
-  String.raw`^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?` +
-    String.raw`(?:"(?:[^"]|"")*"(?:\."(?:[^"]|"")*")*|[^\s(;]+)\s+RENAME\s+TO\s+(?<to>"(?:[^"]|"")*"|[^\s;,]+)`,
-  'i',
-);
-/** `DROP COLUMN [IF EXISTS] column` (one per clause of an ALTER TABLE). */
-const DROP_COLUMN = /\bDROP\s+COLUMN\s+(?:IF\s+EXISTS\s+)?(?<column>"(?:[^"]|"")*"|[^\s(;,]+)/gi;
-/** `ALTER [COLUMN] column DROP NOT NULL`. */
-const DROP_NOT_NULL =
-  /\bALTER\s+(?:COLUMN\s+)?(?<column>"(?:[^"]|"")*"|[^\s(;,]+)\s+DROP\s+NOT\s+NULL\b/gi;
-/** `ALTER TABLE [ONLY] table RENAME [COLUMN] from TO to`. */
-const RENAME_COLUMN =
-  /^\s*ALTER\s+TABLE\s+(?:ONLY\s+)?(?<table>"(?:[^"]|"")*"(?:\."(?:[^"]|"")*")*|[^\s(;]+)\s+RENAME\s+(?:COLUMN\s+)?(?<from>"(?:[^"]|"")*"|[^\s(;]+)\s+TO\s+(?<to>"(?:[^"]|"")*"|[^\s(;]+)\s*;?\s*$/i;
-/** `DROP INDEX [CONCURRENTLY] [IF EXISTS] name`. */
-const DROP_INDEX_HEAD =
-  /^\s*DROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?(?<name>"(?:[^"]|"")*"(?:\."(?:[^"]|"")*")*|[^\s(;]+)/i;
-
 /**
  * Make `down` safe against the time index a CONVERTED table gets.
  *
@@ -606,12 +491,9 @@ async function withoutDownCollisions(
   mode: FilterMode,
 ): Promise<ComposedMigration> {
   if (converted.length === 0) return migration;
-  const qualify = (raw: string): string => {
-    const q = parseQualified(raw);
-    return `${q.schema ?? defaultSchema}.${q.name}`;
-  };
-  const schemaOf = (key: string): string => key.slice(0, key.lastIndexOf('.'));
-  const nameOf = (key: string): string => key.slice(key.lastIndexOf('.') + 1);
+  const qualify = (raw: string): string => qualifiedKey(parseQualified(raw), defaultSchema);
+  const schemaOf = keySchema;
+  const nameOf = keyName;
 
   // Relation names taken in each schema involved, and the index behind each constraint.
   const schemas = [...new Set(converted.map((h) => schemaOf(h.table)))];
@@ -641,7 +523,7 @@ async function withoutDownCollisions(
   const createdIndexes: { table: string; name: string; cols: string | undefined }[] = [];
   for (const { sql: raw } of migration.up) {
     const sql = blankLiterals(raw);
-    const drop = DROP_INDEX_HEAD.exec(sql);
+    const drop = DROP_INDEX.exec(sql);
     if (drop?.groups !== undefined) {
       const name = qualify(drop.groups['name']!);
       taken.delete(name);
@@ -686,7 +568,7 @@ async function withoutDownCollisions(
       else taken.delete(name);
       continue;
     }
-    const create = CREATE_INDEX_HEAD.exec(sql);
+    const create = CREATE_INDEX.exec(sql);
     if (create?.groups !== undefined) {
       const table = qualify(create.groups['table']!);
       const name = `${schemaOf(table)}.${parseQualified(create.groups['name']!).name}`;
@@ -701,10 +583,7 @@ async function withoutDownCollisions(
   for (const ht of converted) {
     const column = ht.dimensions.find((d) => d.kind === 'time')?.column;
     if (column === undefined) continue;
-    const isTimeOnly = (cols: string | undefined): boolean => {
-      const list = cols?.split(',').map((c) => c.trim().replace(/\s+(ASC|DESC)\b.*$/i, ''));
-      return list?.length === 1 && parseQualified(list[0]!).name === column;
-    };
+    const isTimeOnly = (cols: string | undefined): boolean => isSingleColumnIndex(cols, column);
     const schema = schemaOf(ht.table);
     const existing = (await dataSource.query(
       `SELECT n.nspname || '.' || c.relname AS "name"
@@ -787,7 +666,7 @@ async function withoutDownCollisions(
       }
       return true;
     }
-    const create = CREATE_INDEX_HEAD.exec(sql);
+    const create = CREATE_INDEX.exec(sql);
     if (create?.groups === undefined) return true;
     const schema = schemaOf(qualify(create.groups['table']!));
     const name = `${schema}.${parseQualified(create.groups['name']!).name}`;
@@ -808,7 +687,7 @@ async function withoutDownCollisions(
     // else — another table's index that happens to hold the name, other columns, a partial, INCLUDE
     // or non-b-tree index — would vanish on rollback without an equivalent left behind (#298).
     if (
-      !equivalentToAutoIndex(sql, create.groups, auto, qualify) ||
+      !equivalentToAutoIndex(create.groups, auto, qualify) ||
       !liveEquivalentToAutoIndex(liveIndexes.get(name), auto)
     ) {
       refuse(
@@ -874,10 +753,7 @@ function assertFitsHypertables(
         : `"${table}" is a hypertable, and stays one when this migration is rolled back. ` +
           `TypeORM's down would then`;
   const failing = side === 'up' ? 'the migration' : 'the rollback';
-  const columnsOf = (cols: string | undefined): string[] | undefined =>
-    cols
-      ?.split(',')
-      .map((c) => parseQualified(c.trim().replace(/\s+(ASC|DESC|NULLS)\b.*$/i, '')).name);
+  const columnsOf = indexColumnNames;
   const check = (table: string, cols: string | undefined, sql: string): void => {
     const required = partitioning.get(table);
     if (required === undefined) return;
@@ -936,7 +812,7 @@ function assertFitsHypertables(
       continue;
     }
     if (side === 'up') continue;
-    const create = CREATE_INDEX_HEAD.exec(sql);
+    const create = CREATE_INDEX.exec(sql);
     if (create?.groups === undefined || !/^\s*CREATE\s+UNIQUE\b/i.test(sql)) continue;
     check(qualify(create.groups['table']!), create.groups['cols'], raw);
   }
@@ -1013,24 +889,18 @@ async function assertConvertedTablesEmpty(
  * predicate and no `INCLUDE`. Direction and NULLS ordering do not matter — a b-tree scans both ways.
  */
 function equivalentToAutoIndex(
-  sql: string,
   groups: Record<string, string | undefined>,
   auto: { readonly table: string; readonly column: string },
   qualify: (raw: string) => string,
 ): boolean {
   if (qualify(groups['table']!) !== auto.table) return false;
-  const using =
-    /\bON\s+(?:ONLY\s+)?(?:"(?:[^"]|"")*"(?:\."(?:[^"]|"")*")*|[^\s(;]+)\s+USING\s+(\w+)/i.exec(
-      sql,
-    )?.[1];
+  const using = groups['using'];
   if (using !== undefined && using.toLowerCase() !== 'btree') return false;
   const cols = groups['cols'];
   if (cols === undefined) return false;
   // Everything after the column list: a predicate, INCLUDE, or storage options change what it is.
-  const tail = sql.slice(sql.indexOf(`(${cols})`) + cols.length + 2);
-  if (/\b(?:WHERE|INCLUDE)\b/i.test(tail)) return false;
-  const list = cols.split(',').map((c) => c.trim().replace(/\s+(?:ASC|DESC|NULLS)\b.*$/i, ''));
-  return list.length === 1 && parseQualified(list[0]!).name === auto.column;
+  if (/\b(?:WHERE|INCLUDE)\b/i.test(groups['rest'] ?? '')) return false;
+  return isSingleColumnIndex(cols, auto.column);
 }
 
 /** One row of the catalog read in {@link withoutDownCollisions}. */
@@ -1075,19 +945,13 @@ function tablesWithOwnTimeIndex(
   fresh: readonly HypertableState[],
   defaultSchema: string,
 ): string[] {
-  const qualify = (raw: string): string => {
-    const q = parseQualified(raw);
-    return `${q.schema ?? defaultSchema}.${q.name}`;
-  };
+  const qualify = (raw: string): string => qualifiedKey(parseQualified(raw), defaultSchema);
   const result: string[] = [];
   for (const ht of fresh) {
     const column = ht.dimensions.find((d) => d.kind === 'time')?.column;
     if (column === undefined) continue;
     const autoName = makeObjectName(ht.table.slice(ht.table.lastIndexOf('.') + 1), column, 'idx');
-    const timeOnly = (cols: string | undefined): boolean => {
-      const list = cols?.split(',').map((c) => c.trim().replace(/\s+(ASC|DESC)\b.*$/i, ''));
-      return list?.length === 1 && parseQualified(list[0]!).name === column;
-    };
+    const timeOnly = (cols: string | undefined): boolean => isSingleColumnIndex(cols, column);
     const own = up.some(({ sql: raw }) => {
       const sql = blankLiterals(raw);
       const head = TABLE_HEAD.exec(sql);
@@ -1100,7 +964,7 @@ function tablesWithOwnTimeIndex(
           )
         );
       }
-      const create = CREATE_INDEX_HEAD.exec(sql);
+      const create = CREATE_INDEX.exec(sql);
       if (create?.groups === undefined || qualify(create.groups['table']!) !== ht.table) {
         return false;
       }
@@ -1131,18 +995,17 @@ async function assertUniquesAllowConversion(
   defaultSchema: string,
 ): Promise<void> {
   if (hypertables.length === 0) return;
-  const qualify = (raw: string): string => {
-    const q = parseQualified(raw);
-    return `${q.schema ?? defaultSchema}.${q.name}`;
-  };
-  const schemaOf = (key: string): string => key.slice(0, key.lastIndexOf('.'));
-  const columnsOf = (cols: string | undefined): string[] | undefined =>
-    cols
-      ?.split(',')
-      .map((c) => parseQualified(c.trim().replace(/\s+(ASC|DESC|NULLS)\b.*$/i, '')).name);
+  const qualify = (raw: string): string => qualifiedKey(parseQualified(raw), defaultSchema);
+  const schemaOf = keySchema;
+  const columnsOf = indexColumnNames;
 
   // Unique indexes per table before `up`, keyed by schema-qualified index name.
-  type Unique = { table: string; constraint: string | null; columns: string[] | undefined };
+  // An unread element (expression, operator class) is `undefined` in `columns` and matches nothing.
+  type Unique = {
+    table: string;
+    constraint: string | null;
+    columns: readonly (string | undefined)[] | undefined;
+  };
   const uniques = new Map<string, Unique>();
   for (const t of converting) {
     const dot = t.lastIndexOf('.');
@@ -1196,7 +1059,7 @@ async function assertUniquesAllowConversion(
       );
       continue;
     }
-    const drop = DROP_INDEX_HEAD.exec(sql);
+    const drop = DROP_INDEX.exec(sql);
     if (drop?.groups !== undefined) {
       uniques.delete(qualify(drop.groups['name']!));
       continue;
@@ -1231,7 +1094,7 @@ async function assertUniquesAllowConversion(
       }
       continue;
     }
-    const create = CREATE_INDEX_HEAD.exec(sql);
+    const create = CREATE_INDEX.exec(sql);
     if (create?.groups === undefined || !/^\s*CREATE\s+UNIQUE\b/i.test(sql)) continue;
     const table = qualify(create.groups['table']!);
     uniques.set(`${schemaOf(table)}.${parseQualified(create.groups['name']!).name}`, {
@@ -1370,22 +1233,6 @@ function fingerprint(c: Awaited<ReturnType<typeof readCatalogAutoIndexes>>): str
     .join(';');
   return `${owned}|${[...c.declared].sort().join(',')}`;
 }
-
-const IDENT = String.raw`"(?:[^"]|"")*"|[^\s(;,]+`;
-/** The table an `ALTER TABLE` or `CREATE TABLE` statement acts on. */
-const TABLE_HEAD = new RegExp(
-  String.raw`^\s*(?:ALTER\s+TABLE\s+(?:ONLY\s+)?|CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)` +
-    String.raw`(?<table>"(?:[^"]|"")*"(?:\."(?:[^"]|"")*")*|[^\s(;]+)`,
-  'i',
-);
-/**
- * A named constraint that is backed by an index of the same name: UNIQUE, PRIMARY KEY, EXCLUDE.
- * CHECK and FOREIGN KEY constraints create no index, so their names cannot collide with one.
- */
-const INDEX_BACKED_CONSTRAINT = new RegExp(
-  String.raw`\bCONSTRAINT\s+(?<name>${IDENT})\s+(?:UNIQUE|PRIMARY\s+KEY|EXCLUDE)\b`,
-  'gi',
-);
 
 /**
  * Refuse a TypeORM constraint that would take the name of an existing auto-shaped index.

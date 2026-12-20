@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { blankLiterals } from '../src/migrations/generate-composed.js';
+import { blankLiterals } from '../src/migrations/sql-grammar.js';
 
 describe('blankLiterals', () => {
   it('blanks a standard string, including doubled quotes', () => {
