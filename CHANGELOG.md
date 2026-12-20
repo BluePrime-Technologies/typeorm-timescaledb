@@ -5,7 +5,9 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Both packages (`typeorm-timescaledb` and `@blueprime/timescaledb-core`) are versioned
-and released in lockstep.
+and released in lockstep. `@blueprime/cross-store` is versioned **independently** and keeps its own
+[CHANGELOG](packages/cross-store/CHANGELOG.md); cross-store changes recorded below before it split
+out are kept as history.
 
 ## [Unreleased]
 
@@ -59,27 +61,12 @@ and released in lockstep.
   like `check` (#298).
 - **`mix` refuses `-o`/`-n`/`--output` without `--apply`.** A preview writes no file, so the flags
   were accepted and silently did nothing (#298).
-
-- **NestJS: `forRoot`/`forRootAsync` register the context globally by default** (`global: true`),
-  the `@nestjs/typeorm` convention. `forFeature` is always a separate dynamic module and could never
-  resolve a context registered with the old default `global: false` — not even when the two were
-  imported side by side, as the docs showed. `global: false` still scopes the context to the
-  importing module for apps that rely on it. (#299)
-- **NestJS: a `forRootAsync` factory result may no longer carry a disagreeing `name` or
-  `global`.** Both are read from the async options because the DI tokens exist before the factory
-  runs; a factory-returned `name: 'timeseries'` used to be ignored silently, registering the
-  context as `'default'`. It is now rejected at startup with the fix in the message. (#299)
-- **A schema-less entity is targeted in the connection's search schema, not an assumed `public`**
-  — in `check`, `push`, `mix`, `generate`, `assertSchema`, rename resolution and the
-  `listChunks` filter. TypeORM creates such a table in the search schema, so with a non-`public`
-  `search_path` these used to report drift that did not exist or target an unrelated `public`
-  table. Output for a `public` search schema is byte-identical. `generate --with-typeorm` no longer
-  needs to refuse this case: a composed migration generated under a non-`public` search schema
-  starts `up` and `down` with a guard that refuses to run under any other `current_schema()`,
-  because TypeORM's statements in it use unqualified names. A `defaultSchema` option that
-  disagrees with the connection's search schema is refused rather than guarded, and a connection
-  whose `search_path` names no existing schema (`current_schema()` is NULL) is refused instead of
-  targeting a schema literally named `null`. (#289, #299)
+- **Node 20 support is now removed in 0.10.0, not 0.9.0.** 0.8.0 announced removal "in 0.9.0", but
+  0.9.0 still declares `^20.19.0 || >=22.12.0` and installs and runs on Node 20 — the CLI notice and
+  the docs would have told Node 20 users that the release they were running had dropped them. Node
+  20 stays deprecated (EOL 2026-04-30) and the CLI still warns; the notice, the docs and the
+  `NODE_SUPPORT_REMOVED_IN` constant now name 0.10.0, and a test fails if that constant ever names a
+  release that is not newer than the package. (#301)
 
 ### Fixed
 
@@ -117,55 +104,105 @@ and released in lockstep.
   also carries the `psql -v ON_ERROR_STOP=1` guidance (#298).
 - **A composed migration name that ends in 13 digits keeps them.** Any 13-digit tail was stripped as
   if it were the timestamp; now only the migration's own timestamp is (#298).
-
-- **CommonJS projects were invisible to the CLI.** The package ships ESM and CommonJS builds, and
-  the decorators kept their metadata in a module-scoped map: a CommonJS project's entities
-  (`require`d — the usual NestJS build) wrote into the CJS copy while the ESM CLI read the empty ESM
-  copy, so `check`, `push` and `generate` silently saw no hypertables. Metadata now lives in one
-  process-wide registry, and `instanceof TimescaleError` holds for an error thrown by either copy.
-  (#299)
-- **`getTimeBucket` used the default time column's PROPERTY name as SQL.** Under `@Column({ name })`
-  or a naming strategy the query referenced a column that does not exist (or the wrong one). It now
-  resolves the default exactly like an explicit `timeColumn`. Its refusal of `origin`/gap-fill on a
-  `timestamp without time zone` column now also covers the default column and a `Date` property
-  with no explicit type. (#299)
-- **Repository helpers ran outside the transaction under `manager.withRepository(repo)`.** They
-  captured the original repository, so `txRepo.getTimeBucket(...)` and every other hyperfunction
-  helper queried through the non-transactional manager. They now run against their receiver. (#299)
-- **Toolkit helpers no longer take a second pooled connection inside a transaction.** The
-  toolkit-presence check ran through `dataSource.query()`, so the first toolkit helper called in a
-  transaction waited for another connection and, on a small pool, timed out. It now runs on the
-  calling repository's manager. A probe that succeeds inside a transaction is not cached for the
-  DataSource, since that transaction may have created the extension and then roll back. (#299)
-- **The primary-key check compares physical columns**, so an embedded primary column that shares a
-  property name with the time column no longer satisfies it by name alone. (#299)
-- **NestJS: `forFeature` crashed the boot over a no-op context** (`forRootAsync` factory returning
-  `undefined`). Each repository now resolves `undefined`, as documented. The boot-time drift check
-  can also cover continuous aggregates via a new `continuousAggregates` option. (#299)
-- **`introspect()`'s continuous-aggregate fallback could never run.** The enriched catalog query and
-  its public-view fallback shared one transaction, so a server-side failure aborted it and the
-  fallback always died with `25P02`, while a bare `catch` discarded the real cause. The enriched
-  read now runs under a savepoint; if both fail, the error names both causes. (#299)
-- **An embedded column could hijack a hypertable column.** Property→column maps were keyed by the
-  leaf property name, so an embedded `audit.time` overwrote the top-level `time` and the hypertable
-  was partitioned on `auditTime`. Resolution is now by full property path; a leaf name shared by
-  several embedded columns is refused as ambiguous, as is a name that is one column's property and
-  another column's physical name. The error only suggests names that resolve back to themselves.
-  (#299)
-- `DesiredStateOptions` (the `compileDesiredState` options type) is exported. (#299)
+- **`-n --config <file>` no longer silently ignores the config file.** The CLI's config pre-scan
+  consumed an option-like token as the previous flag's value, so in `generate -n --config cfg.json`
+  `-n` swallowed `--config` and the file was never loaded. It now follows the same arity rule as the
+  argument parser, and a malformed `--config` is reported by the parser, naming the flag that is
+  actually missing its value. (#266)
+- **The version-claims release gate could pass vacuously.** It accepted any occurrence of the
+  current `MAJOR.MINOR` in a page, so a page that still described 0.8.x passed a 0.9 release because
+  it mentioned "removed in 0.9.0" (and `0.1` matches inside `20.19`). Each surface must now make a
+  specific, word-bounded current-line claim — the `What's in X.Y.x` heading, the
+  `current published release line (X.Y.x)` sentence. (#301)
+- **Documentation drift**: the API reference now documents continuous-aggregate diffing,
+  `DiffOptions.continuousAggregateRecreate`, `Plan.advisories` (and that `isEmptyPlan` ignores
+  them), `compileDesiredState`'s options, the `push`/`pull`/`mix` verbs and exit codes, and the
+  lint, push/pull and recompression exports; the README engine example imports from this package;
+  guides no longer send already auto-diffed changes to hand-written SQL; the "never destructive"
+  claims now name the opt-in continuous-aggregate recreate; and the 0.7.0 entry below no longer
+  describes the recompression planner as "decompress → alter → recompress" (the `ALTER` is applied
+  first and separately). (#301, #267)
 - **A collision-suffixed auto index (`readings_time_idx1`) is protected, and the user's index that
   took the plain name is not.** When a user's index already held `<table>_<time>_idx` at conversion
   time, Postgres named TimescaleDB's index `..._idx1`; the composer protected the reconstructed name
   instead, so TypeORM's `DROP` of the real time index survived. For hypertables that already exist,
   the name is now read from the catalog. (#286)
+- **Policy alter/remove keeps a tuned `schedule_interval`.** These ops remove and re-add the job,
+  which reset a cadence set with `alter_job` to TimescaleDB's default; the diff now carries the
+  current schedule through. When a declared schedule replaces it, `up` installs the new one and a
+  reversible `down` restores the original (new `fromScheduleInterval` on the alter inputs); a
+  retention lengthening keeps its non-destructive notice-only `down`. A schedule-only retention
+  change — the threshold identical, not merely equal under PostgreSQL `=` (`1 month` ≠ `30 days`,
+  whose current text is now kept) — is `online-safe` and rolled back exactly. It is applied in place
+  with `alter_job`, so the job keeps its id and a paused job stays paused. Declared schedules are
+  compared structurally too: `1 month` → `30 days` or `24:00:00` → `1 day` used to produce an empty
+  plan. (#300)
+- **A threshold alter refuses to replace a paused policy job.** Changing a retention or compression
+  threshold removes and re-adds the job, and the new job is enabled — a retention job paused with
+  `alter_job(…, scheduled => false)` came back and dropped the chunks the pause was holding. The
+  generated SQL now raises an exception first when the job is paused. (#300)
+- **One threshold rule per meaning.** `addRetentionPolicySQL` accepted a zero `dropAfter` (drop
+  every chunk on each run) that `alterRetentionPolicySQL` refused, and the alter/remove builders
+  refused a zero they had to read back — so such a policy could be installed but never changed or
+  removed. Installed retention must now be positive (compression may be zero); a value read back
+  from the database only has to be non-negative. **Breaking for a zero `dropAfter`.** (#300)
+- **`typeorm-timescaledb` depends on core as `^<version>`, not an exact pin** (`workspace:^`), so a
+  core patch release dedupes instead of installing a second copy. (#300)
+
+### Security
+
+- **The SQL lexer no longer assumes `standard_conforming_strings = on`.** With the setting `off`, a
+  backslash escapes a quote in a plain literal, so `'a\'';DROP TABLE x;--'` is a literal followed by
+  a real `;` — demonstrated on a live server — while the scan saw two harmless literals and passed
+  it. `findUnquotedToken` (behind `assertSafeFragment` and the continuous-aggregate body check) now
+  scans under both settings and refuses text that exposes a dangerous token, or ends unterminated,
+  under either reading. The cost: some valid text with a backslash before a quote inside a plain
+  literal is now refused — only where the two readings disagree about it, since its meaning depends
+  on a setting the library cannot see. (#300)
+- **The SQL lexer recognises non-ASCII dollar-quote tags.** PostgreSQL accepts `$é$…$é$` (its
+  tag start is `[A-Za-z\200-\377_]`); the ASCII-only pattern missed the tag, opened a `'` literal
+  inside it and hid a real separator. (#300)
+- **The SQL lexer follows a string continued across a newline.** PostgreSQL joins `'a'<newline>'b'`
+  and the continuation keeps the escape mode of the string it continues, so with
+  `standard_conforming_strings = on`, `E'x'<newline>'a\'' || 'b\'; SELECT …` ran the second
+  statement (verified on PG16) while both lexer passes scanned it clean. (#300)
+- **The SQL lexer refuses text with a lone UTF-16 surrogate.** Encoding the SQL as UTF-8 replaces
+  one with U+FFFD after the scan, so `$\uFFFD$ … $\uD800$` were two different dollar-quote tags to
+  the scan and the same tag on the wire — `$\uFFFD$x$\uD800$::text); SELECT 42; --$\uFFFD$` scanned
+  clean and ran a second statement. `findUnquotedToken` now returns `{ kind: 'malformed', index }`
+  (a new `LexResult` member) and `assertSafeFragment` throws `UNSAFE_FRAGMENT`; well-formed
+  supplementary-plane characters are unaffected. (#300)
+- **Eleven toolkit helpers now validate the fragment they wrap.** `candlestickAccessorExpr`,
+  `statsAccessor1DExpr`, `statsAccessor2DExpr`, `approxPercentileExpr`, `approxPercentileRankExpr`,
+  `percentileSketchAccessorExpr`, `tdigestAccessorExpr`, `counterAccessorExpr`,
+  `timeWeightAccessorExpr`, `timeWeightIntegralExpr` and `heartbeatAccessorExpr` interpolated
+  `aggExpr` verbatim while their siblings ran `assertSafeFragment`. A source-level test now fails if
+  any helper taking an `aggExpr` skips the check. (#300)
+- **Release workflows split into an unprivileged build job and a publish-only job.**
+  `id-token: write` was granted to the whole workflow, so install, build and test steps — which run
+  third-party devDependency code — could mint the OIDC token npm accepts for publishing. Only the
+  `publish` job holds it now, and it checks out and installs nothing. Before publishing anything it
+  checks every downloaded tarball against the tag: it reads the raw tar headers and accepts only
+  regular files and directories named `package/` plus single-`/`-separated segments (none empty,
+  `.` or `..`), each unique, and reads the manifest with npm's own `pacote` (npm strips the top
+  directory, so an `other/package.json` would otherwise replace the checked one). It publishes only
+  the paths it verified, because the build job's tag check reads the repository before install and
+  build run, and a compromised build dependency could otherwise rewrite the packed version. The
+  build job also runs the CI gates (format, version claims, lint, typecheck, unit, package smoke)
+  instead of assuming the tagged commit passed CI. (#300)
+- **Supply-chain gates that could not fail now can.** Dependency review blocks a PR that adds a
+  dependency with a high-severity advisory (it was `warn-only`); the malware guard runs before
+  `pnpm install` and `eslint` in CI's `lint-unit` job and in the root `lint` script, as its header
+  always claimed. (#300)
 
 ## [0.8.0] - 2026-11-18
 
 ### Added
 
 - **A changed continuous-aggregate definition can now be CONVERGED, behind an explicit opt-in**
-  (`--cagg-recreate`, `DiffOptions.continuousAggregateRecreate`). Structural diffing (0.7.x) could
-  only _report_ the drift; TimescaleDB cannot `ALTER` a continuous aggregate's `SELECT`, so
+  (`--cagg-recreate`, `DiffOptions.continuousAggregateRecreate`). Structural diffing (below, also
+  new in 0.8.0 — 0.7.x did not structurally compare an aggregate's `SELECT`) on its own only
+  _reports_ the drift; TimescaleDB cannot `ALTER` a continuous aggregate's `SELECT`, so
   converging means DROP + CREATE and discards the materialized rows — which may be the only
   surviving copy of data whose source chunks retention has already dropped.
 
@@ -338,8 +375,10 @@ One behaviour change is **breaking for CI scripts**; see below.
   destructive run for everyone who later types the command.
 - **Continuous aggregates in the diff** — CAGGs are compiled into the desired state and diffed
   additively, wired into `check` and `push`, with an explicit advisory for what was _not_ compared.
-- **Decompress → alter → recompress planner** — a columnstore change against compressed chunks is
-  planned as an explicit three-phase operation instead of silently applying to future chunks only.
+- **Recompression planner** — after a columnstore change (which applies to future chunks only),
+  `planRecompression` lists the chunks still compressed under the old layout and
+  `applyRecompression` rewrites them (decompress, then compress under the current settings) as an
+  explicit, confirmed operation.
 - **Static plan linter** — `lintPlan(plan)` flags destructive and lock-taking steps (`TSDB001`…)
   before anything runs, with `formatLintFindings` for CLI output.
 - **`assertSafeFragment`** — validates the ~25 pass-through expression builders that previously
