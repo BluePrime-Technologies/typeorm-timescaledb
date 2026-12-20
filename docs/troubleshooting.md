@@ -222,8 +222,10 @@ TypeORM table.
 
 **Fix**
 
-Create the base table first through TypeORM's own migration workflow or your
-existing schema setup. Then run the generated TimescaleDB migration.
+Either regenerate with `generate --with-typeorm`, which composes TypeORM's own
+schema diff (the `CREATE TABLE`) with the TimescaleDB layer into one migration,
+or create the base table first through TypeORM's own migration workflow or your
+existing schema setup and then run the generated TimescaleDB migration.
 
 In production, prefer explicit TypeORM migrations over `synchronize: true`.
 
@@ -392,18 +394,27 @@ remove existing TimescaleDB configuration.
 
 **Likely cause**
 
-The migration model is additive and desired-state oriented for the supported
-TimescaleDB layer. It is not yet a full live configuration reconcile engine.
+Plain `generate` emits desired-state DDL without introspecting or diffing the
+live schema: its creates are guarded and skipped when the object exists, and it
+never computes a change to an existing threshold, interval or policy.
 
 **Fix**
 
-Use hand-written migrations for changes such as:
+Use the migration engine for changes to existing configuration: `check` shows
+them, `push` converges them (preview by default, `--apply` to run), and
+`planToMigration` turns the same plan into a committable migration. It handles a
+changed chunk interval, a changed declared (non-empty) columnstore
+segment-by/order-by (existing compressed chunks then need `planRecompression`;
+clearing a setting is not reconciled), changed retention/compression thresholds
+(shortening retention needs `--allow-refused`), and — with `--allow-drops` on
+`push`, which `check` does not show — a retention or compression policy removed
+from metadata. A changed refresh policy on a kept continuous aggregate is
+reported but must be reconciled by hand.
 
-- changing an existing chunk interval;
-- changing existing columnstore segment/order settings;
-- changing an existing retention interval;
-- removing a policy from metadata;
+Use hand-written migrations for:
+
 - reworking dimensions or space partitioning;
+- converting a table that already has rows;
 - changing TimescaleDB objects created outside the package.
 
 **Read next**

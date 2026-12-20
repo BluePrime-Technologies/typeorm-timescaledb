@@ -162,21 +162,38 @@ It is not a full database diff engine. Do not rely on it to detect every possibl
 manual database change, every policy variation, every changed chunk interval, or
 every unsupported TimescaleDB object.
 
-## How to handle config changes not yet auto-diffed
+## How to handle config changes
 
-The generated migration model is additive and desired-state oriented for the
-supported TimescaleDB layer. It is good at adding supported configuration from
-entity metadata. It is not yet a full reconcile engine for every change to live
-TimescaleDB configuration.
+`generate` (without `--with-typeorm` or `withTypeorm: true` in the config file) emits desired-state DDL from entity
+metadata; it does not introspect or diff the live schema (the CLI still
+connects, to initialize your DataSource): the hypertable conversion, policies and
+continuous aggregates are guarded (`if_not_exists` / `IF NOT EXISTS`) and are
+skipped when they already exist, but a declared columnstore's
+`ALTER TABLE … SET (timescaledb.…)` is re-asserted every time. It does not
+compute or emit a change to an existing threshold, interval or policy. Changes
+to EXISTING configuration go through the migration engine — `check` to see them, `push` (or `planToMigration` for a committable
+migration) to converge them — and every step carries a safety class:
 
-Treat these changes as manual-review situations:
+- a changed chunk interval → `setChunkInterval` (future chunks only; an
+  undeclared interval is never compared, so a DBA-tuned one is left alone);
+- a changed, declared (non-empty) columnstore segment-by/order-by → applied to
+  future compression; chunks already compressed need `planRecompression` /
+  `applyRecompression`. Clearing or omitting one leaves the existing setting
+  unmanaged — it is never reset;
+- a changed retention or compression threshold → an alter step (shortening a
+  retention window is `refuse-by-default` and needs `--allow-refused`);
+- a retention or compression policy removed from metadata → emitted only with
+  `--allow-drops` / `allowDrops` (reversible: `down` re-adds it). `check` never
+  shows these; preview them with `push --allow-drops` (without `--apply`). A
+  changed refresh policy on a kept continuous aggregate is reported, not
+  converged — reconcile it by hand.
 
-- changing an existing chunk interval;
-- changing existing columnstore segment/order settings;
-- changing an existing retention policy interval;
-- removing a policy from metadata;
-- reworking dimensions or space partitioning;
+These still need a hand-written, reviewed migration:
+
+- reworking dimensions or space partitioning (a divergence is reported as an
+  error, not silently ignored);
 - converting a table that already has rows;
+- dropping a hypertable or disabling a columnstore (never generated);
 - changing TimescaleDB objects that were created outside this package.
 
 A safe production process is:

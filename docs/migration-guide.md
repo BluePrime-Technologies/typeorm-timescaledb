@@ -136,7 +136,9 @@ explicitly handles TimescaleDB conversion and data movement for your table.
 
 ## Migration engine (0.6.0): diffing a live database
 
-Where `generate` only ever emits new, additive DDL, the migration engine reads
+Where plain `generate` (no `--with-typeorm`, and no `withTypeorm: true` in the
+config file) emits desired-state DDL without reading the live schema — guarded
+creates plus a re-asserted columnstore `ALTER TABLE … SET` — the migration engine reads
 what the database actually has and converges it toward your entities — reporting
 what changed, not just what's missing.
 
@@ -216,12 +218,17 @@ Not compared:
 ```
 
 Export an empty array to state affirmatively that your project has none; that
-produces no warning.
+suppresses the umbrella warning above. Any aggregate that does exist in the
+database is still named individually (`exists in the database but is not
+declared`) — informational, never dropped. (Calling `diffSchemaState` directly
+has no umbrella advisory at all: only `check`/`push`/`pushSchema` know whether
+the list was omitted.)
 
 **What is compared, and what is not.** An aggregate you declare that the database
 lacks is created (with its refresh policy), and a declared refresh policy missing
 from an existing aggregate is attached. An aggregate that **already exists** is
-never dropped and never recreated, but its definition **is** compared — structurally,
+never dropped or recreated by default — only with `--cagg-recreate apply` plus
+`--allow-refused` (see below) — but its definition **is** compared — structurally,
 not textually. The catalog reports a parse-tree deparse (`INTERVAL '1 hour'` reads
 back as `'01:00:00'::interval`, identifiers lose their quoting, `GROUP BY 1, 2` is
 expanded into full expressions), so a text comparison would report drift on an
@@ -272,7 +279,8 @@ errors. Re-grant afterwards.
 records each child as dependent on the parent's materialized view, so a
 non-`CASCADE` drop fails and `CASCADE` would destroy the children. Those are
 reported as drift naming the dependents, and the hierarchy must be rebuilt by
-hand, child-first.
+hand: drop the dependent aggregates before the one they read from, then create
+the source aggregate before its dependents.
 
 **A `plan`-mode plan cannot be compiled.** Passing one to `compilePlan` or
 `planToMigration` throws rather than emitting the `DROP`. Without that, a
@@ -354,8 +362,12 @@ yet describe everything the database contains, and converging toward code like t
 gets dropped. In that case `mix` applies what you asked for, says so plainly, and still exits `2`.
 
 > **There is no `sync` verb.** `push --apply` _is_ the synchronize mode: it converges the database
-> to your code, refuses `refuse-by-default` steps unless you pass `--allow-refused`, and never drops
-> without `--allow-drops`. A second verb doing the same job would be surface without behaviour.
+> to your code, refuses `refuse-by-default` steps unless you pass `--allow-refused`, never removes a
+> retention or compression policy your code no longer declares without `--allow-drops` (changing a
+> declared policy's threshold still _replaces_ it — remove, then re-add — with no flag), and never recreates a continuous
+> aggregate without `--cagg-recreate apply` as well as `--allow-refused`. A recreate drops the
+> aggregate's refresh job with it and re-attaches only a DECLARED refresh policy — an undeclared one
+> is gone afterwards. A second verb doing the same job would be surface without behaviour.
 
 ### Applying a columnstore change to chunks that are already compressed
 
@@ -391,15 +403,17 @@ to you. Hence the explicit `confirm`.
 interrupted run is _re-run_, not restarted. A chunk that fails is recorded and the run continues —
 one unrewritable chunk should not leave the rest in the old layout.
 
-**Check `plan.precision`.** `exact` means per-chunk settings were read and only genuinely stale
-chunks are listed. `unknown` means the internal catalog could not be interpreted on your version, so
+**Check `plan.precision`.** `exact` means the list is exact: per-chunk settings were read and only
+genuinely stale chunks are listed (or the table has no compressed chunks at all). `unknown` means the internal catalog could not be interpreted on your version, so
 **every** compressed chunk is listed as a candidate — over-doing the work rather than reporting a
 clean database it could not actually verify.
 
 ### The programmatic API: read → diff → apply
 
 The same engine is three calls, each telling you how risky the next one is
-before you run it:
+before you run it. This simplified form applies straight away and passes no
+`renames` (pass `{ renames: collectRenames(dataSource) }` to `diffSchemaState`
+to match `pushSchema`, which also previews by default):
 
 ```ts
 import { introspect, compileDesiredState, applyDirect } from 'typeorm-timescaledb';
@@ -457,26 +471,38 @@ its prior threshold) and is never emitted by default.
 
 ### Manual migrations: what still needs a hand-written migration
 
-The engine deliberately never touches two areas, regardless of `allowDrops`:
+Two areas still need manual work in specific cases, regardless of `allowDrops`:
 
-- **Continuous aggregates** — a CAGG that is missing, or whose refresh policy
-  drifted, is handled; a drifted DEFINITION is DETECTED structurally and is
+- **Continuous aggregates** — a missing CAGG, and a declared refresh policy
+  missing from an existing one, are handled; a CHANGED refresh policy is
+  reported, not converged; a drifted DEFINITION is DETECTED structurally and is
   converged only behind the explicit `--cagg-recreate` opt-in described above,
-  never as part of an ordinary `push`. Without that opt-in, use
-  `generateTimescaleMigration(..., { continuousAggregates: [...] })` or a
-  hand-written migration.
+  never as part of an ordinary `push`. Without that opt-in, write the DROP +
+  CREATE as a hand-written migration (`generateTimescaleMigration` will not do
+  it: its `CREATE MATERIALIZED VIEW IF NOT EXISTS` skips a view that already
+  exists, whatever its definition). An aggregate that other (hierarchical)
+  aggregates read from cannot be recreated automatically at all — rebuild the
+  hierarchy by hand: drop the dependents first, recreate the source, then the
+  dependents.
+  A changed refresh policy on a kept aggregate is reported, not converged, so
+  reconcile it by hand too.
 - **Space (hash) dimensions** — adding, removing, or re-partitioning an
   existing space dimension is not reconcilable in place; a divergence is
   reported as an error naming the required manual migration.
 
-And two operations are never auto-generated at all, by design:
+One operation is never auto-generated at all, by design:
 
 - **Destructive drops** — dropping a hypertable or disabling a columnstore is
   always a hand-written migration.
-- **Shortening a retention threshold** — the apply itself deletes nothing, but
-  the next scheduler tick drops chunks that were previously retained and
-  `down()` cannot restore them, so this is classified `refuse-by-default` and
-  needs an explicit opt-in even through the programmatic API.
+
+And one is generated but refused unless you opt in:
+
+- **Shortening a retention threshold** — the diff emits it as an
+  `alterRetentionPolicy` step (which `check` previews and `planToMigration`
+  compiles into SQL), but it is classified `refuse-by-default`:
+  the apply itself deletes nothing, yet the next scheduler tick drops chunks that
+  were previously retained and `down()` cannot restore them. `applyDirect` and
+  `push` refuse it unless `allowRefuseByDefault` / `--allow-refused` is passed.
 
 For any of the above, write an explicit TypeORM migration (optionally using
 `TimescaleSchemaBuilder` for the DDL you already have covered) and review the

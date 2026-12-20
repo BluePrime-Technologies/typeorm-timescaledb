@@ -5,7 +5,9 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Both packages (`typeorm-timescaledb` and `@blueprime/timescaledb-core`) are versioned
-and released in lockstep.
+and released in lockstep. `@blueprime/cross-store` is versioned **independently** and keeps its own
+[CHANGELOG](packages/cross-store/CHANGELOG.md); cross-store changes recorded below before it split
+out are kept as history.
 
 ## [Unreleased]
 
@@ -36,8 +38,35 @@ and released in lockstep.
   migration that created a table drops it. Also `"withTypeorm": true` in
   `timescaledb.config.json`. `pull`'s base-DDL caveat now points here.
 
+### Changed
+
+- **Node 20 support is now removed in 0.10.0, not 0.9.0.** 0.8.0 announced removal "in 0.9.0", but
+  0.9.0 still declares `^20.19.0 || >=22.12.0` and installs and runs on Node 20 — the CLI notice and
+  the docs would have told Node 20 users that the release they were running had dropped them. Node
+  20 stays deprecated (EOL 2026-04-30) and the CLI still warns; the notice, the docs and the
+  `NODE_SUPPORT_REMOVED_IN` constant now name 0.10.0, and a test fails if that constant ever names a
+  release that is not newer than the package. (#301)
+
 ### Fixed
 
+- **`-n --config <file>` no longer silently ignores the config file.** The CLI's config pre-scan
+  consumed an option-like token as the previous flag's value, so in `generate -n --config cfg.json`
+  `-n` swallowed `--config` and the file was never loaded. It now follows the same arity rule as the
+  argument parser, and a malformed `--config` is reported by the parser, naming the flag that is
+  actually missing its value. (#266)
+- **The version-claims release gate could pass vacuously.** It accepted any occurrence of the
+  current `MAJOR.MINOR` in a page, so a page that still described 0.8.x passed a 0.9 release because
+  it mentioned "removed in 0.9.0" (and `0.1` matches inside `20.19`). Each surface must now make a
+  specific, word-bounded current-line claim — the `What's in X.Y.x` heading, the
+  `current published release line (X.Y.x)` sentence. (#301)
+- **Documentation drift**: the API reference now documents continuous-aggregate diffing,
+  `DiffOptions.continuousAggregateRecreate`, `Plan.advisories` (and that `isEmptyPlan` ignores
+  them), `compileDesiredState`'s options, the `push`/`pull`/`mix` verbs and exit codes, and the
+  lint, push/pull and recompression exports; the README engine example imports from this package;
+  guides no longer send already auto-diffed changes to hand-written SQL; the "never destructive"
+  claims now name the opt-in continuous-aggregate recreate; and the 0.7.0 entry below no longer
+  describes the recompression planner as "decompress → alter → recompress" (the `ALTER` is applied
+  first and separately). (#301, #267)
 - **A collision-suffixed auto index (`readings_time_idx1`) is protected, and the user's index that
   took the plain name is not.** When a user's index already held `<table>_<time>_idx` at conversion
   time, Postgres named TimescaleDB's index `..._idx1`; the composer protected the reconstructed name
@@ -49,8 +78,9 @@ and released in lockstep.
 ### Added
 
 - **A changed continuous-aggregate definition can now be CONVERGED, behind an explicit opt-in**
-  (`--cagg-recreate`, `DiffOptions.continuousAggregateRecreate`). Structural diffing (0.7.x) could
-  only _report_ the drift; TimescaleDB cannot `ALTER` a continuous aggregate's `SELECT`, so
+  (`--cagg-recreate`, `DiffOptions.continuousAggregateRecreate`). Structural diffing (below, also
+  new in 0.8.0 — 0.7.x did not structurally compare an aggregate's `SELECT`) on its own only
+  _reports_ the drift; TimescaleDB cannot `ALTER` a continuous aggregate's `SELECT`, so
   converging means DROP + CREATE and discards the materialized rows — which may be the only
   surviving copy of data whose source chunks retention has already dropped.
 
@@ -223,8 +253,10 @@ One behaviour change is **breaking for CI scripts**; see below.
   destructive run for everyone who later types the command.
 - **Continuous aggregates in the diff** — CAGGs are compiled into the desired state and diffed
   additively, wired into `check` and `push`, with an explicit advisory for what was _not_ compared.
-- **Decompress → alter → recompress planner** — a columnstore change against compressed chunks is
-  planned as an explicit three-phase operation instead of silently applying to future chunks only.
+- **Recompression planner** — after a columnstore change (which applies to future chunks only),
+  `planRecompression` lists the chunks still compressed under the old layout and
+  `applyRecompression` rewrites them (decompress, then compress under the current settings) as an
+  explicit, confirmed operation.
 - **Static plan linter** — `lintPlan(plan)` flags destructive and lock-taking steps (`TSDB001`…)
   before anything runs, with `formatLintFindings` for CLI output.
 - **`assertSafeFragment`** — validates the ~25 pass-through expression builders that previously
