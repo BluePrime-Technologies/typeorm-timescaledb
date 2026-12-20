@@ -152,8 +152,9 @@ const claim = (source, required = false) => ({
 });
 
 /**
- * The Markdown a READER sees: HTML (comments included), fenced and indented code blocks, and inline
- * code spans removed. A claim hidden in `<!-- ## What's in 0.9.x -->` or shown inside a code example
+ * The Markdown a READER sees: HTML comments, fenced and indented code blocks, inline code spans and
+ * the contents of `<pre>`/`<code>`/`<script>`/`<style>`/`<textarea>` removed, and HTML tags stripped
+ * to the text they display (`<p>current release line (0.8.x)</p>` is a claim a reader sees). A claim hidden in `<!-- ## What's in 0.9.x -->` or shown inside a code example
  * is not a claim the page makes, and it must not satisfy (or fail) the gate.
  *
  * Block and inline structure come from a real CommonMark parser (`marked`). A hand-rolled scanner
@@ -174,8 +175,10 @@ function renderBlocks(tokens) {
   const out = [];
   for (const t of tokens) {
     switch (t.type) {
-      case 'code':
       case 'html':
+        out.push(...htmlVisible(t.raw).split('\n'));
+        break;
+      case 'code':
       case 'space':
       case 'hr':
       case 'def':
@@ -207,13 +210,55 @@ function renderBlocks(tokens) {
 
 const prefixed = (prefix, lines) => lines.map((l) => prefix + l);
 
-/** Inline tokens back to their source text, minus code spans and inline HTML. */
+/**
+ * Inline tokens back to their source text, minus code spans and comments; inline HTML tags are
+ * stripped, and everything between an opening and closing code-like element is hidden.
+ */
 function renderInline(tokens) {
-  return tokens.map(inlineVisible).join('');
+  let out = '';
+  let hiddenUntil; // closing tag name while inside an inline <code>/<pre>/…
+  for (const t of tokens) {
+    if (t.type === 'html') {
+      const tag = /^<(\/?)([A-Za-z][\w-]*)/.exec(t.raw);
+      if (hiddenUntil !== undefined) {
+        if (tag !== null && tag[1] === '/' && tag[2].toLowerCase() === hiddenUntil) {
+          hiddenUntil = undefined;
+        }
+        continue;
+      }
+      if (tag !== null && tag[1] === '' && HIDDEN_ELEMENTS.has(tag[2].toLowerCase())) {
+        // `<code>x</code>` in ONE token hides x; a lone opener hides tokens until its closer.
+        const visible = htmlVisible(t.raw);
+        if (!new RegExp(`</${tag[2]}\\s*>`, 'i').test(t.raw)) hiddenUntil = tag[2].toLowerCase();
+        out += visible;
+        continue;
+      }
+      out += htmlVisible(t.raw);
+      continue;
+    }
+    if (hiddenUntil !== undefined) continue;
+    out += inlineVisible(t);
+  }
+  return out;
+}
+
+/** Elements whose contents are code or not displayed as prose. */
+const HIDDEN_ELEMENTS = new Set(['pre', 'code', 'script', 'style', 'textarea']);
+
+/**
+ * The text an HTML fragment displays: comments and hidden elements' contents removed (an unclosed one
+ * runs to the end of the fragment), remaining tags stripped. Entities are left as written.
+ */
+export function htmlVisible(html) {
+  return html
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+    .replace(/<(pre|code|script|style|textarea)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
+    .replace(/<\/?[A-Za-z][^>]*>/g, '');
 }
 
 function inlineVisible(t) {
-  if (t.type === 'codespan' || t.type === 'html') return '';
+  if (t.type === 'codespan') return '';
+  if (t.type === 'html') return htmlVisible(t.raw);
   if (!Array.isArray(t.tokens) || t.tokens.length === 0) return t.raw;
   // A container (strong, em, link, del): keep its own delimiters from `raw`, replace each child's
   // span of `raw` by that child's visible text.

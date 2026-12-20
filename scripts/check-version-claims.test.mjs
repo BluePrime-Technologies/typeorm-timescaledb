@@ -326,6 +326,36 @@ describe('checkVersionClaims', () => {
     ).toBe(true);
   });
 
+  it('visible text inside HTML counts; comments and code-like elements do not', () => {
+    const overview = (body) => run('0.9.0', pages('0.9.0', { 'docs/overview.md': body }));
+    const stale = 'docs/overview.md: presents another line as current';
+    const ok = 'current release line (0.9.x)\n';
+    // Second confirmation round: an HTML block's displayed text is a claim a reader sees.
+    expect(has(overview(`<p>current release line (0.8.x)</p>\n\n${ok}`), stale)).toBe(true);
+    expect(has(overview(`Text <span>current release line (0.8.x)</span>\n\n${ok}`), stale)).toBe(
+      true,
+    );
+    // Hidden: comments (block and inline), <pre>/<code>/<script>/<style> contents.
+    for (const hidden of [
+      '<!-- current release line (0.8.x) -->',
+      'a <!-- current release line (0.8.x) --> b',
+      '<pre>\ncurrent release line (0.8.x)\n</pre>',
+      'Text <code>current release line (0.8.x)</code> end',
+      '<div>\n<!--\ncurrent release line (0.8.x)\n-->\nok\n</div>',
+      '<script>var s = "current release line (0.8.x)";</script>',
+      '<style>/* current release line (0.8.x) */</style>',
+    ]) {
+      expect(overview(`${hidden}\n\n${ok}`), hidden).toEqual([]);
+    }
+    // A claim shown only inside hidden HTML does not satisfy the gate either.
+    expect(
+      has(
+        overview('<pre>current release line (0.9.x)</pre>\n'),
+        'docs/overview.md: makes no current-line claim for 0.9.x',
+      ),
+    ).toBe(true);
+  });
+
   it('keeps Markdown syntax the claim patterns match: strong markers and linked headings', () => {
     const readme = (body) => run('0.9.0', pages('0.9.0', { 'README.md': body }));
     expect(readme("## What's in 0.9.x\n\n**Works today (0.9.x)** — x\n")).toEqual([]);
