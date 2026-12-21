@@ -1,10 +1,11 @@
 import 'reflect-metadata';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from './support/timescale.js';
 import { DataSource } from 'typeorm';
 import { introspect, pullSchema } from '../src/index.js';
 
-const IMAGE = process.env.TIMESCALE_IMAGE ?? process.env.TIMESCALE_TOOLKIT_IMAGE;
+const IMAGE = resolveImage('any');
 
 /**
  * M4.4b `pull` — the real round-trip.
@@ -53,11 +54,7 @@ describe.skipIf(!IMAGE)('M4.4b pull — live round-trip', () => {
   };
 
   beforeAll(async () => {
-    container = await new GenericContainer(IMAGE as string)
-      .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-      .withExposedPorts(5432)
-      .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-      .start();
+    container = await startTimescale(IMAGE as string);
 
     // Two independent databases in one container: the schema we pull FROM and the empty one we
     // reproduce INTO. Using two databases (not two schemas) keeps `public`-qualified names

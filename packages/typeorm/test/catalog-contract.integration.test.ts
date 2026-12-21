@@ -2,10 +2,11 @@ import 'reflect-metadata';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from './support/timescale.js';
 import { DataSource } from 'typeorm';
 
-const IMAGE = process.env.TIMESCALE_IMAGE ?? process.env.TIMESCALE_TOOLKIT_IMAGE;
+const IMAGE = resolveImage('any');
 
 /**
  * The catalog contract: every column this library reads must exist on the running TimescaleDB.
@@ -150,11 +151,7 @@ describe.skipIf(!IMAGE)('catalog contract — the columns we read exist on this 
   let version: string;
 
   beforeAll(async () => {
-    container = await new GenericContainer(IMAGE as string)
-      .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-      .withExposedPorts(5432)
-      .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-      .start();
+    container = await startTimescale(IMAGE as string);
 
     ds = new DataSource({
       type: 'postgres',

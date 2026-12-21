@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from './support/timescale.js';
 import { Repository, SelectQueryBuilder } from 'typeorm';
 import {
   Column,
@@ -29,7 +30,7 @@ type EntityClass = new (...args: never[]) => object;
  * helpers — each executed against a REAL TimescaleDB and asserted on exact values.
  */
 
-const IMAGE = process.env.TIMESCALE_IMAGE;
+const IMAGE = resolveImage('stock');
 
 // Reading(time, sensorId, value) hypertable.
 class Reading {}
@@ -66,11 +67,7 @@ describe.skipIf(!IMAGE)('M2.0 hyperfunctions against real TimescaleDB', () => {
   let ds: DataSource;
 
   beforeAll(async () => {
-    container = await new GenericContainer(IMAGE as string)
-      .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-      .withExposedPorts(5432)
-      .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-      .start();
+    container = await startTimescale(IMAGE as string);
     const host = container.getHost();
     const port = container.getMappedPort(5432);
 

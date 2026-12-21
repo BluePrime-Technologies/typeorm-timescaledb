@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from './support/timescale.js';
 import {
   Column,
   DataSource,
@@ -28,7 +29,7 @@ type EntityClass = new (...args: never[]) => object;
  * M2.5a — continuous aggregates. CAGGs are core TimescaleDB (no toolkit needed), so
  * this runs on any TimescaleDB image (stock or toolkit).
  */
-const IMAGE = process.env.TIMESCALE_IMAGE ?? process.env.TIMESCALE_TOOLKIT_IMAGE;
+const IMAGE = resolveImage('any');
 
 // Reading(ts, sensor, value) hypertable — two hourly buckets for sensor s1:
 // 00:00 → avg 15 (n=2), 01:00 → avg 40 (n=2).
@@ -101,11 +102,7 @@ BucketColumn()(DriftCheckCagg.prototype, 'bucket');
 AggregateColumn({ fn: 'count' })(DriftCheckCagg.prototype, 'n');
 
 async function boot(image: string): Promise<{ container: StartedTestContainer; ds: DataSource }> {
-  const container = await new GenericContainer(image)
-    .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-    .withExposedPorts(5432)
-    .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-    .start();
+  const container = await startTimescale(image);
   const host = container.getHost();
   const port = container.getMappedPort(5432);
   const admin = new DataSource({

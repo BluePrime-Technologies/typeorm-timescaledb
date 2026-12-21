@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from './support/timescale.js';
 import {
   Column,
   DataSource,
@@ -21,7 +22,7 @@ import {
 type EntityClass = new (...args: never[]) => object;
 
 // M2.6 — informational views + jobs. Core TimescaleDB (no toolkit), so any image works.
-const IMAGE = process.env.TIMESCALE_IMAGE ?? process.env.TIMESCALE_TOOLKIT_IMAGE;
+const IMAGE = resolveImage('any');
 
 // A hypertable with columnstore + retention policies (→ background jobs) and data (→ chunks).
 class Metric {}
@@ -48,11 +49,7 @@ BucketColumn()(MetricDaily.prototype, 'bucket');
 AggregateColumn({ fn: 'avg', column: 'value' })(MetricDaily.prototype, 'avgValue');
 
 async function boot(image: string): Promise<{ container: StartedTestContainer; ds: DataSource }> {
-  const container = await new GenericContainer(image)
-    .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-    .withExposedPorts(5432)
-    .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-    .start();
+  const container = await startTimescale(image);
   const ds = new DataSource({
     type: 'postgres',
     host: container.getHost(),

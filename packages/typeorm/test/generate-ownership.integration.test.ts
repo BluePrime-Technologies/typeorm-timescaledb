@@ -3,7 +3,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { psql as runPsql, resolveImage, startTimescale } from './support/timescale.js';
 import { Column, DataSource, Entity, PrimaryColumn } from 'typeorm';
 import { generateMigrationFile, readExistingTimescaleLayer } from '../src/cli/index.js';
 import {
@@ -19,7 +20,7 @@ import {
   type GeneratedMigration,
 } from '../src/index.js';
 
-const IMAGE = process.env.TIMESCALE_IMAGE ?? process.env.TIMESCALE_TOOLKIT_IMAGE;
+const IMAGE = resolveImage('any');
 
 /**
  * #298 — a generated `down` must never destroy what its `up` did not create.
@@ -150,11 +151,7 @@ describe.skipIf(!IMAGE)('generated down never removes what up did not create (#2
     });
 
   beforeAll(async () => {
-    container = await new GenericContainer(IMAGE as string)
-      .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-      .withExposedPorts(5432)
-      .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-      .start();
+    container = await startTimescale(IMAGE as string);
     admin = await connect('test');
   }, 180_000);
 
@@ -348,20 +345,10 @@ describe.skipIf(!IMAGE)('generated down never removes what up did not create (#2
       // Run the up artifact exactly as an operator would: the whole file, through psql.
       const database = ds.options.database as string;
       const psql = async (path: string): Promise<void> => {
-        await container.copyContentToContainer([
-          { content: readFileSync(path, 'utf8'), target: '/tmp/m.sql' },
-        ]);
-        const r = await container.exec([
-          'psql',
-          '-v',
-          'ON_ERROR_STOP=1',
-          '-U',
-          'postgres',
-          '-d',
-          database,
-          '-f',
-          '/tmp/m.sql',
-        ]);
+        const r = await runPsql(container, database, readFileSync(path, 'utf8'), {
+          target: '/tmp/m.sql',
+          connection: 'socket',
+        });
         expect(r.exitCode, r.output).toBe(0);
       };
       await psql(result.paths[0]!);

@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from './support/timescale.js';
 import {
   Column,
   DataSource,
@@ -23,8 +24,8 @@ type EntityClass = new (...args: never[]) => object;
  *  - TIMESCALE_TOOLKIT_IMAGE (e.g. timescale/timescaledb-ha:pg17) → real OHLCV asserts.
  *  - TIMESCALE_IMAGE (stock, no toolkit) → asserts the clean TSDB_TOOLKIT_MISSING error.
  */
-const TOOLKIT_IMAGE = process.env.TIMESCALE_TOOLKIT_IMAGE;
-const STOCK_IMAGE = process.env.TIMESCALE_IMAGE;
+const TOOLKIT_IMAGE = resolveImage('toolkit');
+const STOCK_IMAGE = resolveImage('stock');
 
 // Trade(ts, price, vol) hypertable.
 class Trade {}
@@ -135,11 +136,7 @@ HypertablePrimaryKey()(Pulse.prototype, 'ts');
 const PULSES: string[] = ['2024-06-01T00:00:00Z', '2024-06-01T00:01:00Z', '2024-06-01T00:02:00Z'];
 
 async function boot(image: string): Promise<{ container: StartedTestContainer; ds: DataSource }> {
-  const container = await new GenericContainer(image)
-    .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-    .withExposedPorts(5432)
-    .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-    .start();
+  const container = await startTimescale(image);
   const host = container.getHost();
   const port = container.getMappedPort(5432);
   const admin = new DataSource({

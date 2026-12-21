@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { psql as runPsql, resolveImage, startTimescale } from './support/timescale.js';
 import {
   Check,
   Column,
@@ -37,7 +38,7 @@ import {
   type ComposedMigration,
 } from '../src/index.js';
 
-const IMAGE = process.env.TIMESCALE_IMAGE ?? process.env.TIMESCALE_TOOLKIT_IMAGE;
+const IMAGE = resolveImage('any');
 
 /**
  * M4.5 slice 4a (#288) — `generateComposedMigration` against a real TimescaleDB, through the public
@@ -236,11 +237,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
 
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), 'generate-composed-'));
-    container = await new GenericContainer(IMAGE as string)
-      .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-      .withExposedPorts(5432)
-      .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-      .start();
+    container = await startTimescale(IMAGE as string);
     admin = await connect('test');
     open.length = 0;
   }, 300_000);
@@ -297,24 +294,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
   };
 
   const psql = async (database: string, sql: string): Promise<void> => {
-    const target = `/tmp/${database}.sql`;
-    await container.copyContentToContainer([{ content: sql, target, mode: 0o644 }]);
-    const { exitCode, output } = await container.exec(
-      [
-        'psql',
-        '-h',
-        'localhost',
-        '-U',
-        'postgres',
-        '-d',
-        database,
-        '-v',
-        'ON_ERROR_STOP=1',
-        '-f',
-        target,
-      ],
-      { env: { PGPASSWORD: 'test' } },
-    );
+    const { exitCode, output } = await runPsql(container, database, sql);
     expect(exitCode, output).toBe(0);
   };
 

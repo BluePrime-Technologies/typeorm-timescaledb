@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from './support/timescale.js';
 import { DataSource } from 'typeorm';
 import {
   applyRecompression,
@@ -9,7 +10,7 @@ import {
   type RecompressionProgress,
 } from '../src/index.js';
 
-const IMAGE = process.env.TIMESCALE_IMAGE ?? process.env.TIMESCALE_TOOLKIT_IMAGE;
+const IMAGE = resolveImage('any');
 
 /**
  * The recompression planner, against real compressed chunks.
@@ -37,11 +38,7 @@ describe.skipIf(!IMAGE)('recompression planner — live chunks', () => {
   let pinnedVersion = false;
 
   beforeAll(async () => {
-    container = await new GenericContainer(IMAGE as string)
-      .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-      .withExposedPorts(5432)
-      .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-      .start();
+    container = await startTimescale(IMAGE as string);
 
     ds = new DataSource({
       type: 'postgres',

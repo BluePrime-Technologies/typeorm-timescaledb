@@ -3,7 +3,8 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from './support/timescale.js';
 import { classifyOperation, compileOperation } from '@blueprime/timescaledb-core';
 import { Column, DataSource, Entity, PrimaryColumn } from 'typeorm';
 import {
@@ -27,7 +28,7 @@ import {
   pushSchema,
 } from '../src/index.js';
 
-const IMAGE = process.env.TIMESCALE_IMAGE ?? process.env.TIMESCALE_TOOLKIT_IMAGE;
+const IMAGE = resolveImage('any');
 
 /**
  * The CAGG desired-state slice, against a real TimescaleDB.
@@ -83,11 +84,7 @@ describe.skipIf(!IMAGE)('CAGG desired state — live check/push', () => {
   let ds: DataSource;
 
   beforeAll(async () => {
-    container = await new GenericContainer(IMAGE as string)
-      .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-      .withExposedPorts(5432)
-      .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-      .start();
+    container = await startTimescale(IMAGE as string);
 
     ds = new DataSource({
       type: 'postgres',

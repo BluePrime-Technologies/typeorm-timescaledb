@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
+import { resolveImage, startTimescale } from '../../typeorm/test/support/timescale.js';
 import { ReferenceRegistry, resolveReferences, type SnapshotRow } from '../src/index.js';
 import { PrismaAdapter, type PrismaClientLike } from '../src/prisma.js';
 import { runAdapterConformance, type ConformanceContext } from './conformance.js';
@@ -10,7 +11,7 @@ import { runAdapterConformance, type ConformanceContext } from './conformance.js
  * text / mixed-case keys, and that `@prisma/client` is only touched here (dynamic import, so the
  * file loads even when the client isn't generated). Skips unless TIMESCALE_IMAGE is set.
  */
-const IMAGE = process.env.TIMESCALE_IMAGE;
+const IMAGE = resolveImage('stock');
 const d = IMAGE ? describe : describe.skip;
 
 /** The bit of a real PrismaClient this test drives (superset of the adapter's PrismaClientLike). */
@@ -36,11 +37,7 @@ d('cross-store resolve through a real Prisma adapter', () => {
   let adapter: PrismaAdapter;
 
   beforeAll(async () => {
-    container = await new GenericContainer(IMAGE as string)
-      .withEnvironment({ POSTGRES_PASSWORD: 'test', POSTGRES_DB: 'test' })
-      .withExposedPorts(5432)
-      .withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/, 2))
-      .start();
+    container = await startTimescale(IMAGE as string);
     const url = `postgresql://postgres:test@${container.getHost()}:${container.getMappedPort(5432)}/test`;
 
     // Dynamic import so a missing generated client doesn't break module load (the describe is
