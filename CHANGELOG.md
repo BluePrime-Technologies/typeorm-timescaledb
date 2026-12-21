@@ -91,6 +91,28 @@ out are kept as history.
 
 ### Fixed
 
+- **`generate --with-typeorm` reads SQL through one grammar** (#310). The composer's guards and its
+  filter now share one module for names, statement heads and index column lists. Before, each call
+  site had its own pattern, and some disagreed. Fixed along the way:
+  - **The filter kept `ALTER TABLE IF EXISTS` statements against TimescaleDB's internal tables.**
+    It read the word `IF` as the table name, so a rename or `DROP COLUMN` on a chunk was not
+    recognised as TimescaleDB's and was kept. `ALTER TABLE` now reads `IF EXISTS` and `ONLY` in any
+    combination, in the filter and in the composer's guards.
+  - **An index on the time column with a `NULLS FIRST|LAST` clause counts as the time index.**
+    That matches TimescaleDB, measured on 2.18 and 2.29: `create_hypertable()` adds no index of its
+    own. The composer's catalog checks already counted it; two of its SQL-text checks did not.
+  - **A name that quotes some parts and not others (`"s".t`) reads as schema `s`, table `t`.** It
+    used to read as a table named `s`.
+  - **An index element that is not a plain column is never taken as one.** This covers an
+    expression, an operator class or `COLLATE`.
+
+  TypeORM writes every name quoted and no index ordering, so the ordinary CREATE/ALTER/DROP
+  statements it generates read exactly as before. Statements whose text TypeORM passes through
+  from your entities can now read differently, notably an `@Exclusion` expression. A statement
+  containing a lone UTF-16 surrogate is refused, as core's SQL lexer already refuses it (#300). A
+  `--` comment now ends at a carriage return as well as a line feed. `@blueprime/timescaledb-core`
+  now exports `firstLoneSurrogate`, the check both use.
+
 - **A `.sql` migration no longer rolls itself back.** `generate`/`pull --output sql` wrote `-- Up` and
   `-- Down` into one file, and psql or any plain SQL runner executed both: running the file applied
   the migration and then immediately reverted it. Shipped in 0.8.0 (#298).

@@ -829,3 +829,29 @@ describe('filterTypeormDiff', () => {
     expect(filterTypeormDiff(diff, owned).filtered).toHaveLength(2);
   });
 });
+
+describe('classify — ALTER TABLE IF EXISTS [ONLY] reads the real table (#310)', () => {
+  // The recogniser lacked IF EXISTS, so `obj` was the word IF: an ALTER of an internal chunk
+  // resolved to a user table and was KEPT (Codex review). Each form must classify exactly like the
+  // plain statement it qualifies.
+  const verdict = (sql: string): string => classifyTypeormStatement(sql, owned).verdict;
+  it.each([
+    ['ALTER TABLE', '"_timescaledb_internal"."_hyper_1_1_chunk" RENAME TO "gone"'],
+    ['ALTER TABLE', '"_timescaledb_internal"."_hyper_1_1_chunk" DROP COLUMN "x"'],
+    ['ALTER TABLE', '"public"."readings" RENAME TO "renamed"'],
+    ['ALTER TABLE', '"public"."readings" ADD "note" text'],
+  ])('%s IF EXISTS [ONLY] %s', (verb, rest) => {
+    const plain = verdict(`${verb} ${rest}`);
+    expect(verdict(`${verb} IF EXISTS ${rest}`)).toBe(plain);
+    expect(verdict(`${verb} IF EXISTS ONLY ${rest}`)).toBe(plain);
+    expect(verdict(`${verb} ONLY ${rest}`)).toBe(plain);
+  });
+
+  it('an ALTER of an internal chunk under IF EXISTS ONLY is not kept', () => {
+    expect(
+      verdict(
+        'ALTER TABLE IF EXISTS ONLY "_timescaledb_internal"."_hyper_1_1_chunk" RENAME TO "gone"',
+      ),
+    ).not.toBe('keep');
+  });
+});
