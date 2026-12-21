@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { refused } from './support/refusal.js';
 import type { StartedTestContainer } from 'testcontainers';
 import { psql as runPsql, resolveImage, startTimescale } from './support/timescale.js';
 import {
@@ -487,7 +488,11 @@ describe.skipIf(!IMAGE)('M4.5 composed migration — live', () => {
     const ds = await connect(await freshDatabase(), [
       readingEntity({ valueIndex: 'readings_time_idx' }),
     ]);
-    await expect(composeInitial(ds)).rejects.toThrow(/has the name create_hypertable\(\) would/);
+    await expect(composeInitial(ds)).rejects.toMatchObject(
+      refused('unclassified-statement', {
+        reason: expect.stringMatching(/has the name create_hypertable\(\) would/),
+      }),
+    );
   }, 120_000);
 
   /**

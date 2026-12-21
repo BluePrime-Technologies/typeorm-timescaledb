@@ -6,6 +6,7 @@ import {
   diffSchemaState,
   isEmptyPlan,
   TimescaleError,
+  TimescaleErrorCode,
   type Operation,
   type Plan,
   type SchemaStateIR,
@@ -850,6 +851,107 @@ describe('diffSchemaState — integer-time hypertables (audit)', () => {
   });
 });
 
+describe('diffSchemaState — live-database conflicts are tagged (#312)', () => {
+  // A throw caused by the live database rather than the declarations alone carries a stable
+  // context.liveConflict, so a migration generator can report it as a refusal. A declaration that
+  // is invalid on its own carries none.
+  const caught = (fn: () => unknown): TimescaleError => {
+    try {
+      fn();
+    } catch (error) {
+      return error as TimescaleError;
+    }
+    throw new Error('expected a throw');
+  };
+  const onTime = (column: string): HypertableState => ({
+    table: 'public.metric',
+    dimensions: [{ column, kind: 'time', chunkInterval: '7 days' }],
+  });
+  const spaced = (numPartitions: number): HypertableState => ({
+    table: 'public.s',
+    dimensions: [
+      { column: 'ts', kind: 'time', chunkInterval: '1 day' },
+      { column: 'dev', kind: 'space', numPartitions },
+    ],
+  });
+
+  it.each([
+    [
+      'rename-onto-existing-hypertable',
+      () =>
+        diffSchemaState(
+          ir(ht('public.a', '1 day'), ht('public.b', '1 day')),
+          ir(ht('public.b', '1 day')),
+          {
+            renames: new Map([['public.b', 'public.a']]),
+          },
+        ),
+    ],
+    ['time-dimension-changed', () => diffSchemaState(ir(onTime('ts')), ir(onTime('created_at')))],
+    [
+      'unexpressible-live-threshold',
+      () =>
+        diffSchemaState(
+          ir({ ...onTime('ts'), retentionPolicy: { kind: 'retention', createdBefore: '30 days' } }),
+          ir({ ...onTime('ts'), retentionPolicy: { kind: 'retention', after: '90 days' } }),
+        ),
+    ],
+    [
+      'unexpressible-live-threshold',
+      () =>
+        diffSchemaState(
+          ir({
+            table: 'public.metric',
+            dimensions: [{ column: 'ts', kind: 'time', chunkInterval: 86_400 }],
+          }),
+          ir({
+            table: 'public.metric',
+            dimensions: [{ column: 'ts', kind: 'time', chunkInterval: '7 days' }],
+          }),
+        ),
+    ],
+    ['space-partition-drift', () => diffSchemaState(ir(spaced(4)), ir(spaced(8)))],
+  ])('%s', (liveConflict, run) => {
+    const error = caught(run);
+    expect(error.code).toBe(TimescaleErrorCode.INVALID_ARGUMENT);
+    expect(error.context['liveConflict']).toBe(liveConflict);
+  });
+
+  it.each([
+    [
+      'no time dimension',
+      () => diffSchemaState(ir(onTime('ts')), ir({ table: 'public.metric', dimensions: [] })),
+    ],
+    [
+      'an integer DESIRED threshold',
+      () =>
+        diffSchemaState(
+          ir({ ...onTime('ts'), retentionPolicy: { kind: 'retention', after: '30 days' } }),
+          ir({ ...onTime('ts'), retentionPolicy: { kind: 'retention', after: 1_000_000 } }),
+        ),
+    ],
+  ])('leaves %s untagged: the declaration alone is invalid', (_case, run) => {
+    const error = caught(run);
+    expect(error.code).toBe(TimescaleErrorCode.INVALID_ARGUMENT);
+    expect(error.context['liveConflict']).toBeUndefined();
+  });
+
+  it('leaves a declaration that is invalid on its own untagged', () => {
+    const error = caught(() =>
+      diffSchemaState(
+        ir(),
+        ir({
+          table: 'public.x',
+          dimensions: [{ column: 'ts', kind: 'time', chunkInterval: '1 day' }],
+          compressionPolicy: { kind: 'compression', after: '7 days' },
+        } as HypertableState),
+      ),
+    );
+    expect(error.code).toBe(TimescaleErrorCode.INVALID_ARGUMENT);
+    expect(error.context['liveConflict']).toBeUndefined();
+  });
+});
+
 describe('diffSchemaState — space dimensions (audit)', () => {
   const timeOnly = (): HypertableState => ht('public.s', '1 day');
   const withSpace = (numPartitions: number): HypertableState => ({
@@ -1080,6 +1182,27 @@ describe('diffSchemaState — continuous aggregates (additive only)', () => {
     expect(() => diffSchemaState(withCaggs(), withCaggs(child, parent))).toThrow(
       /neither in the database nor created earlier in this plan/,
     );
+  });
+
+  it('tags a parent declared nowhere as a live conflict, and a misordered one not (#312)', () => {
+    // Declared nowhere, it must already exist in the database: whether this throws depends on it.
+    // Declared later, the desired state itself is misordered.
+    const parent = cagg({ viewName: 'public.hourly' });
+    const child = cagg({ viewName: 'public.daily', source: 'public.hourly', hierarchical: true });
+    const contextOf = (run: () => unknown): Record<string, unknown> => {
+      try {
+        run();
+      } catch (error) {
+        return (error as TimescaleError).context;
+      }
+      throw new Error('expected a throw');
+    };
+    expect(contextOf(() => diffSchemaState(withCaggs(), withCaggs(child)))).toMatchObject({
+      liveConflict: 'missing-cagg-source',
+    });
+    expect(
+      contextOf(() => diffSchemaState(withCaggs(), withCaggs(child, parent)))['liveConflict'],
+    ).toBeUndefined();
   });
 
   it('refuses a hierarchical CAGG whose parent is declared NOWHERE — not in desired, not in the DB', () => {

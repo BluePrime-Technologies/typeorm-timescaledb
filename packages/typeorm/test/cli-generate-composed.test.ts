@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DataSource } from 'typeorm';
 import { describe, expect, it } from 'vitest';
+import { refused } from './support/refusal.js';
 
 import {
   generateComposedMigrationFile,
@@ -126,7 +127,7 @@ describe('generateComposedMigrationFile (#292)', () => {
         h.writer,
         h.compose,
       ),
-    ).rejects.toThrow(/bound parameters/);
+    ).rejects.toMatchObject(refused('sql-bound-parameters', { side: 'up' }));
     expect(h.files.size).toBe(0);
     expect(h.dirs).toEqual([]);
   });
@@ -145,7 +146,7 @@ describe('generateComposedMigrationFile (#292)', () => {
         h.writer,
         h.compose,
       ),
-    ).rejects.toThrow(/down section carries bound parameters/);
+    ).rejects.toMatchObject(refused('sql-bound-parameters', { side: 'down' }));
     expect(h.files.size).toBe(0);
   });
 
@@ -274,7 +275,7 @@ describe('generateComposedMigrationFile (#292)', () => {
         h.writer,
         h.compose,
       ),
-    ).rejects.toThrow(/bound parameters/);
+    ).rejects.toMatchObject(refused('sql-bound-parameters'));
     expect(h.out.join('\n')).toMatch(/\[up\] DROP INDEX "readings_time_idx"/);
   });
 

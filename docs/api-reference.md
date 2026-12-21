@@ -1051,6 +1051,20 @@ see [Migration engine](#migration-engine) above.
 - `TimescaleError` is the package-specific error class.
 - `TimescaleErrorCode` classifies validation, migration generation, runtime,
   query-layer, and schema assertion failures.
+- The composed migration generator (`generateComposedMigration`, and the
+  `composeMigration`, `filterTypeormDiff` and `renderComposedMigrationSql` it
+  uses) refuses with `TimescaleErrorCode.MIGRATION_REFUSED`
+  (`TSDB_MIGRATION_REFUSED`) and names the check in `error.context.guard`; an
+  auto index changing while it runs throws
+  `TimescaleErrorCode.CONCURRENT_SCHEMA_CHANGE`. `INVALID_ARGUMENT` is kept for
+  arguments that are invalid in themselves. The desired-state generator
+  (`generateTimescaleMigration`), `check` and `push` still report drift they
+  cannot plan as `INVALID_ARGUMENT`. Of those, the errors `diffSchemaState`
+  raises because of the live database (a rename onto an existing hypertable, a
+  changed time dimension, space-partition drift, a live threshold or chunk
+  interval the builders cannot express, a hierarchical continuous aggregate whose
+  source is declared nowhere) carry `error.context.liveConflict`; the
+  desired-state generator's own checks against `existing` do not.
 
 ## What is not part of this API
 

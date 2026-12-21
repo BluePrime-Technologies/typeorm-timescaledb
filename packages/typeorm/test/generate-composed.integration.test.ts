@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { StartedTestContainer } from 'testcontainers';
+import { refused } from './support/refusal.js';
 import { psql as runPsql, resolveImage, startTimescale } from './support/timescale.js';
 import {
   Check,
@@ -31,6 +32,7 @@ import {
   Hypertable,
   HypertablePrimaryKey,
   TimeColumn,
+  TimescaleErrorCode,
   generateComposedMigration,
   generateTimescaleMigration,
   renderComposedMigration,
@@ -426,8 +428,12 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
       readingEntity({ timeIndex: 'unique' }),
     ]) {
       const ds = await connect(db, [entity]);
-      await expect(generate(ds, { continuousAggregates: [] })).rejects.toThrow(
-        /declares an index whose name belongs[\s\S]*DROP INDEX "public"\."readings_time_idx"/,
+      await expect(generate(ds, { continuousAggregates: [] })).rejects.toMatchObject(
+        refused('declared-auto-index-touched', {
+          statements: expect.arrayContaining([
+            expect.stringMatching(/^DROP INDEX "public"\."readings_time_idx"/),
+          ]),
+        }),
       );
     }
   }, 180_000);
@@ -438,8 +444,8 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     const db = await freshDatabase();
     await deploy(db, [readingEntity()]);
     const ds = await connect(db, [readingEntity({ uniqueName: 'readings_time_idx' })]);
-    await expect(generate(ds, { continuousAggregates: [] })).rejects.toThrow(
-      /constraint named "public"\."readings_time_idx"[\s\S]*another name/,
+    await expect(generate(ds, { continuousAggregates: [] })).rejects.toMatchObject(
+      refused('constraint-takes-index-name', { constraint: 'public.readings_time_idx' }),
     );
   }, 180_000);
 
@@ -514,9 +520,10 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     const ds = await connect(db, [readingEntity()]);
     await expect(
       generate(ds, { continuousAggregates: [], defaultSchema: 'public' }),
-    ).rejects.toThrow(
-      /defaultSchema "public" disagrees with the connection's search schema "analytics"/,
-    );
+    ).rejects.toMatchObject({
+      code: TimescaleErrorCode.INVALID_ARGUMENT,
+      context: { defaultSchema: 'public', searchSchema: 'analytics' },
+    });
     // agreeing with it is fine (and still guarded)
     const m = await generate(ds, { continuousAggregates: [], defaultSchema: 'analytics' });
     expect(m.up[0]?.sql).toMatch(/^DO \$tsdb_schema_guard\$[\s\S]*'analytics'/);
@@ -528,9 +535,9 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     await setup.query(`ALTER DATABASE ${db} SET search_path = nowhere_at_all`);
     const ds = await connect(db, [readingEntity()]);
     expect((ds.driver as unknown as { searchSchema: unknown }).searchSchema).toBeNull();
-    await expect(generate(ds, { continuousAggregates: [] })).rejects.toThrow(
-      /no usable search schema[\s\S]*`schema` option does not help here/,
-    );
+    await expect(generate(ds, { continuousAggregates: [] })).rejects.toMatchObject({
+      code: TimescaleErrorCode.INVALID_ARGUMENT,
+    });
   }, 180_000);
 
   it("refuses when the auto index changes between the catalog read and TypeORM's diff", async () => {
@@ -551,9 +558,10 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
       };
       return builder;
     };
-    await expect(generate(ds, { continuousAggregates: [] })).rejects.toThrow(
-      /changed while the migration was being generated/,
-    );
+    await expect(generate(ds, { continuousAggregates: [] })).rejects.toMatchObject({
+      code: TimescaleErrorCode.CONCURRENT_SCHEMA_CHANGE,
+      context: { guard: 'auto-indexes-unchanged' },
+    });
   }, 180_000);
 
   it("refuses an inline UNIQUE constraint in a new table that takes the auto index's name", async () => {
@@ -563,8 +571,11 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
       readingEntity(),
       auditEntity({ kind: 'unique', name: 'readings_time_idx' }),
     ]);
-    await expect(generate(ds, { continuousAggregates: [] })).rejects.toThrow(
-      /constraint named "public"\."readings_time_idx"[\s\S]*CREATE TABLE "audit"/,
+    await expect(generate(ds, { continuousAggregates: [] })).rejects.toMatchObject(
+      refused('constraint-takes-index-name', {
+        constraint: 'public.readings_time_idx',
+        statement: expect.stringMatching(/^CREATE TABLE "audit"/),
+      }),
     );
   }, 180_000);
 
@@ -636,7 +647,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     await plain.query('CREATE INDEX readings_time_idx ON readings (time)');
     await expect(
       generate(await connect(db, [readingEntity()]), { mode: 'strict', continuousAggregates: [] }),
-    ).rejects.toThrow(/Strict mode removes nothing/);
+    ).rejects.toMatchObject(refused('down-collision', { cause: 'strict' }));
   }, 180_000);
 
   /**
@@ -668,7 +679,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
       await expect(
         generate(await connect(db, [readingEntity()]), { continuousAggregates: [] }),
         userIndex,
-      ).rejects.toThrow(/not equivalent to the time index create_hypertable\(\) creates/);
+      ).rejects.toMatchObject(refused('down-collision', { cause: 'not-equivalent' }));
     }
   }, 300_000);
 
@@ -698,7 +709,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
       const entity = readingEntity({ noteDefaultSql });
       await expect(
         generate(await connect(db, [entity]), { mode: 'strict', continuousAggregates: [] }),
-      ).rejects.toThrow(/Strict mode removes nothing/);
+      ).rejects.toMatchObject(refused('down-collision', { cause: 'strict' }));
     }
   }, 180_000);
 
@@ -710,7 +721,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     const entity = readingEntity({ oddColumn: 'CONSTRAINT sample UNIQUE (time)' });
     await expect(
       generate(await connect(db, [entity]), { mode: 'strict', continuousAggregates: [] }),
-    ).rejects.toThrow(/Strict mode removes nothing/);
+    ).rejects.toMatchObject(refused('down-collision', { cause: 'strict' }));
   }, 180_000);
 
   /** An ordinary `readings` with a `UNIQUE (time)` constraint and the user's `readings_time_idx`. */
@@ -750,7 +761,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     await plainWithUniqueTime(db);
     await expect(
       generate(await connect(db, [readingEntity()]), { mode: 'strict', continuousAggregates: [] }),
-    ).rejects.toThrow(/Strict mode removes nothing/);
+    ).rejects.toMatchObject(refused('down-collision', { cause: 'strict' }));
   }, 180_000);
 
   it('keeps the inverse when a new UNIQUE (time) constraint makes create_hypertable() skip', async () => {
@@ -788,8 +799,11 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     for (const mode of ['filter', 'strict'] as const) {
       await expect(
         generate(await connect(db, [readingEntity()]), { mode, continuousAggregates: [] }),
-      ).rejects.toThrow(
-        /ADD CONSTRAINT "readings_time_idx" UNIQUE[\s\S]*would lose the constraint/,
+      ).rejects.toMatchObject(
+        refused('down-collision', {
+          cause: 'constraint',
+          statement: expect.stringMatching(/ADD CONSTRAINT "readings_time_idx" UNIQUE/),
+        }),
       );
     }
   }, 180_000);
@@ -802,7 +816,9 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     for (const mode of ['filter', 'strict'] as const) {
       await expect(
         generate(await connect(db, [readingEntity()]), { mode, continuousAggregates: [] }),
-      ).rejects.toThrow(/CREATE UNIQUE INDEX "readings_time_idx"[\s\S]*would lose a unique index/);
+      ).rejects.toMatchObject(
+        refused('down-collision', { cause: 'unique-index', index: 'public.readings_time_idx' }),
+      );
     }
   }, 180_000);
 
@@ -853,7 +869,9 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
 
     await expect(
       generate(await connect(db, entities), { mode: 'strict', continuousAggregates: [] }),
-    ).rejects.toThrow(/readings_time_idx1/);
+    ).rejects.toMatchObject(
+      refused('down-collision', { cause: 'strict', index: 'public.readings_time_idx1' }),
+    );
     const m = await deploy(db, entities);
     expect(m.filtered.map((f) => [f.side, f.statement.sql])).toEqual([
       ['down', expect.stringMatching(/^CREATE INDEX "readings_time_idx1"/)],
@@ -877,7 +895,9 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
 
     await expect(
       generate(await connect(db, entities), { mode: 'strict', continuousAggregates: [] }),
-    ).rejects.toThrow(/readings_time_idx1/);
+    ).rejects.toMatchObject(
+      refused('down-collision', { cause: 'strict', index: 'public.readings_time_idx1' }),
+    );
     const m = await deploy(db, entities);
     expect(m.filtered.map((f) => [f.side, f.statement.sql])).toEqual([
       ['down', expect.stringMatching(/^CREATE INDEX "readings_time_idx1"/)],
@@ -949,8 +969,12 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     await plain.query('CREATE UNIQUE INDEX uq_sensor ON readings (sensor_id)');
     await expect(
       generate(await connect(db, [readingEntity()]), { continuousAggregates: [] }),
-    ).rejects.toThrow(
-      /without the partitioning column\(s\) "time"[\s\S]*CREATE UNIQUE INDEX "uq_sensor"/,
+    ).rejects.toMatchObject(
+      refused('hypertable-fit-down', {
+        problem: 'unique-without-partitioning',
+        missing: ['time'],
+        statement: expect.stringMatching(/CREATE UNIQUE INDEX "uq_sensor"/),
+      }),
     );
   }, 180_000);
 
@@ -962,7 +986,13 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     await plain.synchronize();
     await expect(
       generate(await connect(db, [readingEntity()]), { continuousAggregates: [] }),
-    ).rejects.toThrow(/without the partitioning column\(s\) "time"[\s\S]*"uq_sensor_value" UNIQUE/);
+    ).rejects.toMatchObject(
+      refused('hypertable-fit-down', {
+        problem: 'unique-without-partitioning',
+        missing: ['time'],
+        statement: expect.stringMatching(/"uq_sensor_value" UNIQUE/),
+      }),
+    );
   }, 180_000);
 
   it('refuses converting an ordinary table that already holds rows', async () => {
@@ -972,7 +1002,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     await plain.query(`INSERT INTO readings (time, sensor_id, value) VALUES (now(), 's1', 1)`);
     await expect(
       generate(await connect(db, [readingEntity()]), { continuousAggregates: [] }),
-    ).rejects.toThrow(/"public\.readings"[\s\S]*already holds rows[\s\S]*migrate_data/);
+    ).rejects.toMatchObject(refused('converted-table-populated', { tables: ['public.readings'] }));
   }, 180_000);
 
   it('refuses a hypertable on a synchronize:false entity whose table does not exist', async () => {
@@ -981,7 +1011,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
       generate(await connect(db, [readingEntity({ external: true })]), {
         continuousAggregates: [],
       }),
-    ).rejects.toThrow(/no such table exists[\s\S]*synchronize: false/);
+    ).rejects.toMatchObject(refused('conversion-target-missing', { tables: ['public.readings'] }));
   }, 180_000);
 
   it('converts an existing externally managed (synchronize:false) table', async () => {
@@ -1041,7 +1071,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     });
     await expect(
       generate(await connect(db, [renamed]), { continuousAggregates: [] }),
-    ).rejects.toThrow(/rename a hypertable to "public\.measurements"[\s\S]*already exists/);
+    ).rejects.toMatchObject(refused('rename-target-occupied', { tables: ['public.measurements'] }));
   }, 180_000);
 
   it('refuses a rename whose destination is an existing view', async () => {
@@ -1055,7 +1085,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     });
     await expect(
       generate(await connect(db, [renamed]), { continuousAggregates: [] }),
-    ).rejects.toThrow(/rename a hypertable to "public\.measurements"[\s\S]*already exists/);
+    ).rejects.toMatchObject(refused('rename-target-occupied', { tables: ['public.measurements'] }));
   }, 180_000);
 
   it('refuses a fresh hypertable whose @Unique lacks the time column', async () => {
@@ -1064,8 +1094,11 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
       generate(await connect(db, [readingEntity({ badUnique: 'uq_sensor_value' })]), {
         continuousAggregates: [],
       }),
-    ).rejects.toThrow(
-      /unique index "public\.uq_sensor_value"[\s\S]*partitioning column\(s\) "time"/,
+    ).rejects.toMatchObject(
+      refused('unique-without-partitioning', {
+        index: 'public.uq_sensor_value',
+        missing: ['time'],
+      }),
     );
   }, 180_000);
 
@@ -1079,7 +1112,12 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
       generate(await connect(db, [readingEntity({ badUnique: 'uq_sensor_value' })]), {
         continuousAggregates: [],
       }),
-    ).rejects.toThrow(/unique index "public\.uq_sensor_value" \(constraint "uq_sensor_value"\)/);
+    ).rejects.toMatchObject(
+      refused('unique-without-partitioning', {
+        index: 'public.uq_sensor_value',
+        constraint: 'uq_sensor_value',
+      }),
+    );
   }, 180_000);
 
   it('converts a table whose kept UNIQUE constraint includes the time column', async () => {
@@ -1101,8 +1139,11 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     await plain.synchronize();
     await expect(
       generate(await connect(db, [entity]), { continuousAggregates: [] }),
-    ).rejects.toThrow(
-      /unique index "public\.uq_event_value"[\s\S]*partitioning column\(s\) "time"/,
+    ).rejects.toMatchObject(
+      refused('unique-without-partitioning', {
+        index: 'public.uq_event_value',
+        missing: ['time'],
+      }),
     );
   }, 180_000);
 
@@ -1112,7 +1153,13 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
       generate(await connect(db, [readingEntity({ name: 'Readings', badUnique: 'uq_sv' })]), {
         continuousAggregates: [],
       }),
-    ).rejects.toThrow(/"public\.Readings" a hypertable[\s\S]*"public\.uq_sv"/);
+    ).rejects.toMatchObject(
+      refused('unique-without-partitioning', {
+        table: 'public.Readings',
+        index: 'public.uq_sv',
+        converting: true,
+      }),
+    );
   }, 180_000);
 
   /**
@@ -1125,7 +1172,11 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     await plain.synchronize();
     await expect(
       generate(await connect(db, [readingEntity()]), { continuousAggregates: [] }),
-    ).rejects.toThrow(/"recorded_at" → "time"[\s\S]*keeps its old column name/);
+    ).rejects.toMatchObject(
+      refused('unique-without-partitioning', {
+        renamedColumns: ['"recorded_at" → "time"'],
+      }),
+    );
   }, 180_000);
 
   it('refuses renaming a hypertable away while a new entity reuses its name', async () => {
@@ -1137,7 +1188,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     ];
     await expect(
       generate(await connect(db, entities), { continuousAggregates: [] }),
-    ).rejects.toThrow(/rename "public\.readings" away while an entity still uses that name/);
+    ).rejects.toMatchObject(refused('rename-source-in-use', { tables: ['public.readings'] }));
   }, 180_000);
 
   it('refuses renaming a hypertable away while an ordinary entity reuses its name', async () => {
@@ -1149,7 +1200,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     ];
     await expect(
       generate(await connect(db, entities), { continuousAggregates: [] }),
-    ).rejects.toThrow(/rename "public\.readings" away while an entity still uses that name/);
+    ).rejects.toMatchObject(refused('rename-source-in-use', { tables: ['public.readings'] }));
   }, 180_000);
 
   it('refuses a rename composed with TypeORM changes (e.g. a foreign key onto the new name)', async () => {
@@ -1185,8 +1236,11 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
       };
       return builder;
     };
-    await expect(generate(ds, { continuousAggregates: [] })).rejects.toThrow(
-      /renames "public\.readings" → "public\.measurements", and TypeORM's diff has changes[\s\S]*FK_audit_measurement[\s\S]*Generate the rename on its own first/,
+    await expect(generate(ds, { continuousAggregates: [] })).rejects.toMatchObject(
+      refused('rename-not-alone', {
+        renames: '"public.readings" → "public.measurements"',
+        sql: expect.arrayContaining([expect.stringMatching(/FK_audit_measurement/)]),
+      }),
     );
   }, 180_000);
 
@@ -1197,8 +1251,13 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
       generate(await connect(db, [readingEntity({ badUnique: 'uq_sensor_value' })]), {
         continuousAggregates: [],
       }),
-    ).rejects.toThrow(
-      /"public\.readings" is a hypertable, and TypeORM's diff adds the unique index "public\.uq_sensor_value"[\s\S]*"time"/,
+    ).rejects.toMatchObject(
+      refused('unique-without-partitioning', {
+        table: 'public.readings',
+        index: 'public.uq_sensor_value',
+        converting: false,
+        missing: expect.arrayContaining(['time']),
+      }),
     );
   }, 180_000);
 
@@ -1208,8 +1267,13 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     const ordinary = plainReadings({ name: 'uq_sensor_value', columns: ['sensorId', 'value'] });
     await expect(
       generate(await connect(db, [ordinary]), { continuousAggregates: [] }),
-    ).rejects.toThrow(
-      /"public\.readings" is a hypertable, and TypeORM's diff adds the unique index "public\.uq_sensor_value"[\s\S]*"time"/,
+    ).rejects.toMatchObject(
+      refused('unique-without-partitioning', {
+        table: 'public.readings',
+        index: 'public.uq_sensor_value',
+        converting: false,
+        missing: expect.arrayContaining(['time']),
+      }),
     );
   }, 180_000);
 
@@ -1221,7 +1285,9 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     // hypertable partitioned on it.
     await expect(
       generate(await connect(db, [readingEntity()]), { continuousAggregates: [] }),
-    ).rejects.toThrow(/drop the column "time", a partitioning column/);
+    ).rejects.toMatchObject(
+      refused('hypertable-fit-down', { problem: 'partitioning-column', column: 'time' }),
+    );
   }, 180_000);
 
   it('refuses a conversion whose rollback restores an exclusion constraint without time', async () => {
@@ -1233,8 +1299,12 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     );
     await expect(
       generate(await connect(db, [readingEntity()]), { continuousAggregates: [] }),
-    ).rejects.toThrow(
-      /exclusion constraint without the partitioning column\(s\) "time"[\s\S]*ex_sensor/,
+    ).rejects.toMatchObject(
+      refused('hypertable-fit-down', {
+        problem: 'unique-without-partitioning',
+        missing: ['time'],
+        statement: expect.stringMatching(/ex_sensor/),
+      }),
     );
   }, 180_000);
 
@@ -1255,8 +1325,12 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     const entity = readingEntity({ exclusion: 'USING btree ("sensor_id" WITH =)' });
     await expect(
       generate(await connect(db, [entity]), { continuousAggregates: [] }),
-    ).rejects.toThrow(
-      /"public\.ex_readings" \(constraint "ex_readings"\)[\s\S]*partitioning column\(s\) "time"/,
+    ).rejects.toMatchObject(
+      refused('unique-without-partitioning', {
+        index: 'public.ex_readings',
+        constraint: 'ex_readings',
+        missing: expect.arrayContaining(['time']),
+      }),
     );
   }, 180_000);
 
@@ -1280,7 +1354,11 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
         ]),
         { continuousAggregates: [] },
       ),
-    ).rejects.toThrow(/enables the columnstore[\s\S]*"ex_readings"/);
+    ).rejects.toMatchObject(
+      refused('exclusion-under-columnstore', {
+        exclusions: expect.arrayContaining(['ex_readings']),
+      }),
+    );
   }, 180_000);
 
   it('follows a rename when refusing the columnstore on a table with an exclusion', async () => {
@@ -1298,7 +1376,12 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     });
     await expect(
       generate(await connect(db, [renamed]), { continuousAggregates: [] }),
-    ).rejects.toThrow(/enables the columnstore[^\n]*"public\.measurements"[\s\S]*"ex_readings"/);
+    ).rejects.toMatchObject(
+      refused('exclusion-under-columnstore', {
+        table: 'public.measurements',
+        exclusions: expect.arrayContaining(['ex_readings']),
+      }),
+    );
   }, 180_000);
 
   it('is not misled by "RENAME TO" inside a string literal', async () => {
@@ -1309,7 +1392,11 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     });
     await expect(
       generate(await connect(db, [entity]), { continuousAggregates: [] }),
-    ).rejects.toThrow(/enables the columnstore[\s\S]*"ex_readings"/);
+    ).rejects.toMatchObject(
+      refused('exclusion-under-columnstore', {
+        exclusions: expect.arrayContaining(['ex_readings']),
+      }),
+    );
   }, 180_000);
 
   it('treats a fresh table with a time-only @Exclusion as having its own time index', async () => {
@@ -1340,7 +1427,7 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
       generate(await connect(db, [readingEntity({ oddColumn: 'value (raw)', oddUnique: true })]), {
         continuousAggregates: [],
       }),
-    ).rejects.toThrow(/partitioning column/);
+    ).rejects.toMatchObject(refused('unique-without-partitioning', { missing: ['time'] }));
   }, 180_000);
 
   it('refuses a type change that makes TypeORM drop and re-add the time column', async () => {
@@ -1348,8 +1435,12 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     await deploy(db, [readingEntity({ timeType: 'timestamp' })]);
     await expect(
       generate(await connect(db, [readingEntity()]), { continuousAggregates: [] }),
-    ).rejects.toThrow(
-      /"public\.readings" is a hypertable\. TypeORM's diff would drop the column "time"/,
+    ).rejects.toMatchObject(
+      refused('hypertable-fit-up', {
+        problem: 'partitioning-column',
+        table: 'public.readings',
+        column: 'time',
+      }),
     );
   }, 180_000);
 
@@ -1364,8 +1455,12 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
         generate(await connect(db, [readingEntity({ external: true })]), {
           continuousAggregates: [],
         }),
-      ).rejects.toThrow(
-        /create_hypertable\(\) cannot convert: "public\.readings" is (a partitioned table|UNLOGGED)/,
+      ).rejects.toMatchObject(
+        refused('unconvertible-table', {
+          problems: [
+            expect.stringMatching(/^"public\.readings" is (a partitioned table|UNLOGGED)/),
+          ],
+        }),
       );
     }
   }, 180_000);
@@ -1402,8 +1497,10 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     await deploy(db, [readingEntity()]);
     const ds = await connect(db, [readingEntity()]);
     await ds.query('CREATE INDEX my_time_idx ON readings (time DESC)');
-    await expect(generate(ds, { continuousAggregates: [] })).rejects.toThrow(
-      /Cannot tell which index[\s\S]*"public"\."my_time_idx"/,
+    await expect(generate(ds, { continuousAggregates: [] })).rejects.toMatchObject(
+      refused('ambiguous-auto-index', {
+        candidates: expect.arrayContaining(['my_time_idx']),
+      }),
     );
   }, 180_000);
 
@@ -1412,7 +1509,9 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     await deploy(db, [readingEntity()]);
     await expect(
       generate(await connect(db, [readingEntity()]), { mode: 'strict', continuousAggregates: [] }),
-    ).rejects.toThrow(/readings_time_idx/);
+    ).rejects.toMatchObject(
+      refused('strict-filter', { object: expect.stringMatching(/readings_time_idx/) }),
+    );
   }, 180_000);
 
   it('refuses a refuse-by-default step rather than commit it', async () => {
@@ -1420,8 +1519,8 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     await deploy(db, [readingEntity()]);
     // Shortening retention would delete data that is still inside the old window.
     const shorter = await connect(db, [readingEntity({ dropAfter: '30 days' })]);
-    await expect(generate(shorter, { continuousAggregates: [] })).rejects.toThrow(
-      /refuse-by-default[\s\S]*--allow-refused/,
+    await expect(generate(shorter, { continuousAggregates: [] })).rejects.toMatchObject(
+      refused('refused-step'),
     );
   }, 180_000);
 
@@ -1433,7 +1532,11 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     // Default `continuousAggregateRecreate: 'advise'`: a blocking not-expressible advisory, no step.
     await expect(
       generate(ds, { continuousAggregates: [hourlyAggregate(v1, '2 hours')] }),
-    ).rejects.toThrow(/cannot write as a migration[\s\S]*readings_hourly/);
+    ).rejects.toMatchObject(
+      refused('blocking-advisory', {
+        advisories: [expect.objectContaining({ object: expect.stringMatching(/readings_hourly/) })],
+      }),
+    );
   }, 180_000);
 
   it('returns the not-compared advisory when no continuousAggregates list is passed', async () => {
@@ -1445,6 +1548,8 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
 
   it('rejects an uninitialized DataSource', async () => {
     const ds = new DataSource({ type: 'postgres' });
-    await expect(generateComposedMigration(ds)).rejects.toThrow(/must be initialized/);
+    await expect(generateComposedMigration(ds)).rejects.toMatchObject({
+      code: TimescaleErrorCode.INVALID_ARGUMENT,
+    });
   });
 });

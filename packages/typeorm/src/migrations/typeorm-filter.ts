@@ -637,8 +637,9 @@ export function classifyTypeormStatement(
 /**
  * Apply {@link classifyTypeormStatement} across a diff.
  *
- * @throws {TimescaleError} `INVALID_ARGUMENT` on any unclassified statement, or — in `'strict'`
- *   mode — on any statement that would merely have been filtered.
+ * @throws {TimescaleError} `MIGRATION_REFUSED` on any unclassified statement (guard
+ *   `unclassified-statement`), or — in `'strict'` mode — on any statement that would merely have
+ *   been filtered (guard `strict-filter`).
  */
 export function filterTypeormDiff(
   diff: TypeormDiff,
@@ -664,20 +665,26 @@ export function filterTypeormDiff(
 
       if (d.verdict === 'unclassified') {
         throw new TimescaleError(
-          TimescaleErrorCode.INVALID_ARGUMENT,
+          TimescaleErrorCode.MIGRATION_REFUSED,
           `Cannot compose: a statement in TypeORM's ${side} diff ${d.reason}: ${statement.sql}`,
-          { side, sql: statement.sql, reason: d.reason },
+          { guard: 'unclassified-statement', side, sql: statement.sql, reason: d.reason },
         );
       }
 
       if (d.verdict === 'filtered') {
         if (mode === 'strict') {
           throw new TimescaleError(
-            TimescaleErrorCode.INVALID_ARGUMENT,
+            TimescaleErrorCode.MIGRATION_REFUSED,
             `Cannot compose in strict mode: TypeORM's ${side} diff targets ${d.object}, which ` +
               `${d.reason}. Use the default 'filter' mode to drop such statements and continue: ` +
               statement.sql,
-            { side, sql: statement.sql, object: d.object, reason: d.reason },
+            {
+              guard: 'strict-filter',
+              side,
+              sql: statement.sql,
+              object: d.object,
+              reason: d.reason,
+            },
           );
         }
         filtered.push({ statement, side, object: d.object, reason: d.reason });

@@ -25,6 +25,18 @@ export const TimescaleErrorCode = {
   NOT_A_HYPERTABLE: 'TSDB_NOT_A_HYPERTABLE',
   /** An argument was the wrong type (e.g. an entity name/schema where the class is required). */
   INVALID_ARGUMENT: 'TSDB_INVALID_ARGUMENT',
+  /**
+   * Generating a migration was refused: the migration would fail on apply, lose data, or leave the
+   * database looking migrated when it is not. Nothing was generated. The error's `context.guard`
+   * names the check that refused, stably, for callers that branch on the reason.
+   */
+  MIGRATION_REFUSED: 'TSDB_MIGRATION_REFUSED',
+  /**
+   * The schema changed in another session while a migration was being generated from it, so the
+   * reads it was built from disagree. Nothing was generated; retrying once the schema is quiet is
+   * safe.
+   */
+  CONCURRENT_SCHEMA_CHANGE: 'TSDB_CONCURRENT_SCHEMA_CHANGE',
 } as const;
 
 export type TimescaleErrorCode = (typeof TimescaleErrorCode)[keyof typeof TimescaleErrorCode];

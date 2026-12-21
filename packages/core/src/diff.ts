@@ -91,6 +91,13 @@ import { extractCaggFacets, caggFacetsEqual, type CaggFacets } from './cagg-face
  * expressible, so a declared space partition the database lacks (or a changed partition count) raises
  * `INVALID_ARGUMENT` naming the remedy — never a silent "no drift" on a schema that has diverged.
  *
+ * Every throw caused by the LIVE database rather than the declarations alone — a rename onto an
+ * existing hypertable, a changed time dimension, space-partition drift, a live policy threshold or
+ * chunk interval the builders cannot express, a hierarchical continuous aggregate whose source is
+ * declared nowhere and absent from the database — carries a
+ * stable `context.liveConflict` id, so a caller generating a migration can report it as a refusal
+ * (typeorm-timescaledb's composed generator maps it to `MIGRATION_REFUSED`).
+ *
  * **Rename resolution runs as a PRE-PASS**, before any hypertable is diffed. A hypertable renamed at
  * the decorator level (new `table`, no matching `current` entry) would otherwise diff as a
  * drop-then-create — the Prisma/EF anti-pattern the M4.2 plan calls out, and worse here:
@@ -372,12 +379,19 @@ function unchangedThreshold(
 /** Assert a policy threshold is an emittable string interval. Integer-time thresholds and the
  * `created_before` variant (which yields an undefined `after`) can't be expressed by the alter/add
  * builders — throw rather than emit a wrong op or silently under-converge. */
-function stringThreshold(value: IntervalOrInt | undefined, table: string, what: string): string {
+function stringThreshold(
+  value: IntervalOrInt | undefined,
+  table: string,
+  what: string,
+  side: 'current' | 'desired' = 'desired',
+): string {
   if (typeof value !== 'string') {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
       `hypertable ${table}: ${what} is not a string interval — integer-time and created_before policies are not expressible by the alter builders`,
-      { table },
+      // A CURRENT value is what the live database holds: the same declarations plan fine against
+      // a database without it.
+      side === 'current' ? { table, liveConflict: 'unexpressible-live-threshold' } : { table },
     );
   }
   return value;
@@ -567,7 +581,7 @@ export function diffSchemaState(
         `cannot rename ${oldTable} → ${d.table}: ${d.table} already exists in the database ` +
           `(a mutual swap needs an intermediate name). Perform the rename in a hand-written ` +
           `migration, or drop the stale renamedFrom declaration.`,
-        { oldTable, table: d.table },
+        { oldTable, table: d.table, liveConflict: 'rename-onto-existing-hypertable' },
       );
     }
     operations.push({ kind: 'renameHypertable', from: oldTable, to: d.table });
@@ -634,7 +648,7 @@ export function diffSchemaState(
           `"${desiredTime.column}" is declared. Changing a hypertable's time dimension is not ` +
           `expressible as an alteration — it requires recreating the hypertable and moving the data. ` +
           `Align the decorator with the database, or perform the move with a hand-written migration.`,
-        { table: d.table },
+        { table: d.table, liveConflict: 'time-dimension-changed' },
       );
     }
 
@@ -672,7 +686,12 @@ export function diffSchemaState(
         operations.push({
           kind: 'setChunkInterval',
           table: d.table,
-          from: stringThreshold(currentTime.chunkInterval, d.table, 'current chunk interval'),
+          from: stringThreshold(
+            currentTime.chunkInterval,
+            d.table,
+            'current chunk interval',
+            'current',
+          ),
           to: stringThreshold(desiredInterval, d.table, 'desired chunk interval'),
         });
       }
@@ -699,7 +718,12 @@ export function diffSchemaState(
         operations.push({
           kind: 'alterCompressionPolicy',
           table: d.table,
-          from: stringThreshold(compressionAfter(c), d.table, 'current compression after'),
+          from: stringThreshold(
+            compressionAfter(c),
+            d.table,
+            'current compression after',
+            'current',
+          ),
           to: stringThreshold(
             unchangedThreshold(compressionAfter(c), compressionAfter(d)),
             d.table,
@@ -762,7 +786,7 @@ export function diffSchemaState(
           `${describe(desiredSpace)}, database has ${describe(currentSpace)}. Adding, removing, or ` +
           `re-partitioning a space dimension on an existing hypertable needs a hand-written ` +
           `migration (add_dimension / recreate); align the decorator with the database to proceed.`,
-        { table: d.table },
+        { table: d.table, liveConflict: 'space-partition-drift' },
       );
     }
 
@@ -777,7 +801,7 @@ export function diffSchemaState(
       operations.push({
         kind: 'alterRetentionPolicy',
         table: d.table,
-        from: stringThreshold(retentionAfter(c), d.table, 'current retention after'),
+        from: stringThreshold(retentionAfter(c), d.table, 'current retention after', 'current'),
         to: stringThreshold(
           unchangedThreshold(retentionAfter(c), retentionAfter(d)),
           d.table,
@@ -796,7 +820,12 @@ export function diffSchemaState(
         operations.push({
           kind: 'removeRetentionPolicy',
           table: d.table,
-          restoreAfter: stringThreshold(retentionAfter(c), d.table, 'current retention after'),
+          restoreAfter: stringThreshold(
+            retentionAfter(c),
+            d.table,
+            'current retention after',
+            'current',
+          ),
           ...carriedSchedule(c.retentionPolicy, undefined),
         });
       }
@@ -812,7 +841,12 @@ export function diffSchemaState(
         operations.push({
           kind: 'removeCompressionPolicy',
           table: d.table,
-          restoreAfter: stringThreshold(compressionAfter(c), d.table, 'current compression after'),
+          restoreAfter: stringThreshold(
+            compressionAfter(c),
+            d.table,
+            'current compression after',
+            'current',
+          ),
           ...carriedSchedule(c.compressionPolicy, undefined),
         });
       }
@@ -896,7 +930,11 @@ function diffContinuousAggregates(
           `continuous aggregate ${d.viewName} reads from ${d.source}, which is neither in the ` +
             `database nor created earlier in this plan — declare ${d.source} too, or order the ` +
             `desired continuous aggregates so it comes first`,
-          { view: d.viewName, source: d.source },
+          // A source declared nowhere in the desired state must already exist in the live database:
+          // that is a conflict with it. One declared, but later, is a misordered desired state.
+          desired.continuousAggregates.some((x) => x.viewName === d.source)
+            ? { view: d.viewName, source: d.source }
+            : { view: d.viewName, source: d.source, liveConflict: 'missing-cagg-source' },
         );
       }
       operations.push({

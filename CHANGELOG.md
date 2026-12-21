@@ -37,6 +37,22 @@ out are kept as history.
   instead of removing. The composed `down()` keeps TypeORM's own inverses, so rolling back a
   migration that created a table drops it. Also `"withTypeorm": true` in
   `timescaledb.config.json`. `pull`'s base-DDL caveat now points here.
+- **Two error codes for migration generation: `TSDB_MIGRATION_REFUSED` and
+  `TSDB_CONCURRENT_SCHEMA_CHANGE`** (#312). Every refusal of the composed migration —
+  `generateComposedMigration`, `composeMigration`, `filterTypeormDiff`, `classifyAutoIndexes` and
+  `renderComposedMigrationSql` — now throws `MIGRATION_REFUSED` with a stable `context.guard` naming
+  the check (for example `rename-target-occupied`, `down-collision`, `strict-filter`), and an auto
+  index changing while the migration is generated (including a second auto-shaped index appearing
+  between the two reads) throws `CONCURRENT_SCHEMA_CHANGE`. They were
+  `INVALID_ARGUMENT`, which callers could not tell apart from a real argument error; that code is now
+  kept for genuinely invalid arguments (an uninitialized DataSource, a `defaultSchema` that
+  disagrees with the connection). Drift the live database makes impossible to plan is refused the same way, `context.guard` being
+  the new `context.liveConflict` tag `diffSchemaState` puts on those errors: `rename-onto-existing-hypertable`,
+  `time-dimension-changed`, `space-partition-drift`, `unexpressible-live-threshold`,
+  `missing-cagg-source`; a live threshold the statement builders reject (a negative one set by
+  hand) is `unexpressible-live-threshold` too, and a live job schedule they reject (kept because none
+  is declared) is `unexpressible-live-schedule` (`check`, `push` and `generateTimescaleMigration` still report them as
+  `INVALID_ARGUMENT`). Callers that branch on `code` should match the new codes; none of the composed APIs is in a release yet.
 
 ### Changed
 
@@ -275,6 +291,15 @@ out are kept as history.
 
 ### Internal
 
+- **The composed migration's refusals are pure guards** (#312). The checks that were inline in the
+  1,400-line `generate-composed.ts` are now pure functions in `compose-guards.ts`, over facts
+  `generateComposedMigration` reads, run from one ordered `COMPOSE_GUARDS` array (plan, catalog and
+  composed stages); the rollback-collision logic is pure in `down-collisions.ts`. Each is
+  unit-tested without a database. Every catalog fact is read when the first guard that needs it
+  runs, so the order of refusals and of reads is unchanged. The merged current/desired state is
+  computed once per generation (it was computed three times), and the concurrent-change
+  fingerprint is the JSON of a canonically ordered snapshot instead of ad-hoc string assembly.
+  Generated migrations are byte-identical.
 - **`ci:local` no longer reports a pass for work it did not do, and no longer edits your checkout**
   (#302). A job that cannot run (e.g. Docker is down), or with `--full-matrix` a matrix cell that
   cannot, now exits 3 instead of 0 (`--allow-skip` to accept partial coverage); Ctrl-C exits 130.

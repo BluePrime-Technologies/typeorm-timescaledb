@@ -104,7 +104,8 @@ export interface AutoIndexTarget {
  * observed is pinned by a unit test without a database.
  *
  * @param declared Schema-qualified names (`schema.name`) of indexes some entity declares.
- * @throws {TimescaleError} `INVALID_ARGUMENT` when one shape has two or more undeclared candidates.
+ * @throws {TimescaleError} `MIGRATION_REFUSED` (guard `ambiguous-auto-index`) when one shape has two
+ *   or more undeclared candidates.
  */
 export function classifyAutoIndexes(
   target: AutoIndexTarget,
@@ -154,17 +155,29 @@ export function classifyAutoIndexes(
     if (matches.length > 1) {
       const names = matches.map((m) => `"${m.schema}"."${m.name}"`).join(', ');
       throw new TimescaleError(
-        TimescaleErrorCode.INVALID_ARGUMENT,
+        TimescaleErrorCode.MIGRATION_REFUSED,
         `Cannot tell which index on hypertable "${target.schema}"."${target.table}" ` +
           `create_hypertable() made: ${names} all have the shape ${shape.label} and no entity ` +
           `declares them. Composing would either let TypeORM drop TimescaleDB's index or keep one ` +
           `of yours without saying so. Declare yours with @Index (or drop the duplicate) and re-run.`,
-        { hypertable: `${target.schema}.${target.table}`, candidates: matches.map((m) => m.name) },
+        {
+          guard: 'ambiguous-auto-index',
+          hypertable: `${target.schema}.${target.table}`,
+          candidates: matches.map((m) => m.name),
+        },
       );
     }
     if (matches.length === 1) found.push(`${matches[0]!.schema}.${matches[0]!.name}`);
   }
   return { owned: found, declared: setAside };
+}
+
+/** What {@link readCatalogAutoIndexes} found. */
+export interface CatalogAutoIndexes {
+  /** Auto-index names per schema-qualified hypertable; an entry means "the catalog was asked". */
+  readonly owned: ReadonlyMap<string, readonly string[]>;
+  /** Auto-shaped indexes an entity declares by name, set aside rather than protected. */
+  readonly declared: readonly string[];
 }
 
 /**
@@ -178,10 +191,7 @@ export async function readCatalogAutoIndexes(
   hypertables: readonly HypertableState[],
   declared: ReadonlySet<string>,
   defaultSchema: string,
-): Promise<{
-  readonly owned: Map<string, readonly string[]>;
-  readonly declared: readonly string[];
-}> {
+): Promise<CatalogAutoIndexes> {
   const result = new Map<string, readonly string[]>();
   const setAside: string[] = [];
   if (hypertables.length === 0) return { owned: result, declared: setAside };

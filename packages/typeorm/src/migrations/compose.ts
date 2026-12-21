@@ -86,8 +86,10 @@ export interface ComposeMigrationOptions {
  * The name and timestamp default to the TimescaleDB migration's, keeping TypeORM's 13-digit
  * ordering key so a composed migration sorts correctly against hand-written TypeORM migrations.
  *
- * @throws {TimescaleError} `INVALID_ARGUMENT` via {@link filterTypeormDiff} when a TypeORM
- *   statement cannot be classified, or — in `'strict'` mode — when one merely needs filtering.
+ * @throws {TimescaleError} `MIGRATION_REFUSED` via {@link filterTypeormDiff} when a TypeORM
+ *   statement cannot be classified, or — in `'strict'` mode — when one merely needs filtering; and
+ *   (guard `rename-onto-created-table`) when the TimescaleDB half renames onto a table TypeORM
+ *   creates.
  */
 export function composeMigration(
   typeorm: TypeormDiff,
@@ -212,14 +214,14 @@ function assertRenameTargetNotCreated(
     const destination = renameDestinationKey(sql, defaultSchema);
     if (destination === undefined || !created.has(destination)) continue;
     throw new TimescaleError(
-      TimescaleErrorCode.INVALID_ARGUMENT,
+      TimescaleErrorCode.MIGRATION_REFUSED,
       `Cannot compose: the TimescaleDB half renames a table onto "${destination}", which TypeORM ` +
         `creates in the same migration — the rename would fail with "relation already exists". ` +
         `This is what a renamed @Hypertable entity looks like to the two engines: TypeORM sees a ` +
         `table it has never seen and creates it; this engine sees the old one and renames it. ` +
         `Resolve by hand — dropping the rename would strand the original hypertable's data under ` +
         `its old name behind a new empty table.\n  TimescaleDB: ${sql}`,
-      { side: 'up', destination, timescale: sql },
+      { guard: 'rename-onto-created-table', side: 'up', destination, timescale: sql },
     );
   }
 }
@@ -410,7 +412,7 @@ export function sectionOf(options: RenderSqlOptions): 'up' | 'down' {
  * build the schema and then destroy it. Each call therefore emits exactly one direction, and the
  * whole file is safe to run.
  *
- * @throws {TimescaleError} `INVALID_ARGUMENT` on a parameterised or non-transactional statement in
+ * @throws {TimescaleError} `MIGRATION_REFUSED` on a parameterised or non-transactional statement in
  *   the section being emitted.
  */
 export function renderComposedMigrationSql(
@@ -424,23 +426,23 @@ export function renderComposedMigrationSql(
     for (const { sql, parameters } of statements) {
       if (parameters !== undefined && parameters.length > 0) {
         throw new TimescaleError(
-          TimescaleErrorCode.INVALID_ARGUMENT,
+          TimescaleErrorCode.MIGRATION_REFUSED,
           `Cannot emit .sql: a statement in the ${side} section carries bound parameters, which a ` +
             `raw SQL artifact cannot supply. Inlining them would create an injection surface. Emit ` +
             `.ts instead, which binds them as queryRunner.query()'s second argument: ${sql}`,
-          { side, sql, parameters: parameters.length },
+          { guard: 'sql-bound-parameters', side, sql, parameters: parameters.length },
         );
       }
       if (NON_TRANSACTIONAL.test(sql)) {
         throw new TimescaleError(
-          TimescaleErrorCode.INVALID_ARGUMENT,
+          TimescaleErrorCode.MIGRATION_REFUSED,
           `Cannot emit .sql: a statement in the ${side} section cannot run inside a transaction ` +
             `block, and every section here is wrapped in BEGIN/COMMIT so a partial failure rolls ` +
             `back. Emitting .ts is NOT on its own a fix: TypeORM's MigrationExecutor defaults to ` +
             `migrationsTransactionMode: 'all', so it would wrap the migration in a transaction too. ` +
             `Run this statement outside the migration, or set migrationsTransactionMode: 'none' on ` +
             `the DataSource: ${sql}`,
-          { side, sql },
+          { guard: 'sql-non-transactional', side, sql },
         );
       }
     }
