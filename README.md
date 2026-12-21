@@ -168,7 +168,7 @@ export class AddRetention1700000000000 implements MigrationInterface {
   });
 
   up = (qr: QueryRunner) => this.schema.up(qr);
-  down = (qr: QueryRunner) => this.schema.down(qr); // reversible, never destructive
+  down = (qr: QueryRunner) => this.schema.down(qr); // removes the retention policy up added; deletes no rows
 }
 ```
 
@@ -257,7 +257,7 @@ boot-time drift check) for environments where TimescaleDB isn't configured — m
     (`TSDB001`…) before anything runs.
 
 - `@Hypertable` / `@TimeColumn` / `@HypertablePrimaryKey` — hypertables with chunk interval, **columnstore** (segmentby/orderby + policy), **retention** policy, and **space (hash) partitioning**.
-- **Migration generation + CLI** (`generate | run | revert | status`) — reviewable, reversible migrations; generated `down()` methods are **never destructive**.
+- **Migration generation + CLI** (`generate | run | revert | status`) — reviewable, reversible migrations; a generated `down()` removes only what its `up` created, by name, and declines with a `NOTICE` where an inverse would lose data — dropping a continuous aggregate it created discards that aggregate's materialized rows.
 - **Per-DataSource repositories** (`createTimescale`) and **boot-time drift detection** (`assertSchema`), which **fails fast** (`TSDB_TIMESCALEDB_MISSING`) when the `timescaledb` extension isn't installed.
 - **Base typed query layer** — `repo.getTimeBucket(...)` and a fluent `repo.timescaleQueryBuilder()` covering `time_bucket` (timezone/origin/offset), `first`/`last`, `histogram`, and the gap-filling family (`time_bucket_gapfill` + `locf` / `interpolate`). Results come back through typed coercion helpers.
 - **Stable `timescaledb_toolkit` aggregate helpers** — `repo.getCandlesticks(...)`, `repo.approxCountDistinct(...)`, `repo.getStats(...)`, `repo.getRegression(...)`, `repo.getPercentiles(...)`, `repo.getPercentileRanks(...)`, `repo.getCounterAgg(...)`, `repo.getTimeWeight(...)`, `repo.getStateDurations(...)`, `repo.getStateTimeline(...)`, `repo.getStateAt(...)`, `repo.getStatePeriods(...)`, `repo.getMostCommonValues(...)`, `repo.getTopN(...)`, `repo.getHeartbeatHealth(...)`, `repo.getLiveRanges(...)`, `repo.getDeadRanges(...)`, and `repo.isLiveAt(...)`, all with a presence check that fails fast (`TSDB_TOOLKIT_MISSING`) when the extension is not installed.
