@@ -1,9 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import {
-  TimescaleError,
-  TimescaleErrorCode,
-  type SchemaStateIR,
-} from '@blueprime/timescaledb-core';
+import { refused, thrownBy } from './support/refusal.js';
+import { TimescaleError, type SchemaStateIR } from '@blueprime/timescaledb-core';
 import {
   classifyTypeormStatement,
   filterTypeormDiff,
@@ -521,14 +518,18 @@ describe('review findings (#240)', () => {
     // The exception is narrow: it applies only to a table created by the SAME diff. Removing an
     // existing hypertable is still the destructive conflict that must be resolved by hand.
     const removal: TypeormDiff = { up: [{ sql: 'DROP TABLE "readings"' }], down: [] };
-    expect(() => filterTypeormDiff(removal, owned)).toThrow(/never drops a hypertable/);
+    expect(thrownBy(() => filterTypeormDiff(removal, owned))).toMatchObject(
+      refused('unclassified-statement', { side: 'up', sql: 'DROP TABLE "readings"' }),
+    );
 
     // ...and creating a DIFFERENT table does not license the drop either.
     const unrelated: TypeormDiff = {
       up: [{ sql: 'CREATE TABLE "users" ("id" SERIAL)' }],
       down: [{ sql: 'DROP TABLE "readings"' }],
     };
-    expect(() => filterTypeormDiff(unrelated, owned)).toThrow(/never drops a hypertable/);
+    expect(thrownBy(() => filterTypeormDiff(unrelated, owned))).toMatchObject(
+      refused('unclassified-statement', { side: 'down', sql: 'DROP TABLE "readings"' }),
+    );
   });
 
   it('R3 P2 — RENAME TO is read only as a real clause, not from a string literal', () => {
@@ -814,16 +815,23 @@ describe('filterTypeormDiff', () => {
     } catch (e) {
       const err = e as TimescaleError;
       expect(err).toBeInstanceOf(TimescaleError);
-      expect(err.code).toBe(TimescaleErrorCode.INVALID_ARGUMENT);
-      expect(err.context).toMatchObject({ side: 'down' });
-      expect(err.message).toMatch(/GRANT SELECT/);
+      expect(err).toMatchObject(
+        refused('unclassified-statement', {
+          side: 'down',
+          sql: 'GRANT SELECT ON "readings" TO "r"',
+        }),
+      );
     }
   });
 
   it("'strict' refuses what 'filter' would have dropped, and says how to proceed", () => {
-    expect(() => filterTypeormDiff(diff, owned, { mode: 'strict' })).toThrow(TimescaleError);
-    expect(() => filterTypeormDiff(diff, owned, { mode: 'strict' })).toThrow(
-      /strict mode.*'filter' mode/s,
+    expect(thrownBy(() => filterTypeormDiff(diff, owned, { mode: 'strict' }))).toMatchObject(
+      refused('strict-filter'),
+    );
+    // The remedy is part of the contract: it names the mode that proceeds.
+    expect(thrownBy(() => filterTypeormDiff(diff, owned, { mode: 'strict' }))).toHaveProperty(
+      'message',
+      expect.stringMatching(/strict mode.*'filter' mode/s),
     );
     // ...while the default still composes.
     expect(filterTypeormDiff(diff, owned).filtered).toHaveLength(2);

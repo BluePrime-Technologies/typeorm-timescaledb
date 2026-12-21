@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { refused, thrownBy } from './support/refusal.js';
 import { TimescaleError } from '@blueprime/timescaledb-core';
 import {
   classifyAutoIndexes,
@@ -111,15 +112,15 @@ describe('classifyAutoIndexes (#286)', () => {
 
   it('REFUSES when two undeclared indexes have the auto shape, naming both', () => {
     const twin = row('my_time_idx', ['time'], [true]);
-    let thrown: unknown;
-    try {
-      classifyAutoIndexes(target, [pkey, auto, twin], none);
-    } catch (err) {
-      thrown = err;
-    }
+    const thrown = thrownBy(() => classifyAutoIndexes(target, [pkey, auto, twin], none));
     expect(thrown).toBeInstanceOf(TimescaleError);
-    expect((thrown as Error).message).toMatch(/"public"\."readings_time_idx"/);
-    expect((thrown as Error).message).toMatch(/"public"\."my_time_idx"/);
+    expect(thrown).toMatchObject(
+      refused('ambiguous-auto-index', {
+        hypertable: 'public.readings',
+        candidates: ['readings_time_idx', 'my_time_idx'],
+      }),
+    );
+    // The remedy is part of the contract.
     expect((thrown as Error).message).toMatch(/Declare yours with @Index/);
   });
 

@@ -1,9 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import {
-  TimescaleError,
-  TimescaleErrorCode,
-  type SchemaStateIR,
-} from '@blueprime/timescaledb-core';
+import { refused, thrownBy } from './support/refusal.js';
+import { TimescaleError, type SchemaStateIR } from '@blueprime/timescaledb-core';
 import {
   composeMigration,
   nonTransactionalStatements,
@@ -182,9 +179,9 @@ describe('composeMigration — filtering and identity', () => {
   });
 
   it('propagates strict mode to the filter', () => {
-    expect(() => composeMigration(typeorm, timescale, owned, { mode: 'strict' })).toThrow(
-      TimescaleError,
-    );
+    expect(
+      thrownBy(() => composeMigration(typeorm, timescale, owned, { mode: 'strict' })),
+    ).toMatchObject(refused('strict-filter'));
   });
 
   it('composes cleanly when TypeORM sees no drift', () => {
@@ -287,9 +284,9 @@ describe('review findings (#242)', () => {
       up: [{ sql: 'CREATE INDEX CONCURRENTLY "t_c_idx" ON "t" ("c")' }],
       down: [],
     };
-    expect(() => renderComposedMigrationSql(composeMigration(real, timescale, owned))).toThrow(
-      /cannot run inside a transaction/,
-    );
+    expect(
+      thrownBy(() => renderComposedMigrationSql(composeMigration(real, timescale, owned))),
+    ).toMatchObject(refused('sql-non-transactional', { side: 'up' }));
   });
 
   it('R4 P2 — a statement ending in a line comment is terminated on its own line', () => {
@@ -319,6 +316,8 @@ describe('review findings (#242)', () => {
       throw new Error('expected a throw');
     } catch (e) {
       const err = e as TimescaleError;
+      expect(err).toMatchObject(refused('sql-non-transactional'));
+      // The remedy is part of the contract: .ts alone is not a fix.
       expect(err.message).toMatch(/migrationsTransactionMode/);
       expect(err.message).toMatch(/NOT on its own a fix/);
     }
@@ -613,9 +612,9 @@ describe('rename collision — the shape the halves really emit', () => {
     } catch (e) {
       const err = e as TimescaleError;
       expect(err).toBeInstanceOf(TimescaleError);
-      expect(err.code).toBe(TimescaleErrorCode.INVALID_ARGUMENT);
-      expect(err.message).toMatch(/relation already exists/);
-      expect(err.context).toMatchObject({ side: 'up', destination: 'public.sensor_data' });
+      expect(err).toMatchObject(
+        refused('rename-onto-created-table', { side: 'up', destination: 'public.sensor_data' }),
+      );
     }
   });
 
@@ -627,6 +626,8 @@ describe('rename collision — the shape the halves really emit', () => {
       composeMigration(typeormCreatesNewName, timescaleRenames, owned);
       throw new Error('expected a throw');
     } catch (e) {
+      expect(e).toMatchObject(refused('rename-onto-created-table'));
+      // Why it refuses rather than de-duplicating is part of the contract.
       expect((e as TimescaleError).message).toMatch(/strand the original hypertable's data/);
     }
   });
@@ -664,13 +665,15 @@ describe('rename collision — the shape the halves really emit', () => {
     // NOT a claim about producer behaviour — parseTable always qualifies, so this shape does not
     // occur. It pins that the `?? defaultSchema` fallback, documented in compose.ts as deliberately
     // untested, actually catches rather than silently missing if an unqualified source ever arrives.
-    expect(() =>
-      composeMigration(
-        { up: [{ sql: 'CREATE TABLE "public"."sensor_data" ("t" int)' }], down: [] },
-        { ...timescale, up: ['ALTER TABLE "readings" RENAME TO "sensor_data";'], down: [] },
-        owned,
+    expect(
+      thrownBy(() =>
+        composeMigration(
+          { up: [{ sql: 'CREATE TABLE "public"."sensor_data" ("t" int)' }], down: [] },
+          { ...timescale, up: ['ALTER TABLE "readings" RENAME TO "sensor_data";'], down: [] },
+          owned,
+        ),
       ),
-    ).toThrow(/relation already exists/);
+    ).toMatchObject(refused('rename-onto-created-table', { destination: 'public.sensor_data' }));
   });
 
   it('allows a rename whose destination nobody creates', () => {
@@ -705,8 +708,8 @@ describe('rename collision — the shape the halves really emit', () => {
       up: ['ALTER TABLE "app"."readings" RENAME TO "sensor_data";'],
       down: [],
     };
-    expect(() => composeMigration(unqualifiedCreate, renameInApp, inApp)).toThrow(
-      /relation already exists/,
+    expect(thrownBy(() => composeMigration(unqualifiedCreate, renameInApp, inApp))).toMatchObject(
+      refused('rename-onto-created-table', { destination: 'app.sensor_data' }),
     );
     // The same rename in `public` is a different table once the default is `app`.
     const renameInPublic: GeneratedMigration = {
@@ -727,8 +730,8 @@ describe('rename collision — the shape the halves really emit', () => {
       up: ['ALTER TABLE "public"."readings" RENAME TO "sensor.data";'],
       down: [],
     };
-    expect(() => composeMigration(dottedCreate, dottedRename, owned)).toThrow(
-      /relation already exists/,
+    expect(thrownBy(() => composeMigration(dottedCreate, dottedRename, owned))).toMatchObject(
+      refused('rename-onto-created-table', { destination: 'public.sensor.data' }),
     );
   });
 });
@@ -831,10 +834,7 @@ describe('renderComposedMigrationSql (.sql) — refuses rather than degrades', (
     } catch (e) {
       const err = e as TimescaleError;
       expect(err).toBeInstanceOf(TimescaleError);
-      expect(err.code).toBe(TimescaleErrorCode.INVALID_ARGUMENT);
-      expect(err.message).toMatch(/injection surface/);
-      expect(err.message).toMatch(/Emit \.ts instead/);
-      expect(err.context).toMatchObject({ side: 'up' });
+      expect(err).toMatchObject(refused('sql-bound-parameters', { side: 'up', parameters: 1 }));
     }
     // ...while the .ts target handles the very same migration.
     expect(renderComposedMigration(composed)).toContain('["public"]');
@@ -849,7 +849,9 @@ describe('renderComposedMigrationSql (.sql) — refuses rather than degrades', (
       down: [],
     };
     const composed = composeMigration(concurrent, timescale, owned);
-    expect(() => renderComposedMigrationSql(composed)).toThrow(/cannot run inside a transaction/);
+    expect(thrownBy(() => renderComposedMigrationSql(composed))).toMatchObject(
+      refused('sql-non-transactional', { side: 'up' }),
+    );
     // The .ts target is not wrapped, so it takes it.
     expect(renderComposedMigration(composed)).toContain('CONCURRENTLY');
   });
@@ -864,7 +866,7 @@ describe('renderComposedMigrationSql (.sql) — refuses rather than degrades', (
       renderComposedMigrationSql(composed, { section: 'down' });
       throw new Error('expected a throw');
     } catch (e) {
-      expect((e as TimescaleError).context).toMatchObject({ side: 'down' });
+      expect(e).toMatchObject(refused('sql-non-transactional', { side: 'down' }));
     }
   });
 
