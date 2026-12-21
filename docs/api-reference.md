@@ -1057,14 +1057,30 @@ see [Migration engine](#migration-engine) above.
   (`TSDB_MIGRATION_REFUSED`) and names the check in `error.context.guard`; an
   auto index changing while it runs throws
   `TimescaleErrorCode.CONCURRENT_SCHEMA_CHANGE`. `INVALID_ARGUMENT` is kept for
-  arguments that are invalid in themselves. The desired-state generator
-  (`generateTimescaleMigration`), `check` and `push` still report drift they
-  cannot plan as `INVALID_ARGUMENT`. Of those, the errors `diffSchemaState`
-  raises because of the live database (a rename onto an existing hypertable, a
-  changed time dimension, space-partition drift, a live threshold or chunk
-  interval the builders cannot express, a hierarchical continuous aggregate whose
-  source is declared nowhere) carry `error.context.liveConflict`; the
-  desired-state generator's own checks against `existing` do not.
+  arguments that are invalid in themselves (and, for now, for a catalog read of
+  continuous aggregates that fails outright, which is a database failure rather
+  than a refusal).
+- The desired-state generator (`generateTimescaleMigration`) refuses the same
+  way when `existing` shows a database its declarations cannot be migrated
+  onto: `MIGRATION_REFUSED` with `context.guard` `time-dimension-changed` (an
+  existing hypertable partitioned on another time column — the same guard the
+  composed generator uses), `time-dimension-unreadable`, or
+  `cagg-source-changed` (a same-named continuous aggregate over another source,
+  or hierarchical where the declaration is not, or the reverse). When the
+  migration needs the connection's search schema — always for the composed
+  generator; for the desired-state generator only for an entity with no schema
+  of its own and no DataSource `schema` option — a NULL search schema is refused
+  as `no-usable-search-schema`; when a hypertable is placed by it, one that is
+  not a plain identifier (for example `"tenant.v2"`) is refused as
+  `unrepresentable-search-schema`.
+- `check` and `push` still report drift they cannot plan as
+  `INVALID_ARGUMENT`: they are not generating a migration, and a caller of
+  either already treats that error as "this database cannot be planned". The
+  errors `diffSchemaState` raises because of the live database (a rename onto
+  an existing hypertable, a changed time dimension, space-partition drift, a
+  live threshold or chunk interval the builders cannot express, a hierarchical
+  continuous aggregate whose source is declared nowhere) carry
+  `error.context.liveConflict`, so they can be told apart from a bad argument.
 
 ## What is not part of this API
 

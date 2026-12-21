@@ -6,7 +6,11 @@ import {
   type HypertableState,
   type SchemaStateIR,
 } from '@blueprime/timescaledb-core';
-import { connectionSearchSchema } from '../runtime/default-schema.js';
+import { hasTimescaleMetadata } from '../decorators/index.js';
+import {
+  assertRepresentableSearchSchema,
+  connectionSearchSchema,
+} from '../runtime/default-schema.js';
 import { previewPushPlan } from '../runtime/push.js';
 import { readCatalogAutoIndexes } from './auto-indexes.js';
 import { composeMigration, type ComposedMigration } from './compose.js';
@@ -28,6 +32,7 @@ import {
   type LiveIndex,
 } from './down-collisions.js';
 import { planToMigration } from './generate.js';
+import { refusalForLiveConflict } from './refusal.js';
 import { keyName, keySchema } from './sql-grammar.js';
 import { readTypeormDiff } from './typeorm-diff.js';
 import type { FilterMode } from './typeorm-filter.js';
@@ -123,7 +128,12 @@ export async function generateComposedMigration(
     options.continuousAggregates !== undefined
       ? { continuousAggregates: options.continuousAggregates }
       : {};
-  const defaultSchema = resolveComposeSchema(dataSource, options.defaultSchema);
+  let defaultSchema: string;
+  try {
+    defaultSchema = resolveComposeSchema(dataSource, options.defaultSchema);
+  } catch (error) {
+    throw refusalForLiveConflict(error);
+  }
 
   // TimescaleDB's half: the same plan `check` shows, so the two can never disagree. Ownership below
   // is derived from the SAME current/desired states the plan came from — one view of the database.
@@ -281,6 +291,22 @@ function resolveComposeSchema(dataSource: DataSource, override: string | undefin
         { defaultSchema: override, searchSchema: search },
       );
     }
+    // A hypertable with no schema of its own is converted in the search schema, which the
+    // TimescaleDB statements must then name. (The TypeORM half and the search-schema guard handle
+    // any name; only this needs a plain identifier.)
+    const placedBySearchSchema = dataSource.entityMetadatas.some(
+      (em) =>
+        typeof em.target === 'function' &&
+        hasTimescaleMetadata(em.target as abstract new (...args: never[]) => unknown) &&
+        em.schema === undefined,
+    );
+    if (placedBySearchSchema) {
+      assertRepresentableSearchSchema(
+        search,
+        'Connect with a search_path whose first existing schema is a plain identifier, or give ' +
+          'every @Hypertable entity an explicit schema.',
+      );
+    }
     return search;
   }
   if (override !== undefined && override !== '') return override;
@@ -324,26 +350,12 @@ function withSearchSchemaGuard(migration: ComposedMigration, schema: string): Co
   };
 }
 
-/**
- * The drift diff throws `INVALID_ARGUMENT` when the LIVE database conflicts with valid declarations
- * (a rename onto an existing hypertable, a changed or undeclared time dimension, space-partition
- * drift); it tags each with `context.liveConflict`. For a migration generator that is a refusal —
- * the same declarations generate fine against another database — so it is reported as one, with
- * the tag as its `context.guard`. Untagged errors (genuinely invalid declarations) pass through.
- */
+/** The live-conflict errors planning throws, as refusals (see {@link refusalForLiveConflict}). */
 async function refusingLiveConflicts<T>(planning: Promise<T>): Promise<T> {
   try {
     return await planning;
   } catch (error) {
-    const conflict = error instanceof TimescaleError ? error.context['liveConflict'] : undefined;
-    if (
-      error instanceof TimescaleError &&
-      error.code === TimescaleErrorCode.INVALID_ARGUMENT &&
-      typeof conflict === 'string'
-    ) {
-      throw refusal(conflict, error.message, { ...error.context });
-    }
-    throw error;
+    throw refusalForLiveConflict(error);
   }
 }
 

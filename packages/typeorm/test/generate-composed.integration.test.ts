@@ -535,9 +535,9 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
     await setup.query(`ALTER DATABASE ${db} SET search_path = nowhere_at_all`);
     const ds = await connect(db, [readingEntity()]);
     expect((ds.driver as unknown as { searchSchema: unknown }).searchSchema).toBeNull();
-    await expect(generate(ds, { continuousAggregates: [] })).rejects.toMatchObject({
-      code: TimescaleErrorCode.INVALID_ARGUMENT,
-    });
+    await expect(generate(ds, { continuousAggregates: [] })).rejects.toMatchObject(
+      refused('no-usable-search-schema'),
+    );
   }, 180_000);
 
   it("refuses when the auto index changes between the catalog read and TypeORM's diff", async () => {

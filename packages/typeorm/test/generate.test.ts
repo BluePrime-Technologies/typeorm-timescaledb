@@ -19,6 +19,7 @@ import {
   TimescaleError,
   TimescaleErrorCode,
 } from '../src/index.js';
+import { refused, thrownBy } from './support/refusal.js';
 
 /**
  * A database with no TimescaleDB objects yet. Most tests here assert what `up` creates and how
@@ -156,17 +157,17 @@ describe('generateTimescaleMigration', () => {
         timestamp: TS,
       }).name,
     ).toBe(`InitHypertables${TS}`);
-    expect(() =>
-      generateTimescaleMigration(ds, { existing: NOTHING_YET, name: '9 bad-name' }),
-    ).toThrow(TimescaleError);
+    expect(
+      thrownBy(() => generateTimescaleMigration(ds, { existing: NOTHING_YET, name: '9 bad-name' })),
+    ).toMatchObject({ code: TimescaleErrorCode.INVALID_ARGUMENT });
   });
 
   it('rejects a timestamp that is not a 13-digit integer (TypeORM ordering key)', () => {
     const ds = stubDataSource([{ target: Event, tableName: 'events' }]);
     for (const bad of [1, -1, 1.5, 999_999_999_999, 10_000_000_000_000]) {
-      expect(() =>
-        generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: bad }),
-      ).toThrow(TimescaleError);
+      expect(
+        thrownBy(() => generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: bad })),
+      ).toMatchObject({ code: TimescaleErrorCode.INVALID_ARGUMENT });
     }
     // a real millisecond timestamp is accepted
     expect(generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: TS }).timestamp).toBe(
@@ -179,9 +180,12 @@ describe('generateTimescaleMigration', () => {
       isInitialized: false,
       entityMetadatas: [],
     } as unknown as DataSource;
-    expect(() =>
-      generateTimescaleMigration(uninitialized, { existing: NOTHING_YET, timestamp: TS }),
-    ).toThrow(TimescaleError);
+    // A bad argument, not a refusal: it stays INVALID_ARGUMENT (#320).
+    expect(
+      thrownBy(() =>
+        generateTimescaleMigration(uninitialized, { existing: NOTHING_YET, timestamp: TS }),
+      ),
+    ).toMatchObject({ code: TimescaleErrorCode.INVALID_ARGUMENT });
   });
 
   it('returns empty statement lists when there are no hypertables', () => {
@@ -393,7 +397,9 @@ describe('planToMigration — diff Plan → GeneratedMigration bridge', () => {
   });
 
   it('rejects a non-13-digit timestamp', () => {
-    expect(() => planToMigration(samplePlan(), { timestamp: 123 })).toThrow(TimescaleError);
+    expect(thrownBy(() => planToMigration(samplePlan(), { timestamp: 123 }))).toMatchObject({
+      code: TimescaleErrorCode.INVALID_ARGUMENT,
+    });
   });
 
   it('emits empty up/down for an empty plan', () => {
@@ -676,10 +682,21 @@ describe('generateTimescaleMigration — rollback ownership (#298)', () => {
         existing,
       });
     // Attaching a refresh policy would schedule work on an unrelated aggregate.
-    expect(gen(elsewhere('public.billing_events'))).toThrow(
-      /already exists over public\.billing_events, but @ContinuousAggregate declares it over public\.reading/,
+    expect(thrownBy(gen(elsewhere('public.billing_events')))).toMatchObject(
+      refused('cagg-source-changed', {
+        view: 'public.reading_hourly_refreshed',
+        existingSource: 'public.billing_events',
+        declaredSource: 'public.reading',
+      }),
     );
-    expect(gen(elsewhere('public.reading', true))).toThrow(/already exists over public\.reading/);
+    // Same source, but the existing one is hierarchical and the declaration is not.
+    expect(thrownBy(gen(elsewhere('public.reading', true)))).toMatchObject(
+      refused('cagg-source-changed', {
+        existingSource: 'public.reading',
+        existingHierarchical: true,
+        declaredHierarchical: false,
+      }),
+    );
     expect(gen(elsewhere('public.reading'))).not.toThrow();
   });
 
@@ -830,9 +847,6 @@ describe('generateTimescaleMigration — rollback ownership (#298)', () => {
       }
       expect(thrown, JSON.stringify(bad)).toBeInstanceOf(TimescaleError);
       expect((thrown as TimescaleError).code).toBe(TimescaleErrorCode.INVALID_ARGUMENT);
-      expect((thrown as Error).message).toMatch(
-        /existing must be the SchemaStateIR introspect\(\) returns/,
-      );
     }
   });
 
@@ -856,8 +870,14 @@ describe('generateTimescaleMigration — rollback ownership (#298)', () => {
           continuousAggregates: [],
         },
       });
-    expect(generate).toThrow(TimescaleError);
-    expect(generate).toThrow(/partitioned on "created_at".*declares time column "time"/);
+    expect(thrownBy(generate)).toBeInstanceOf(TimescaleError);
+    expect(thrownBy(generate)).toMatchObject(
+      refused('time-dimension-changed', {
+        table: 'public.trades',
+        liveTimeColumn: 'created_at',
+        declaredTimeColumn: 'time',
+      }),
+    );
   });
 
   it.each([
@@ -872,8 +892,10 @@ describe('generateTimescaleMigration — rollback ownership (#298)', () => {
           continuousAggregates: [],
         },
       });
-    expect(generate).toThrow(TimescaleError);
-    expect(generate).toThrow(/time dimension could not be read/);
+    expect(thrownBy(generate)).toBeInstanceOf(TimescaleError);
+    expect(thrownBy(generate)).toMatchObject(
+      refused('time-dimension-unreadable', { table: 'public.trades', declaredTimeColumn: 'time' }),
+    );
   });
 
   it('down finds what up created by name: a same-named replacement made after up is removed too', () => {

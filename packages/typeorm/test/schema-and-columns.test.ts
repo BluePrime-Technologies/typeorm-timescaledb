@@ -9,7 +9,9 @@ import {
   HypertablePrimaryKey,
   TimeColumn,
   TimescaleError,
+  TimescaleErrorCode,
 } from '../src/index.js';
+import { refused, thrownBy } from './support/refusal.js';
 import { connectionSearchSchema, defaultSchemaOf } from '../src/runtime/default-schema.js';
 import { propertyToColumn } from '../src/runtime/column-map.js';
 import { collectRenames } from '../src/runtime/renames.js';
@@ -30,9 +32,14 @@ describe('defaultSchemaOf (#289)', () => {
     expect(() => defaultSchemaOf(connected({}, { searchSchema: null }))).toThrow(
       /no usable search schema[\s\S]*current_schema\(\) returned NULL/,
     );
-    expect(() => connectionSearchSchema(connected({}, { searchSchema: null }))).toThrow(
-      TimescaleError,
-    );
+    // Still INVALID_ARGUMENT for check/push/introspection callers, but tagged as a conflict with the
+    // database, so the migration generators can refuse it (#320).
+    expect(
+      thrownBy(() => connectionSearchSchema(connected({}, { searchSchema: null }))),
+    ).toMatchObject({
+      code: TimescaleErrorCode.INVALID_ARGUMENT,
+      context: { liveConflict: 'no-usable-search-schema' },
+    });
     // an explicit DataSource schema still wins; an unconnected stub still falls back
     expect(defaultSchemaOf(connected({ schema: 'tenant' }, { searchSchema: null }))).toBe('tenant');
     expect(defaultSchemaOf(ds({}, { searchSchema: null }))).toBe('public');
@@ -54,6 +61,7 @@ describe('defaultSchemaOf (#289)', () => {
       err = e;
     }
     expect(err).toBeInstanceOf(TimescaleError);
+    expect(err).toMatchObject(refused('no-usable-search-schema'));
     const message = (err as Error).message;
     expect(message).toMatch(/no usable search schema[\s\S]*point search_path at an existing one/);
     expect(message).toMatch(/`schema` option does not help here/);
@@ -294,5 +302,52 @@ describe('schema-less entities target the search schema (#289)', () => {
     expect(withPublic.up.find((s) => s.includes('create_hypertable'))).toContain(
       '\'"public"."embedded_reading"\'',
     );
+  });
+
+  it('refuses a search schema the generated DDL cannot name, but not when the entity does not need it (#320)', async () => {
+    for (const searchSchema of ['tenant.v2', 'tenant-v2']) {
+      const ds = await built(searchSchema);
+      expect(
+        thrownBy(() => generateTimescaleMigration(ds, { timestamp: 1700000000000 })),
+        searchSchema,
+      ).toMatchObject(refused('unrepresentable-search-schema', { searchSchema }));
+    }
+    // An explicit DataSource schema means the search schema is never consulted.
+    const configured = await built('tenant.v2');
+    (configured.options as { schema?: string }).schema = 'analytics';
+    expect(() =>
+      generateTimescaleMigration(configured, { timestamp: 1700000000000 }),
+    ).not.toThrow();
+    // Other callers are unchanged: defaultSchemaOf still returns it as is.
+    expect(defaultSchemaOf(await built('tenant.v2'))).toBe('tenant.v2');
+  });
+
+  it('composed generation refuses it only when a hypertable has no schema of its own (#320)', async () => {
+    for (const searchSchema of ['tenant.v2', 'tenant-v2', '1tenant']) {
+      const err = await generateComposedMigration(await built(searchSchema), {
+        continuousAggregates: [],
+      }).catch((e: unknown) => e);
+      expect(err, searchSchema).toMatchObject(
+        refused('unrepresentable-search-schema', { searchSchema }),
+      );
+    }
+    // Every hypertable placed explicitly: the search schema is never written into a statement, so
+    // generation gets past the check to its first database read — which this unconnected stub
+    // fails with TypeORM's own error, proving the check did not refuse it.
+    const placed = await built('tenant.v2');
+    for (const em of placed.entityMetadatas) (em as { schema?: string }).schema = 'analytics';
+    const err = await generateComposedMigration(placed, { continuousAggregates: [] }).catch(
+      (e: unknown) => e,
+    );
+    expect(err).not.toBeInstanceOf(TimescaleError);
+    expect((err as Error).message).toMatch(/Driver not Connected/);
+  });
+
+  it('refuses a connection whose search schema is NULL as MIGRATION_REFUSED, like the composed generator (#320)', async () => {
+    const ds = await built();
+    (ds.driver as unknown as { searchSchema: string | null }).searchSchema = null;
+    expect(
+      thrownBy(() => generateTimescaleMigration(ds, { timestamp: 1700000000000 })),
+    ).toMatchObject(refused('no-usable-search-schema'));
   });
 });
