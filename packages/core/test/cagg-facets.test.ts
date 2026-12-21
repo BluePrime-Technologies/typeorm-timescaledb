@@ -295,6 +295,8 @@ describe('caggFacetsEqual — public API, so hand-built literals must behave', (
       bucketWidth: 'us:3600000000',
     };
 
+    // @ts-expect-error — explicit `undefined` on optional keys is what a caller without
+    // `exactOptionalPropertyTypes` (or plain JS) can pass; this test pins that it still compares equal.
     expect(caggFacetsEqual(parsed, handBuilt)).toBe(true);
     expect(JSON.stringify(parsed) === JSON.stringify(handBuilt)).toBe(false);
   });

@@ -25,6 +25,7 @@ export type {
   GenerateComposedFileOptions,
   PushOutcome,
   PullOutcome,
+  MixOutcome,
   PullFileOptions,
 } from './commands.js';
 export { formatPlanPreview } from './format-plan.js';

@@ -25,6 +25,7 @@ const state: SchemaStateIR = {
       dimensions: [{ column: 'time', kind: 'time', chunkInterval: '1 day' }],
     },
   ],
+  continuousAggregates: [],
 };
 const owned = timescaleOwnedObjects(state);
 

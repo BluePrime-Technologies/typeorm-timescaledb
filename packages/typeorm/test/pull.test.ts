@@ -394,12 +394,10 @@ describe('pullSchema — one unreproducible identifier does not abort the whole 
         {
           table: 'public.fine',
           dimensions: [{ column: 'ts', kind: 'time', chunkInterval: '7 days' }],
-          policies: [],
         },
         {
           table: 'public.mesüres', // legal in PostgreSQL, refused by the ASCII allow-list
           dimensions: [{ column: 'ts', kind: 'time', chunkInterval: '7 days' }],
-          policies: [],
         },
       ],
       continuousAggregates: [],

@@ -524,7 +524,13 @@ describe.skipIf(!IMAGE)('M4.2 diffSchemaState — live-DB additive diff + conver
     ]);
 
     const lines: string[] = [];
-    const logger: Logger = { log: (m: string) => lines.push(m) };
+    const logger: Logger = {
+      log: (m: string) => lines.push(m),
+      // This path reports through `log`; an `error` call would be a change worth failing on.
+      error: (m: string) => {
+        throw new Error(`unexpected logger.error: ${m}`);
+      },
+    };
     const outcome = await pushCommand(ds, logger, { apply: true });
 
     expect(outcome).toBe('applied-with-drift');
@@ -545,9 +551,8 @@ describe.skipIf(!IMAGE)('M4.2 diffSchemaState — live-DB additive diff + conver
     const plan = diffSchemaState(await introspect(ds), compileDesiredState(ds));
     expect(plan.steps).toHaveLength(1);
     expect(plan.steps[0]!.operation.kind).toBe('alterColumnstoreConfig');
-    const op = plan.steps[0]!.operation as {
-      to: { orderBy: { column: string; direction: string }[] };
-    };
+    const op = plan.steps[0]!.operation;
+    if (op.kind !== 'alterColumnstoreConfig') return;
     expect(op.to.orderBy).toEqual([{ column: 'time', direction: 'DESC' }]);
 
     await runAll(

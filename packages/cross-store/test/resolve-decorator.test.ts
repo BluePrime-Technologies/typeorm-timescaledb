@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { Resolve, getResolveMetadata, CrossStoreError, CrossStoreErrorCode } from '../src/index.js';
+import {
+  Resolve,
+  getResolveMetadata,
+  CrossStoreError,
+  CrossStoreErrorCode,
+  type EntityClass,
+} from '../src/index.js';
+
+/** The first recorded `@Resolve` field, failing the test (not the typecheck) when there is none. */
+function firstMeta(cls: EntityClass) {
+  const [meta] = getResolveMetadata(cls);
+  if (meta === undefined) throw new Error(`no @Resolve metadata on ${cls.name}`);
+  return meta;
+}
 
 // Decorators are applied functionally (no experimentalDecorators needed in this package's config).
 class LedgerEntry {
@@ -28,7 +41,7 @@ describe('@Resolve / getResolveMetadata', () => {
   });
 
   it('parses a schema-qualified table (store.schema.table.column)', () => {
-    const [meta] = getResolveMetadata(Invoice);
+    const meta = firstMeta(Invoice);
     expect(meta.ref).toEqual({ store: 'canonical', table: 'billing.invoices', column: 'id' });
   });
 
@@ -38,7 +51,7 @@ describe('@Resolve / getResolveMetadata', () => {
   });
 
   it('deep-freezes the recorded metadata (cannot widen scope/validators later)', () => {
-    const [meta] = getResolveMetadata(LedgerEntry);
+    const meta = firstMeta(LedgerEntry);
     expect(Object.isFrozen(meta)).toBe(true);
     expect(Object.isFrozen(meta.scope)).toBe(true);
     expect(Object.isFrozen(meta.validators)).toBe(true);

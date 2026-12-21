@@ -38,7 +38,7 @@
   "sideEffects": false,
   "scripts": {
     "build": "tsc -b && tsc -p tsconfig.cjs.json && node ../../scripts/write-cjs-pkgjson.mjs",
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -b && tsc -p tsconfig.test.json",
     "test:unit": "vitest run --passWithNoTests --exclude '**/*.integration.test.ts'",
     "test": "vitest run --passWithNoTests",
     "prepack": "cp ../../README.md README.md"

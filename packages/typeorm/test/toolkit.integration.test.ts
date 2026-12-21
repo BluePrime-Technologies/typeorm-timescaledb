@@ -307,8 +307,8 @@ describe.skipIf(!TOOLKIT_IMAGE)('M2.2 toolkit features (toolkit image)', () => {
     const opts = ds.options as { host?: string; port?: number };
     const single = new DataSource({
       type: 'postgres',
-      host: opts.host,
-      port: opts.port,
+      ...(opts.host !== undefined && { host: opts.host }),
+      ...(opts.port !== undefined && { port: opts.port }),
       username: 'postgres',
       password: 'test',
       database: 'test',
@@ -392,11 +392,11 @@ describe.skipIf(!TOOLKIT_IMAGE)('M2.2 toolkit features (toolkit image)', () => {
     // uddsketch is approximate; assert tight monotone bands over x = [1..5].
     const [p25, p50, p75, p99] = p!.percentiles;
     expect(p25).toBeGreaterThanOrEqual(1);
-    expect(p25).toBeLessThanOrEqual(p50);
+    expect(p25).toBeLessThanOrEqual(p50!);
     expect(p50).toBeCloseTo(3, 0);
-    expect(p75).toBeGreaterThanOrEqual(p50);
+    expect(p75).toBeGreaterThanOrEqual(p50!);
     expect(p99).toBeLessThanOrEqual(5);
-    expect(p99).toBeGreaterThanOrEqual(p75);
+    expect(p99).toBeGreaterThanOrEqual(p75!);
   });
 
   it('getPercentileRanks estimates ranks (inverse of percentile)', async () => {
@@ -409,8 +409,8 @@ describe.skipIf(!TOOLKIT_IMAGE)('M2.2 toolkit features (toolkit image)', () => {
     // tie convention varies, so assert a band around the middle rather than a point.
     const [r1, r3, r5] = ranks!;
     expect(r1).toBeGreaterThanOrEqual(0);
-    expect(r1).toBeLessThanOrEqual(r3);
-    expect(r3).toBeLessThanOrEqual(r5);
+    expect(r1).toBeLessThanOrEqual(r3!);
+    expect(r3).toBeLessThanOrEqual(r5!);
     expect(r5).toBeLessThanOrEqual(1);
     expect(r3).toBeGreaterThanOrEqual(0.4);
     expect(r3).toBeLessThanOrEqual(0.7);

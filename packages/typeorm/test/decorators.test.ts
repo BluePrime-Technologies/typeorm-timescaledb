@@ -114,7 +114,10 @@ describe('hypertable decorators', () => {
       },
       () => {
         class C {}
-        Hypertable({ timeColumn: 'ts', columnstore: { orderBy: [{ column: payload }] } })(C);
+        Hypertable({
+          timeColumn: 'ts',
+          columnstore: { orderBy: [{ column: payload, direction: 'DESC' }] },
+        })(C);
         validateHypertableMetadata(getTimescaleMetadata(C)!, 'C');
       },
       () => {

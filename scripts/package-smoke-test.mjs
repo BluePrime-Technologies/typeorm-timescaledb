@@ -340,11 +340,10 @@ try {
 
   // TYPE re-exports, checked against the .d.ts a consumer actually installs.
   //
-  // This is here rather than in a test file because `packages/typeorm/tsconfig.json` has
-  // `include: ['src/**/*']` — test files are NOT typechecked, so a type-only assertion written in
-  // one is never verified by any gate. Dropping `PlanAdvisory` from the re-export produced zero
-  // errors until this check existed. Types are erased at runtime, so the shipped declaration is the
-  // only place the claim can be proven.
+  // This is here rather than in a test file because a test file typechecks against `src`, not the
+  // published `.d.ts`: dropping `PlanAdvisory` from the re-export produced zero errors until this
+  // check existed. Types are erased at runtime, so the shipped declaration is the only place the
+  // claim can be proven. (Test files themselves are typechecked since #305.)
   const typeExports = [
     'Plan',
     'PlanStep',

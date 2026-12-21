@@ -61,10 +61,14 @@ describe('toolkit helpers refuse an unsafe aggregate fragment (#300)', () => {
     const fn = /export function (\w+)\(([^)]*)\)[^{]*\{([\s\S]*?)\n\}/g;
     const unguarded: string[] = [];
     const takesAgg: string[] = [];
-    for (const m of src.matchAll(fn)) {
-      if (!/\baggExpr\s*:\s*string/.test(m[2])) continue;
-      takesAgg.push(m[1]);
-      if (!/assertSafeFragment\(aggExpr\b/.test(m[3])) unguarded.push(m[1]);
+    for (const [, name, params, body] of src.matchAll(fn)) {
+      // All three groups are mandatory in the pattern; a miss means the regex itself changed.
+      if (name === undefined || params === undefined || body === undefined) {
+        throw new Error('export-function scan lost a capture group');
+      }
+      if (!/\baggExpr\s*:\s*string/.test(params)) continue;
+      takesAgg.push(name);
+      if (!/assertSafeFragment\(aggExpr\b/.test(body)) unguarded.push(name);
     }
     expect(unguarded).toEqual([]);
     // Both directions, so the scan cannot pass vacuously: if it ever found NOTHING (a regex
