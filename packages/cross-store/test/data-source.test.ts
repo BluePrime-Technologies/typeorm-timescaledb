@@ -4,7 +4,7 @@ import type { SnapshotRow } from '../src/index.js';
 
 /** A fake SqlRunner recording queries — mirrors what TypeORM's DataSource.query returns (a row array). */
 class FakeRunner implements SqlRunner {
-  readonly calls: Array<{ sql: string; params?: readonly unknown[] }> = [];
+  readonly calls: Array<{ sql: string; params: readonly unknown[] | undefined }> = [];
   constructor(private readonly result: unknown) {}
   query(sql: string, parameters?: readonly unknown[]): Promise<unknown> {
     this.calls.push({ sql, params: parameters });

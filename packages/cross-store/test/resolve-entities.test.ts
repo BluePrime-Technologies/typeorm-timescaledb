@@ -325,7 +325,7 @@ describe('assertEntitiesUnchanged (write-path TOCTOU re-check)', () => {
         verdict: {
           check: { ref: REF, value: 'a', scope: { workspace_id: 'w1' } },
           ok: true,
-          status: 'found',
+          status: 'resolved',
         },
       },
     ];
@@ -538,7 +538,7 @@ describe('lockValidatedFields (write-path re-check→save non-atomicity, issue #
         verdict: {
           check: { ref: REF, value: 'a', scope: { workspace_id: 'w1' } },
           ok: true,
-          status: 'found',
+          status: 'resolved',
         },
       },
     ];

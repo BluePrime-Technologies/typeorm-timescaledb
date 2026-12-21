@@ -270,6 +270,7 @@ describe('review findings (#240)', () => {
             dimensions: [{ column: 'time', kind: 'time', chunkInterval: '1 day' }],
           },
         ],
+        continuousAggregates: [],
       },
       { defaultSchema: 'app' },
     );
@@ -297,6 +298,7 @@ describe('review findings (#240)', () => {
             dimensions: [{ column: 'time', kind: 'time', chunkInterval: '1 day' }],
           },
         ],
+        continuousAggregates: [],
       },
       { catalogAutoIndexes: new Map([['public.readings', ['public.readings_time_idx1']]]) },
     );
@@ -348,6 +350,7 @@ describe('review findings (#240)', () => {
             dimensions: [{ column: 'time', kind: 'time', chunkInterval: '1 day' }],
           },
         ],
+        continuousAggregates: [],
       },
       { catalogAutoIndexes: new Map([['public.readings', ['public.readings_time_idx1']]]) },
     );
@@ -659,7 +662,7 @@ describe('review findings (#240)', () => {
     // `key()` applies defaultSchema, so the ownership guard must too; otherwise unqualified DDL
     // resolving into an internal schema is classified as ordinary user DDL.
     const internalDefault = timescaleOwnedObjects(
-      { hypertables: [] },
+      { hypertables: [], continuousAggregates: [] },
       { defaultSchema: '_timescaledb_internal' },
     );
     expect(classifyTypeormStatement('DROP TABLE "_hyper_1_1_chunk"', internalDefault).verdict).toBe(
@@ -688,6 +691,7 @@ describe('review findings (#240)', () => {
           dimensions: [{ column, kind: 'time', chunkInterval: '1 day' }],
         },
       ],
+      continuousAggregates: [],
     });
 
     expect([...long.autoIndexes]).toEqual([`public.${actual}`]);
@@ -708,6 +712,7 @@ describe('review findings (#240)', () => {
           dimensions: [{ column, kind: 'time', chunkInterval: '1 day' }],
         },
       ],
+      continuousAggregates: [],
     });
     const [only] = [...long.autoIndexes];
     const bare = only!.slice('public.'.length);

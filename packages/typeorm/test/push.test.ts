@@ -518,7 +518,16 @@ describe('pushSchema / checkCommand — continuous-aggregate advisory', () => {
 
   const fakeLogger = (): { logger: Logger; lines: string[] } => {
     const lines: string[] = [];
-    return { logger: { log: (m: string) => lines.push(m) }, lines };
+    return {
+      logger: {
+        log: (m: string) => lines.push(m),
+        // These paths report through `log`; an `error` call would be a change worth failing on.
+        error: (m: string) => {
+          throw new Error(`unexpected logger.error: ${m}`);
+        },
+      },
+      lines,
+    };
   };
 
   it('warns that NOTHING was compared when the list is omitted', async () => {

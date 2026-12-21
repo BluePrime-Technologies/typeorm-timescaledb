@@ -85,9 +85,9 @@ describe('createContinuousAggregateSQL', () => {
 
   it('rejects an unknown aggregate function', () => {
     expect(() =>
-      // @ts-expect-error — not an allow-listed fn
       createContinuousAggregateSQL({
         ...base,
+        // @ts-expect-error — not an allow-listed fn
         aggregates: [{ fn: 'median', column: 'v', as: 'm' }],
       }),
     ).toThrowError(TimescaleError);
@@ -241,6 +241,7 @@ describe('addContinuousAggregatePolicySQL', () => {
         view: 'reading_hourly',
         startOffset: 'not-an-interval',
         endOffset: '1 hour',
+        scheduleInterval: '1 hour',
       }),
     ).toThrowError(TimescaleError);
     expect(() =>
@@ -259,6 +260,7 @@ describe('addContinuousAggregatePolicySQL', () => {
         view: 'v);--',
         startOffset: '1 month',
         endOffset: '1 hour',
+        scheduleInterval: '1 hour',
       }),
     ).toThrowError(TimescaleError);
     // zero-magnitude interval is rejected (a zero-width refresh window is a no-op)
@@ -267,6 +269,7 @@ describe('addContinuousAggregatePolicySQL', () => {
         view: 'reading_hourly',
         startOffset: '0 hour',
         endOffset: '0 hour',
+        scheduleInterval: '1 hour',
       }),
     ).toThrowError(TimescaleError);
   });

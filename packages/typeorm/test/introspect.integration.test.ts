@@ -482,8 +482,8 @@ describe.skipIf(!IMAGE)(
       const ht = ir.hypertables.find((h) => h.table === 'public.iso_policy');
       expect(ht).toBeDefined();
       // Normalized back to the Postgres rendering the canonicalizer understands.
-      expect(ht?.compressionPolicy?.after).toBe('7 days');
-      expect(ht?.retentionPolicy?.after).toBe('30 days');
+      expect(ht?.compressionPolicy).toMatchObject({ kind: 'compression', after: '7 days' });
+      expect(ht?.retentionPolicy).toMatchObject({ kind: 'retention', after: '30 days' });
     });
 
     it('leaves an INTEGER-time threshold untouched (never coerced to an interval)', async () => {
@@ -497,7 +497,7 @@ describe.skipIf(!IMAGE)(
 
       const ir = await introspect(ds);
       const ht = ir.hypertables.find((h) => h.table === 'public.int_policy');
-      expect(ht?.compressionPolicy?.after).toBe(500000);
+      expect(ht?.compressionPolicy).toMatchObject({ kind: 'compression', after: 500000 });
     });
   },
 );

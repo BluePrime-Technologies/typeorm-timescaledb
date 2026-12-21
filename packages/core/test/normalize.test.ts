@@ -112,7 +112,9 @@ describe('parsePolicyConfig — proc_name → logical policy, internal ids strip
       hypertable_id: 17,
     });
     expect(p).toMatchObject({ kind: 'compression', after: '3 days' });
-    expect(p.rawConfig).toBeUndefined();
+    // A managed policy carries no opaque config at all, so the internal id cannot leak through one.
+    expect(p).not.toHaveProperty('rawConfig');
+    expect(p).not.toHaveProperty('hypertable_id');
   });
 
   it('maps policy_retention', () => {
@@ -137,6 +139,7 @@ describe('parsePolicyConfig — proc_name → logical policy, internal ids strip
   it('degrades an unknown proc to unmanaged, keeping opaque config minus internal ids', () => {
     const p = parsePolicyConfig('user_backfill_job', { window: '5 min', hypertable_id: 5 });
     expect(p.kind).toBe('unmanaged');
+    if (p.kind !== 'unmanaged') return;
     expect(p.procName).toBe('user_backfill_job');
     expect(p.rawConfig).toEqual({ window: '5 min' }); // hypertable_id stripped
   });

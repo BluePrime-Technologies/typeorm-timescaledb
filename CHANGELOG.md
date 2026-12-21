@@ -291,6 +291,20 @@ out are kept as history.
 
 ### Internal
 
+- **Test files are typechecked** (#305). Each package's `typecheck` now also runs
+  `tsc -p tsconfig.test.json` (no emit, `src` + `test`), so `pnpm typecheck` and the CI
+  `lint-unit` job fail on a type error in a test, not only in `src`. Vitest strips types without
+  checking them, and 45 errors had built up: fixtures missing a field the type now requires
+  (`continuousAggregates`, a refresh policy's `scheduleInterval`, an `orderBy` direction), a
+  field that no longer exists (`policies` on a hypertable), a status literal the engine never
+  returns (`'found'` for `'resolved'`), a misplaced `@ts-expect-error`, and loggers without
+  `error`. None of them hid a failing behaviour; the refresh-policy rejection tests were checked
+  to still fail on the offset or view they name, not on the missing interval. The
+  `exitCodeForMix` test now covers all four outcomes, enforced by the type, where it listed three.
+  cross-store's typecheck lists the typeorm test helpers its integration tests import as a turbo
+  input, and `tsconfig.base.json` is a turbo global dependency, so a change to either is not
+  answered from cache. `scripts/test-typecheck.test.mjs` keeps the
+  wiring, the file coverage and those inputs from regressing.
 - **The composed migration's refusals are pure guards** (#312). The checks that were inline in the
   1,400-line `generate-composed.ts` are now pure functions in `compose-guards.ts`, over facts
   `generateComposedMigration` reads, run from one ordered `COMPOSE_GUARDS` array (plan, catalog and

@@ -41,6 +41,7 @@ describe('formatPlanPreview', () => {
         view: 'public.mv',
         startOffset: '1 month',
         endOffset: '1 hour',
+        scheduleInterval: '1 hour',
       },
       { kind: 'addCompressionPolicy', table: 'public.m', after: '7 days' },
       { kind: 'alterCompressionPolicy', table: 'public.m', from: '7 days', to: '30 days' },

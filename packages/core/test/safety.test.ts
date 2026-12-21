@@ -38,6 +38,7 @@ const CASES: ReadonlyArray<{ operation: Operation; safety: SafetyClass }> = [
       view: 'mv',
       startOffset: '1 month',
       endOffset: '1 hour',
+      scheduleInterval: '1 hour',
     },
     safety: 'online-safe', // refresh policy is a background job
   },

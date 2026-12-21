@@ -65,7 +65,14 @@ describe('exitCodeForMix — a half-clean run is not clean', () => {
   });
 
   it('has no outcome that is neither 0 nor 2', () => {
-    const all: MixOutcome[] = ['clean', 'attention', 'applied'];
+    // A Record over the union, so the test typecheck fails if an outcome is added and not listed here.
+    const every: Record<MixOutcome, true> = {
+      clean: true,
+      attention: true,
+      applied: true,
+      'applied-with-attention': true,
+    };
+    const all = Object.keys(every) as MixOutcome[];
     expect(all.map(exitCodeForMix).every((c) => c === 0 || c === 2)).toBe(true);
   });
 });
