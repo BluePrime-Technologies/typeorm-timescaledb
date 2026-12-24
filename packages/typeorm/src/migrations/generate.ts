@@ -17,8 +17,9 @@ import {
   assertTypeOrmPrimaryKeyIncludesPartitioning,
 } from '../decorators/index.js';
 import { sectionOf, type RenderSqlOptions } from './compose.js';
+import { refusal, refusalForLiveConflict } from './refusal.js';
 import { propertyToColumn } from '../runtime/column-map.js';
-import { defaultSchemaOf } from '../runtime/default-schema.js';
+import { generationDefaultSchema } from '../runtime/default-schema.js';
 
 type Ctor = abstract new (...args: never[]) => unknown;
 
@@ -170,10 +171,35 @@ export function resolveMigrationName(
  * otherwise). The emitted DDL is always schema-qualified, so it does not depend on the
  * `search_path` of whoever later runs it; generate from a connection whose search
  * schema matches the one the migration will run against, or set `schema` explicitly.
+ *
+ * @throws {TimescaleError} `MIGRATION_REFUSED` when `existing` shows a database the declarations
+ *   cannot be migrated onto, with a stable `context.guard`: `time-dimension-changed` (an existing
+ *   hypertable partitioned on another time column), `time-dimension-unreadable` (its time dimension
+ *   cannot be read), `cagg-source-changed` (a same-named continuous aggregate over another source,
+ *   or one hierarchical where the declaration is not, or the reverse), `no-usable-search-schema`
+ *   (the connection's `current_schema()` is NULL and an entity has no schema),
+ *   `unrepresentable-search-schema` (that search schema is not a plain identifier). `INVALID_ARGUMENT` for an
+ *   invalid argument: an uninitialized DataSource, a bad `name`/`timestamp`, or an `existing` that
+ *   is not a `SchemaStateIR`. Invalid declarations throw their own codes (`NO_TIME_COLUMN`,
+ *   `INVALID_HYPERTABLE_CONFIG`, ...).
  */
 export function generateTimescaleMigration(
   dataSource: DataSource,
   options: GenerateMigrationOptions = {},
+): GeneratedMigration {
+  try {
+    return generateFromDecorators(dataSource, options);
+  } catch (error) {
+    // A connection with no usable search schema is a conflict with the database, not a bad
+    // argument (see `connectionSearchSchema`): refused as `no-usable-search-schema`, as the
+    // composed generator refuses it.
+    throw refusalForLiveConflict(error);
+  }
+}
+
+function generateFromDecorators(
+  dataSource: DataSource,
+  options: GenerateMigrationOptions,
 ): GeneratedMigration {
   const { name, timestamp } = resolveMigrationName(options.name ?? 'Timescale', options.timestamp);
 
@@ -232,7 +258,7 @@ export function generateTimescaleMigration(
     // A schema-less entity is created by TypeORM in the connection's SEARCH schema, so target that,
     // not an assumed `public` (#289). The SQL builder pins a bare name to `public`, so for a
     // `public` search schema this renders exactly what the bare name always did.
-    const table = `${em.schema ?? defaultSchemaOf(dataSource)}.${em.tableName}`;
+    const table = `${em.schema ?? generationDefaultSchema(dataSource)}.${em.tableName}`;
     // The catalog key `introspect()` reports, for the ownership lookup — the same schema-qualified
     // name, so a non-public search schema is matched rather than looked up under `public`.
     const catalogKey = table;
@@ -244,8 +270,8 @@ export function generateTimescaleMigration(
     if (current !== undefined && liveTime === undefined) {
       // No readable time dimension (none reported, or only a space one): its partitioning cannot be
       // proven to match, so policies are not attached on trust.
-      throw new TimescaleError(
-        TimescaleErrorCode.INVALID_ARGUMENT,
+      throw refusal(
+        'time-dimension-unreadable',
         `${catalogKey} is already a hypertable, but its time dimension could not be read, so it ` +
           `cannot be shown to be partitioned on the declared "${toDb(timeColumn)}". Re-introspect, ` +
           'or check timescaledb_information.dimensions for the table.',
@@ -253,8 +279,10 @@ export function generateTimescaleMigration(
       );
     }
     if (liveTime !== undefined && liveTime.column !== toDb(timeColumn)) {
-      throw new TimescaleError(
-        TimescaleErrorCode.INVALID_ARGUMENT,
+      // The same conflict the drift diff tags `liveConflict: 'time-dimension-changed'` (and the
+      // composed generator refuses under that guard), so it carries the same guard here.
+      throw refusal(
+        'time-dimension-changed',
         `${catalogKey} is already a hypertable partitioned on "${liveTime.column}", but ` +
           `@Hypertable declares time column "${toDb(timeColumn)}". Policies would act on the wrong ` +
           'timestamp; migrate the table to the declared partitioning in a migration of its own first.',
@@ -387,12 +415,19 @@ export function generateTimescaleMigration(
       (currentView.source !== resolved.qualifiedSource ||
         currentView.hierarchical !== resolved.hierarchical)
     ) {
-      throw new TimescaleError(
-        TimescaleErrorCode.INVALID_ARGUMENT,
-        `continuous aggregate ${view} already exists over ${currentView.source}, but ` +
-          `@ContinuousAggregate declares it over ${resolved.qualifiedSource}. Rename one of them, or ` +
-          `drop the existing aggregate in a migration of its own first.`,
-        { view, existingSource: currentView.source, declaredSource: resolved.qualifiedSource },
+      throw refusal(
+        'cagg-source-changed',
+        `continuous aggregate ${view} already exists over ${currentView.source}` +
+          `${currentView.hierarchical ? ' (hierarchical)' : ''}, but @ContinuousAggregate declares it ` +
+          `over ${resolved.qualifiedSource}${resolved.hierarchical ? ' (hierarchical)' : ''}. Rename ` +
+          `one of them, or drop the existing aggregate in a migration of its own first.`,
+        {
+          view,
+          existingSource: currentView.source,
+          declaredSource: resolved.qualifiedSource,
+          existingHierarchical: currentView.hierarchical,
+          declaredHierarchical: resolved.hierarchical,
+        },
       );
     }
     // Per-CAGG down: DROP the view (reversed relative to `up`), but only a view `up` provably

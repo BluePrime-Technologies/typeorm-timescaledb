@@ -9,6 +9,7 @@ import {
 } from '@blueprime/timescaledb-core';
 import { describeOperation } from '../cli/format-plan.js';
 import type { CatalogAutoIndexes } from './auto-indexes.js';
+import { refusal } from './refusal.js';
 import {
   CREATE_INDEX,
   DROP_COLUMN,
@@ -184,17 +185,7 @@ export type ComposeGuard =
       readonly check: (f: ComposedFacts) => void;
     };
 
-/**
- * A refusal: generating this migration would produce one that fails on apply, loses data, or
- * misleads. `guard` is stable; the message is for people and may change.
- */
-export function refusal(
-  guard: string,
-  message: string,
-  context: Record<string, unknown> = {},
-): TimescaleError {
-  return new TimescaleError(TimescaleErrorCode.MIGRATION_REFUSED, message, { guard, ...context });
-}
+export { refusal };
 
 // ---------------------------------------------------------------------------------------------
 // Shared pure helpers.

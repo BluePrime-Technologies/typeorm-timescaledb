@@ -1,6 +1,7 @@
 import type { HypertableState } from '@blueprime/timescaledb-core';
 import type { ComposedMigration } from './compose.js';
-import { exclusionColumns, refusal, type Statement } from './compose-guards.js';
+import { exclusionColumns, type Statement } from './compose-guards.js';
+import { refusal } from './refusal.js';
 import {
   CREATE_INDEX,
   DROP_CONSTRAINT,

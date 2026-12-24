@@ -1,5 +1,9 @@
 import type { DataSource } from 'typeorm';
-import { TimescaleError, TimescaleErrorCode } from '@blueprime/timescaledb-core';
+import {
+  assertSafeIdentifier,
+  TimescaleError,
+  TimescaleErrorCode,
+} from '@blueprime/timescaledb-core';
 
 /**
  * The connection's search schema — what PostgreSQL resolves an unqualified name against and what
@@ -26,7 +30,9 @@ export function connectionSearchSchema(
       TimescaleErrorCode.INVALID_ARGUMENT,
       'The connection has no usable search schema: current_schema() returned NULL because no ' +
         `schema on its search_path exists. Unqualified tables have no target schema. ${remedy}`,
-      {},
+      // A conflict with the database, not a bad argument: the same DataSource works once the schema
+      // exists. Tagged like the drift diff's live conflicts, so the migration generators refuse it.
+      { liveConflict: 'no-usable-search-schema' },
     );
   }
   return undefined;
@@ -50,4 +56,43 @@ export function defaultSchemaOf(dataSource: DataSource): string {
   const configured = (dataSource.options as { readonly schema?: string } | undefined)?.schema;
   if (configured !== undefined && configured !== '') return configured;
   return connectionSearchSchema(dataSource) ?? 'public';
+}
+
+/**
+ * Refuse a search schema read back from the database that generated DDL cannot name — one with a
+ * dot (`"tenant.v2"`, which `schema.table` parsing splits into three parts) or outside the
+ * identifier allow-list — when a migration must write it into a schema-qualified statement. That is
+ * a conflict with the database, not a bad declaration: the same entities generate fine against a
+ * connection whose search schema is an ordinary name. Refused as `unrepresentable-search-schema`
+ * rather than surfacing later as an argument or identifier error. `remedy` is the caller's advice.
+ */
+export function assertRepresentableSearchSchema(search: string, remedy: string): string {
+  try {
+    return assertSafeIdentifier(search, 'search schema');
+  } catch {
+    throw new TimescaleError(
+      TimescaleErrorCode.MIGRATION_REFUSED,
+      `The connection's search schema ${JSON.stringify(search)} cannot be written into a generated ` +
+        'migration: it is not a plain identifier (letters, digits, _ and $, not starting with a ' +
+        `digit), so schema-qualified TimescaleDB statements cannot name it. ${remedy}`,
+      { guard: 'unrepresentable-search-schema', searchSchema: search },
+    );
+  }
+}
+
+/**
+ * {@link defaultSchemaOf} for the desired-state migration generator, which writes the schema into
+ * DDL: a search schema it cannot name is refused (see {@link assertRepresentableSearchSchema}).
+ * Consulted only for an entity with no schema of its own and no DataSource `schema` option.
+ */
+export function generationDefaultSchema(dataSource: DataSource): string {
+  const configured = (dataSource.options as { readonly schema?: string } | undefined)?.schema;
+  if (configured !== undefined && configured !== '') return configured;
+  const search = connectionSearchSchema(dataSource);
+  if (search === undefined) return 'public';
+  return assertRepresentableSearchSchema(
+    search,
+    'Connect with a search_path whose first existing schema is a plain identifier, give the ' +
+      'entity an explicit schema, or set the DataSource `schema` option.',
+  );
 }

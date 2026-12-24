@@ -51,10 +51,28 @@ out are kept as history.
   `time-dimension-changed`, `space-partition-drift`, `unexpressible-live-threshold`,
   `missing-cagg-source`; a live threshold the statement builders reject (a negative one set by
   hand) is `unexpressible-live-threshold` too, and a live job schedule they reject (kept because none
-  is declared) is `unexpressible-live-schedule` (`check`, `push` and `generateTimescaleMigration` still report them as
+  is declared) is `unexpressible-live-schedule` (`check` and `push` still report them as
   `INVALID_ARGUMENT`). Callers that branch on `code` should match the new codes; none of the composed APIs is in a release yet.
 
 ### Changed
+
+- **`generateTimescaleMigration` refuses with `TSDB_MIGRATION_REFUSED`, not `TSDB_INVALID_ARGUMENT`**
+  (#320), as the composed generator does since #312. Its refusals now throw `MIGRATION_REFUSED` with
+  a stable `context.guard`: `time-dimension-changed` (an existing hypertable partitioned on another
+  time column — the guard the composed generator uses for the same conflict),
+  `time-dimension-unreadable` (its time dimension cannot be read), `cagg-source-changed` (a
+  same-named continuous aggregate over another source, or one whose hierarchical-ness differs from
+  the declaration). Where a migration needs the connection's search schema, both
+  generators now refuse a NULL one as `no-usable-search-schema` — the underlying error keeps
+  `INVALID_ARGUMENT` for `check`, `push` and the other callers and gains
+  `context.liveConflict: 'no-usable-search-schema'` — and, where a hypertable has no schema of its own
+  (and, for this generator, there is no DataSource `schema` option), one that is not a plain
+  identifier (`"tenant.v2"`, which used to fail later as an argument or identifier error) as
+  `unrepresentable-search-schema`. The CLI
+  `generate` command reports all of them as before (exit 1, the message). `INVALID_ARGUMENT` stays
+  for invalid arguments: an uninitialized DataSource, a bad `name`/`timestamp`, or an `existing` that
+  is not a `SchemaStateIR`. None of these refusals is in a release yet (#298, #299), so no released
+  behaviour changes.
 
 - **`generate --output sql` and `pull --output sql` write one direction per file** (#298):
   `{timestamp}-{name}.sql` (up) and `{timestamp}-{name}.sql.down` (rollback), the convention
