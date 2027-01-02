@@ -105,7 +105,10 @@ function canonicalizeBucketWidth(text: string): string {
 
 /** One aggregate output column, e.g. `avg(value) AS avg_value`. */
 export interface CaggAggregateFacet {
-  /** Lower-cased function name, e.g. `avg`. */
+  /**
+   * Lower-cased function name, e.g. `avg`, prefixed with its schema when the definition qualified it
+   * (`other.avg`). A qualified aggregate is NOT the pg_catalog built-in of the same name.
+   */
   readonly fn: string;
   /** The aggregated column, or `undefined` for `count(*)`. */
   readonly column?: string;
@@ -146,6 +149,12 @@ export interface CaggFacets {
    * SELECT list carried no `AS` at all, which the server does not emit.
    */
   readonly bucketAlias?: string;
+  /**
+   * The schema `time_bucket` was qualified with, when the definition wrote one (`public` for
+   * `public.time_bucket(…)`). Absent for a bare `time_bucket(…)`. A definition read by `introspect()`
+   * always carries it; a declaration never does — see `SchemaStateIR.timescaledbSchema`.
+   */
+  readonly bucketFunctionSchema?: string;
   /** Source relation as `schema.name`, schema defaulted to `public`. Use for display, not equality. */
   readonly source: string;
   /** The source relation's name alone — what equality falls back to when a schema was not written. */
@@ -311,13 +320,67 @@ function splitTopLevel(text: string): string[] | undefined {
   return parts.map((p) => p.trim()).filter((p) => p.length > 0);
 }
 
+/*
+ * Function names may carry ONE schema qualifier. `introspect()` pins `search_path = pg_catalog,
+ * pg_temp` so the definition `pull` replays is schema-qualified, which makes the server render every
+ * function OUTSIDE pg_catalog qualified (`public.time_bucket(…)`, `public.stats_agg(…)`) and every
+ * pg_catalog built-in bare (`avg(…)`). The qualifier is therefore part of the function's identity,
+ * never discarded: `other.avg` is a different aggregate from `avg`, and treating them as one would
+ * report a converged database where there is none.
+ *
+ * - Aggregates: the qualifier is kept in `fn` (`other.avg`). A declaration only ever renders the
+ *   pg_catalog built-ins, bare, so a qualified aggregate compares unequal — which it is.
+ * - The bucket: kept in `bucketFunctionSchema`. A declaration renders `time_bucket` bare, and the
+ *   server renders the extension's own `time_bucket` qualified with the extension's schema. Only the
+ *   diff knows that schema (`SchemaStateIR.timescaledbSchema`), so reconciling the two is its job.
+ */
+
 /** `time_bucket('01:00:00'::interval, "time")` -> width + column. Also accepts `INTERVAL '1 hour'`. */
 const BUCKET_RE =
-  /^time_bucket\( ?(?:'([^']*)'::interval|INTERVAL '([^']*)') ?, ?("(?:[^"]|"")+"|[A-Za-z_][\w$]*) ?\)$/i;
+  /^(?:("(?:[^"]|"")+"|[A-Za-z_][\w$]*)\.)?time_bucket\( ?(?:'([^']*)'::interval|INTERVAL '([^']*)') ?, ?("(?:[^"]|"")+"|[A-Za-z_][\w$]*) ?\)$/i;
 
 /** `avg(value) AS avg_value`, `count(*) AS n`. Deliberately does NOT accept nested expressions. */
 const AGG_RE =
-  /^([A-Za-z_][\w$]*)\( ?(\*|"(?:[^"]|"")+"|[A-Za-z_][\w$]*) ?\) AS ("(?:[^"]|"")+"|[A-Za-z_][\w$]*)$/i;
+  /^(?:("(?:[^"]|"")+"|[A-Za-z_][\w$]*)\.)?([A-Za-z_][\w$]*)\( ?(\*|"(?:[^"]|"")+"|[A-Za-z_][\w$]*) ?\) AS ("(?:[^"]|"")+"|[A-Za-z_][\w$]*)$/i;
+
+/**
+ * Collapse every whitespace run to one space, EXCEPT inside a quoted identifier or literal.
+ *
+ * A blanket `/\s+/g` also rewrote `"My  Ext"` to `"My Ext"` — a different identifier — so a schema
+ * read back from the definition no longer equalled the one `introspect()` recorded from
+ * `pg_namespace`. Whitespace inside quotes is part of the name (or the literal) and is kept as is.
+ * Returns `undefined` when the text ends inside a quote, so the caller refuses it.
+ */
+function collapseWhitespace(text: string): string | undefined {
+  let out = '';
+  let quote: '"' | "'" | null = null;
+  let pendingSpace = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (quote !== null) {
+      out += ch;
+      if (ch === quote) {
+        if (text.charAt(i + 1) === quote)
+          out += text.charAt(++i); // doubled quote: still inside
+        else quote = null;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pendingSpace = true;
+      continue;
+    }
+    if (pendingSpace) {
+      out += ' ';
+      pendingSpace = false;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    out += ch;
+  }
+  // Ending inside a quote is malformed input, not something to read around.
+  if (quote !== null) return undefined;
+  return pendingSpace ? `${out} ` : out;
+}
 
 /**
  * Parse a rendered continuous-aggregate SELECT into its facets.
@@ -328,7 +391,9 @@ const AGG_RE =
  */
 export function extractCaggFacets(definition: string): CaggFacets | undefined {
   // Normalize whitespace and drop the terminator the server appends.
-  const sql = definition.replace(/\s+/g, ' ').trim().replace(/;$/, '').trim();
+  const collapsed = collapseWhitespace(definition);
+  if (collapsed === undefined) return undefined;
+  const sql = collapsed.trim().replace(/;$/, '').trim();
 
   // Anything beyond SELECT/FROM/GROUP BY is a shape this parser does not claim to read. Bailing
   // here is what keeps a WHERE-filtered or joined aggregate honest rather than silently mis-read.
@@ -382,8 +447,9 @@ export function extractCaggFacets(definition: string): CaggFacets | undefined {
   const bucketAliasRaw = asAt === -1 ? undefined : first.slice(asAt + ' AS '.length).trim();
   const bm = BUCKET_RE.exec(bucketExpr);
   if (bm === null) return undefined;
-  const bucketWidth = (bm[1] ?? bm[2] ?? '').trim();
-  const timeColumnRaw = bm[3];
+  const bucketSchemaRaw = bm[1];
+  const bucketWidth = (bm[2] ?? bm[3] ?? '').trim();
+  const timeColumnRaw = bm[4];
   if (bucketWidth.length === 0 || timeColumnRaw === undefined) return undefined;
 
   const groupBy: CaggGroupFacet[] = [];
@@ -392,10 +458,13 @@ export function extractCaggFacets(definition: string): CaggFacets | undefined {
   for (const item of items.slice(1)) {
     const agg = AGG_RE.exec(item);
     if (agg !== null) {
-      const [, fn, arg, alias] = agg;
+      const [, fnSchema, fn, arg, alias] = agg;
       if (fn === undefined || arg === undefined || alias === undefined) return undefined;
       aggregates.push({
-        fn: fn.toLowerCase(),
+        fn:
+          fnSchema === undefined
+            ? fn.toLowerCase()
+            : `${normaliseIdent(fnSchema)}.${fn.toLowerCase()}`,
         ...(arg === '*' ? {} : { column: normaliseIdent(arg) }),
         as: normaliseIdent(alias),
       });
@@ -426,18 +495,34 @@ export function extractCaggFacets(definition: string): CaggFacets | undefined {
   // SELECT-list alias (Postgres does allow an output-name reference, but the server re-renders it
   // as the column, which is the form this cross-check sees).
   const accountedFor = new Set(groupBy.map((g) => g.column));
+  const bucketSchema = bucketSchemaRaw === undefined ? undefined : normaliseIdent(bucketSchemaRaw);
+  const bucketKey = canonicalizeBucketWidth(bucketWidth);
+  const timeColumn = normaliseIdent(timeColumnRaw);
   for (const key of groupItems) {
     const bare = key.replace(/^\((.*)\)$/s, '$1').trim();
-    if (BUCKET_RE.test(bare)) continue; // the bucket itself
+    // A bucket-shaped key must be THE bucket — same function schema, width and column. Skipping any
+    // `time_bucket(…)` let an extra grouping key (another column, another width, another schema's
+    // function) through unaccounted for, and an extra key changes the aggregate's grain.
+    const gm = BUCKET_RE.exec(bare);
+    if (gm !== null) {
+      const sameBucket =
+        (gm[1] === undefined ? undefined : normaliseIdent(gm[1])) === bucketSchema &&
+        canonicalizeBucketWidth((gm[2] ?? gm[3] ?? '').trim()) === bucketKey &&
+        gm[4] !== undefined &&
+        normaliseIdent(gm[4]) === timeColumn;
+      if (sameBucket) continue;
+      return undefined;
+    }
     if (/^\d+$/.test(bare)) continue; // an unexpanded positional reference
     if (accountedFor.has(normaliseIdent(bare))) continue;
     return undefined;
   }
 
   return {
-    bucketWidth: canonicalizeBucketWidth(bucketWidth),
-    timeColumn: normaliseIdent(timeColumnRaw),
+    bucketWidth: bucketKey,
+    timeColumn,
     ...(bucketAliasRaw === undefined ? {} : { bucketAlias: normaliseIdent(bucketAliasRaw) }),
+    ...(bucketSchema === undefined ? {} : { bucketFunctionSchema: bucketSchema }),
     source: source.canonical,
     sourceName: source.name,
     sourceSchemaExplicit: source.schemaExplicit,
@@ -478,6 +563,7 @@ export function caggFacetsEqual(a: CaggFacets, b: CaggFacets): boolean {
     a.bucketWidth !== b.bucketWidth ||
     a.timeColumn !== b.timeColumn ||
     (a.bucketAlias ?? undefined) !== (b.bucketAlias ?? undefined) ||
+    (a.bucketFunctionSchema ?? undefined) !== (b.bucketFunctionSchema ?? undefined) ||
     !sourceEqual ||
     a.groupBy.length !== b.groupBy.length ||
     a.aggregates.length !== b.aggregates.length

@@ -229,6 +229,32 @@ export function compilePlan(plan: Plan): CompiledPlan {
   return { up, down };
 }
 
+/**
+ * Reconcile a schema-qualified `time_bucket` with the bare one a declaration renders.
+ *
+ * `introspect()` reads definitions under a pinned `search_path` (#325), so the database side always
+ * names `<extension schema>.time_bucket(…)` while the declared side writes `time_bucket(…)` and lets
+ * the server resolve it — to the extension's function. So a BARE bucket is resolved to the recorded
+ * extension schema, and a qualified one is left exactly as written: `public.time_bucket` then equals
+ * the declaration, and `evil.time_bucket` does not, whatever it is called.
+ *
+ * With NO recorded extension schema (a hand-built IR) a qualified bucket cannot be reconciled either
+ * way, so the facets are withheld and the caller reports `not-compared` rather than guessing. A bare
+ * one stays bare, which is how both sides compared before the pin.
+ */
+function reconcileBucketFunction(
+  facets: CaggFacets | undefined,
+  timescaledbSchema: string | undefined,
+): CaggFacets | undefined {
+  if (facets === undefined) return undefined;
+  if (timescaledbSchema === undefined) {
+    return facets.bucketFunctionSchema === undefined ? facets : undefined;
+  }
+  return facets.bucketFunctionSchema === undefined
+    ? { ...facets, bucketFunctionSchema: timescaledbSchema }
+    : facets;
+}
+
 /** Name the facets that differ, so the advisory says WHAT changed rather than merely that it did. */
 function describeCaggDelta(current: CaggFacets, desired: CaggFacets): string {
   const parts: string[] = [];
@@ -239,6 +265,13 @@ function describeCaggDelta(current: CaggFacets, desired: CaggFacets): string {
   }
   if (current.timeColumn !== desired.timeColumn) {
     parts.push(`time column "${current.timeColumn}" vs "${desired.timeColumn}"`);
+  }
+  if ((current.bucketFunctionSchema ?? undefined) !== (desired.bucketFunctionSchema ?? undefined)) {
+    const fn = (f: CaggFacets): string =>
+      f.bucketFunctionSchema === undefined
+        ? 'time_bucket'
+        : `${f.bucketFunctionSchema}.time_bucket`;
+    parts.push(`bucket function ${fn(current)} in the database vs ${fn(desired)} declared`);
   }
   // Renaming an output column is drift — the view's public shape changed — so the message has to be
   // able to say so, or a renamed bucket falls through to the useless "the facets differ".
@@ -962,8 +995,14 @@ function diffContinuousAggregates(
     // server returns an unchanged aggregate with the interval reformatted, quoting stripped, the
     // layout reindented and `GROUP BY 1, 2` EXPANDED into full expressions. `extractCaggFacets`
     // exists because normalising that last one requires parsing the SELECT anyway.
-    const currentFacets = extractCaggFacets(c.definition);
-    const desiredFacets = extractCaggFacets(d.definition);
+    const currentFacets = reconcileBucketFunction(
+      extractCaggFacets(c.definition),
+      current.timescaledbSchema,
+    );
+    const desiredFacets = reconcileBucketFunction(
+      extractCaggFacets(d.definition),
+      current.timescaledbSchema,
+    );
 
     if (currentFacets === undefined || desiredFacets === undefined) {
       // A shape the parser does not read. Exactly as informative as before — never a guess.

@@ -113,4 +113,12 @@ export interface SchemaStateIR {
   /** The TimescaleDB version the state was read against / is pinned to — the introspection view
    * shapes differ across releases, so a diff must only compare states read under the same pin. */
   readonly timescaledbVersion?: string;
+  /**
+   * The schema the `timescaledb` extension is installed in (usually `public`), as read by
+   * `introspect()`. Its definitions are read under a pinned `search_path`, so TimescaleDB's own
+   * functions come back qualified (`public.time_bucket(…)`) while a declaration renders them bare;
+   * the diff uses this to tell the extension's `time_bucket` from a same-named impostor. Absent on a
+   * desired-side or hand-built IR.
+   */
+  readonly timescaledbSchema?: string;
 }
