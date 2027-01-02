@@ -88,8 +88,9 @@ function readingEntity(options: ReadingOptions = {}): Ctor {
   Hypertable({
     chunkInterval: '1 day',
     ...(options.space === true && { spacePartition: { column: 'sensorId', partitions: 4 } }),
+    // No retention policy: adding one is refuse-by-default since #324 (no policy = infinite
+    // retention), so a composed migration refuses it; these tests are about the composition.
     columnstore: { segmentBy: ['sensorId'], compressAfter: '7 days' },
-    retention: { dropAfter: '3650 days' },
   })(Reading);
   TimeColumn()(p, 'time');
   HypertablePrimaryKey()(p, 'time');

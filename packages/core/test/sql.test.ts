@@ -512,10 +512,12 @@ describe('policy alters never silently re-enable a paused job (Codex review, #30
       [ret, 'policy_retention'],
       [comp, 'policy_compression'],
     ] as const) {
-      // The guard runs FIRST: before the remove, never after the new (enabled) job exists.
+      // The guard runs FIRST: before the remove, never after the new (enabled) job exists. A
+      // retention alter also checks the live threshold next (#324) — covered in its own block.
+      const removeAt = proc === 'policy_retention' ? 2 : 1;
       expect(stmt.up[0]).toContain(`proc_name = '${proc}'`);
       expect(stmt.up[0]).toContain('AND NOT scheduled) THEN RAISE EXCEPTION');
-      expect(stmt.up[1]).toMatch(/remove_(retention|columnstore)_policy/);
+      expect(stmt.up[removeAt]).toMatch(/remove_(retention|columnstore)_policy/);
       expect(stmt.down[0]).toContain('AND NOT scheduled) THEN RAISE EXCEPTION');
     }
   });
@@ -534,5 +536,93 @@ describe('policy alters never silently re-enable a paused job (Codex review, #30
         scheduleInterval: "1 day'); DROP TABLE x; --",
       }),
     ).toThrow();
+  });
+});
+
+describe('a retention alter re-checks the live threshold at apply time (#324)', () => {
+  const stale = (sql: string): boolean => sql.includes('IS DISTINCT FROM (INTERVAL');
+
+  it('up checks live drop_after equals `from`, after the paused-job check and before the remove', () => {
+    const { up } = alterRetentionPolicySQL({ table: 'public.m', from: '365 days', to: '30 days' });
+    expect(up[0]).toContain('AND NOT scheduled');
+    expect(stale(up[1]!)).toBe(true);
+    expect(up[1]).toContain(
+      "proc_name = 'policy_retention' AND hypertable_schema = 'public' AND hypertable_name = 'm'",
+    );
+    expect(up[1]).toContain(`IS DISTINCT FROM (INTERVAL '365 days')::text THEN RAISE EXCEPTION`);
+    expect(up[2]).toMatch(/remove_retention_policy/);
+    expect(up[3]).toMatch(/add_retention_policy/);
+    expect(up).toHaveLength(4);
+  });
+
+  it('a restoring down checks live drop_after equals `to` before putting `from` back', () => {
+    const { down } = alterRetentionPolicySQL({
+      table: 'public.m',
+      from: '365 days',
+      to: '30 days',
+    });
+    expect(down[0]).toContain('AND NOT scheduled');
+    expect(down[1]).toContain(`IS DISTINCT FROM (INTERVAL '30 days')::text THEN RAISE EXCEPTION`);
+    expect(down[2]).toMatch(/remove_retention_policy/);
+    expect(down[3]).toContain("INTERVAL '365 days'");
+  });
+
+  it('compares structurally, reads only a string drop_after, and raises on a missing policy', () => {
+    const [, guard] = alterRetentionPolicySQL({
+      table: 'public.m',
+      from: '1 month',
+      to: '7 days',
+    }).up;
+    // `interval::text` keeps months/days apart — `=` would call 1 month and 30 days equal.
+    expect(guard).toContain('live::interval::text IS DISTINCT FROM');
+    expect(guard).toContain(
+      "CASE WHEN jsonb_typeof(config->'drop_after') = 'string' THEN config->>'drop_after' END",
+    );
+    // NOT FOUND leaves `live` NULL, which raises.
+    expect(guard).toContain('IF live IS NULL OR');
+    expect(guard).toContain("COALESCE(live, '(no retention policy)')");
+  });
+
+  it('quotes the threshold and table as literals (no injection through the guard)', () => {
+    const [, guard] = alterRetentionPolicySQL({
+      table: 'public.m',
+      from: '02:00:00',
+      to: '1 hour',
+    }).up;
+    expect(guard).toContain("(INTERVAL '02:00:00')::text");
+    expect(guard).toContain(`'"public"."m"'`);
+  });
+
+  it('a declining down (it would shorten) has nothing to guard', () => {
+    const { down } = alterRetentionPolicySQL({
+      table: 'public.m',
+      from: '30 days',
+      to: '365 days',
+    });
+    expect(down.some(stale)).toBe(false);
+    expect(down.join('\n')).toMatch(/RAISE NOTICE/);
+  });
+
+  it('a schedule-only alter keeps the threshold, so it carries no threshold guard', () => {
+    const stmt = alterRetentionPolicySQL({
+      table: 'public.m',
+      from: '90 days',
+      to: '90 days',
+      scheduleInterval: '6 hours',
+    });
+    expect([...stmt.up, ...stmt.down].some(stale)).toBe(false);
+  });
+
+  it('a compression alter is unchanged: no threshold guard', () => {
+    const stmt = alterCompressionPolicySQL({ table: 'public.m', from: '7 days', to: '30 days' });
+    expect([...stmt.up, ...stmt.down].some(stale)).toBe(false);
+  });
+
+  it('a month pair that can shorten in both directions declines on down as well (#324)', () => {
+    // 30 days -> 1 month may shorten (a month can be 28 days); restoring 30 days may shorten too
+    // (a month can be 31). Down used to restore because the up was "shortening".
+    const { down } = alterRetentionPolicySQL({ table: 'public.m', from: '30 days', to: '1 month' });
+    expect(down.join('\n')).not.toMatch(/add_retention_policy/);
+    expect(down.join('\n')).toMatch(/not reverting the retention threshold/);
   });
 });

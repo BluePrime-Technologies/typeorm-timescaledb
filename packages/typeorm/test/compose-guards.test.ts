@@ -323,6 +323,29 @@ describe('plan stage', () => {
       thrownBy(() => assertNoRefusedSteps(facts({ steps: [lengthen, shorten] }))),
     ).toMatchObject(refused('refused-step', { steps: ['alterRetentionPolicy'] }));
   });
+
+  it('refuses adding a retention policy: no policy is infinite retention (#324)', () => {
+    const add = step({
+      kind: 'addRetentionPolicy',
+      table: 'public.readings',
+      dropAfter: '30 days',
+    });
+    expect(thrownBy(() => assertNoRefusedSteps(facts({ steps: [add] })))).toMatchObject(
+      refused('refused-step', { steps: ['addRetentionPolicy'] }),
+    );
+  });
+
+  it('refuses 30 days -> 1 month: a month can be 28 days (#324)', () => {
+    const monthly = step({
+      kind: 'alterRetentionPolicy',
+      table: 'public.readings',
+      from: '30 days',
+      to: '1 month',
+    });
+    expect(thrownBy(() => assertNoRefusedSteps(facts({ steps: [monthly] })))).toMatchObject(
+      refused('refused-step', { steps: ['alterRetentionPolicy'] }),
+    );
+  });
 });
 
 describe('catalog stage', () => {

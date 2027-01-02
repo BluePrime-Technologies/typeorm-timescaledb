@@ -41,7 +41,13 @@ class Reading {
   @Column({ type: 'double precision', nullable: true })
   value!: number | null;
 }
-Hypertable({ chunkInterval: '1 day', retention: { dropAfter: '90 days' } })(Reading);
+// The hypertable's own policy is a columnstore (compression) policy. It was a retention policy
+// until #324: adding one is refuse-by-default now (no policy = infinite retention), so `generate`
+// refuses to write it. Ownership works the same for every policy kind.
+Hypertable({
+  chunkInterval: '1 day',
+  columnstore: { segmentBy: ['sensorId'], compressAfter: '7 days' },
+})(Reading);
 TimeColumn()(Reading.prototype, 'time');
 HypertablePrimaryKey()(Reading.prototype, 'time');
 HypertablePrimaryKey()(Reading.prototype, 'sensorId');
@@ -168,12 +174,12 @@ describe.skipIf(!IMAGE)('generated down never removes what up did not create (#2
       await run(ds, first.up);
       expect(await views(ds)).toEqual(['reading_hourly']);
       const before = await policies(ds);
-      expect(before).toHaveLength(2); // hourly refresh + readings retention
+      expect(before).toHaveLength(2); // hourly refresh + readings compression
 
       // Second migration declares both aggregates. Only reading_daily (and its policy) is new.
       const second = await generate(ds, [ReadingHourly, ReadingDaily]);
       expect(second.up.join('\n')).not.toContain('"reading_hourly"');
-      expect(second.up.join('\n')).not.toContain('add_retention_policy');
+      expect(second.up.join('\n')).not.toContain('add_columnstore_policy');
       await run(ds, second.up);
       expect(await views(ds)).toEqual(['reading_daily', 'reading_hourly']);
       expect(await policies(ds)).toHaveLength(3);
@@ -269,14 +275,12 @@ describe.skipIf(!IMAGE)('generated down never removes what up did not create (#2
     const dev = await freshDatabase();
     const prod = await freshDatabase();
     try {
-      const migration = await generate(dev, []); // hypertable + retention policy, both new on dev
+      const migration = await generate(dev, []); // hypertable + compression policy, both new on dev
       await run(prod, (await generate(prod, [])).up); // prod already has both
       const before = await policies(prod);
-      expect(before).toEqual(['policy_retention:readings']);
+      expect(before).toEqual(['policy_compression:readings']);
 
-      await expect(runAtomically(prod, migration.up)).rejects.toThrow(
-        /retention policy already exists/i,
-      );
+      await expect(runAtomically(prod, migration.up)).rejects.toThrow(/policy already exists/i);
       expect(await policies(prod)).toEqual(before);
     } finally {
       await dev.destroy();

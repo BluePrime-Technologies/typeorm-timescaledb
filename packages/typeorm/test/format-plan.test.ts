@@ -15,9 +15,12 @@ describe('formatPlanPreview', () => {
     const text = formatPlanPreview(plan);
     expect(text).toContain('Drift detected — 2 operation(s)');
     expect(text).toContain('1. [online-safe] rename hypertable public.old_events -> public.events');
+    // #324: adding a retention policy shortens retention from infinite, so it is refuse-by-default,
+    // and the preview a user reads before --allow-refused has to say so and why.
     expect(text).toContain(
-      '2. [online-safe] add retention policy on public.events (drop after 90 days)',
+      '2. [refuse-by-default] add retention policy on public.events (drop after 90 days)',
     );
+    expect(text).toContain('shortens retention from infinite to drop_after 90 days');
     // the classifier's reason text is surfaced, not just the kind
     expect(text).toContain('catalog-only metadata change');
   });

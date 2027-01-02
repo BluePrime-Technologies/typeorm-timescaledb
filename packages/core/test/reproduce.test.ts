@@ -46,7 +46,9 @@ function cagg(overrides: Partial<ContinuousAggregateState> = {}): ContinuousAggr
 const EXPECTED_SAFETY: Record<string, string> = {
   createHypertable: 'one-way',
   addColumnstorePolicy: 'one-way',
-  addRetentionPolicy: 'online-safe',
+  // #324: a reproduced retention policy is still an add, and adding one shortens retention from
+  // infinite. `pull` reproduces what a database already has and does not gate on this class.
+  addRetentionPolicy: 'refuse-by-default',
   createContinuousAggregateRaw: 'one-way',
   addContinuousAggregatePolicy: 'online-safe',
 };

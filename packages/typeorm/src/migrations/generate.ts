@@ -1,6 +1,7 @@
 import type { DataSource, MigrationInterface, QueryRunner } from 'typeorm';
 import { resolveContinuousAggregates } from '../runtime/cagg-resolve.js';
 import {
+  classifyOperation,
   compileOperation,
   compileOperations,
   TimescaleError,
@@ -18,6 +19,7 @@ import {
 } from '../decorators/index.js';
 import { sectionOf, type RenderSqlOptions } from './compose.js';
 import { refusal, refusalForLiveConflict } from './refusal.js';
+import { assertNoRefusedSteps } from './compose-guards.js';
 import { propertyToColumn } from '../runtime/column-map.js';
 import { generationDefaultSchema } from '../runtime/default-schema.js';
 
@@ -135,6 +137,13 @@ export function resolveMigrationName(
  *   3. `add_retention_policy` if `retention` is set,
  * then each declared continuous aggregate and its refresh policy.
  *
+ * **Retention is refused.** Step 3 is classified `refuse-by-default` — with no policy every chunk
+ * is kept, so adding one shortens retention from infinite (#324) — and a committed migration cannot
+ * carry an opt-in, so a migration that would add a retention policy throws `MIGRATION_REFUSED`
+ * (guard `refused-step`) instead, so step 3 never appears in a generated migration. A table whose
+ * policy {@link GenerateMigrationOptions.existing} already lists emits nothing for it, and is fine.
+ * Adopt a retention policy with `push --apply --allow-refused`, or a hand-written migration.
+ *
  * **The `down` contract.** `down` undoes, in reverse order, only what `up` provably created:
  *   - hypertable and columnstore conversions are never reverted (that would drop or decompress
  *     data) — `down` emits a `RAISE NOTICE` instead;
@@ -233,6 +242,9 @@ function generateFromDecorators(
   const asserted = existing !== undefined;
   const ownedDown = (own: readonly string[], what: string, ident: string): readonly string[] =>
     asserted ? own : [unprovenOwnershipNotice(what, ident)];
+  // Every hypertable operation, so a step classified refuse-by-default is refused once, listing all
+  // of them, before anything is returned (#324).
+  const planned: Operation[] = [];
 
   for (const em of hypertables) {
     const meta = getTimescaleMetadata(em.target as Ctor);
@@ -385,6 +397,7 @@ function generateFromDecorators(
       });
     }
 
+    planned.push(...operations.map((o) => o.op));
     const statements = compileOperations(operations.map((o) => o.op)).map((st, i) => {
       const what = operations[i]!.what;
       return what === undefined ? st : { ...st, down: ownedDown(st.down, what, catalogKey) };
@@ -393,6 +406,14 @@ function generateFromDecorators(
     // Reverse builder order so the most-recently-applied change is undone first.
     for (const st of [...statements].reverse()) down.push(...st.down);
   }
+
+  // A committed migration must not carry a step that needs an explicit opt-in to run — the same
+  // refusal, with the same guard, as `generate --with-typeorm`. Today that is adding a retention
+  // policy: no policy means infinite retention, so adding one is a shortening (#324).
+  assertNoRefusedSteps({
+    advisories: [],
+    steps: planned.map((operation) => ({ operation, ...classifyOperation(operation) })),
+  });
 
   // Continuous aggregates, after the hypertables (a CAGG needs its source to exist).
   // Their `up` is appended after the hypertable `up`; their `down` is prepended before it.

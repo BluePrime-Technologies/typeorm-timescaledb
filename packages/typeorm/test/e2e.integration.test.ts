@@ -10,13 +10,17 @@ import {
   Hypertable,
   TimeColumn,
   HypertablePrimaryKey,
+  applyDirect,
   createTimescale,
   createTimescaleMigration,
   generateTimescaleMigration,
   introspect,
+  pushSchema,
   TimescaleError,
   type GeneratedMigration,
+  type Plan,
 } from '../src/index.js';
+import { refused, thrownBy } from './support/refusal.js';
 
 type EntityClass = new (...args: never[]) => object;
 
@@ -134,7 +138,22 @@ describe.skipIf(!IMAGE)('deep E2E against real TimescaleDB', () => {
   // already exists, and a `down` that owns nothing (#298).
   const applied = new WeakMap<DataSource, GeneratedMigration>();
 
+  // Entities that declare a retention policy go through push with its opt-in: adding a retention
+  // policy is refuse-by-default since #324 (no policy = infinite retention), so `generate` refuses
+  // to write it. `applyDown` then reverts the plan that was pushed.
+  const pushed = new WeakMap<DataSource, Plan>();
+
   async function applyUp(ds: DataSource): Promise<void> {
+    const declaresRetention = ds.entityMetadatas.some((em) => em.target === Reading);
+    if (declaresRetention) {
+      const result = await pushSchema(ds, {
+        apply: true,
+        allowRefused: true,
+        continuousAggregates: [],
+      });
+      pushed.set(ds, result.plan);
+      return;
+    }
     const migration = generateTimescaleMigration(ds, {
       timestamp: TS,
       existing: await introspect(ds),
@@ -149,6 +168,11 @@ describe.skipIf(!IMAGE)('deep E2E against real TimescaleDB', () => {
   }
 
   async function applyDown(ds: DataSource): Promise<void> {
+    const plan = pushed.get(ds);
+    if (plan !== undefined) {
+      await applyDirect(ds, plan, { direction: 'down', allowRefuseByDefault: true });
+      return;
+    }
     const migration = applied.get(ds);
     if (migration === undefined) throw new Error('applyDown before applyUp');
     const qr = ds.createQueryRunner();
@@ -164,6 +188,15 @@ describe.skipIf(!IMAGE)('deep E2E against real TimescaleDB', () => {
   it('full lifecycle: data, chunks, compression (correct cross-boundary queries), retention', async () => {
     const ds = await open([Reading], ['reading']);
     try {
+      // #324: the committed-migration route refuses the retention add outright.
+      expect(
+        thrownBy(() =>
+          generateTimescaleMigration(ds, {
+            timestamp: TS,
+            existing: { hypertables: [], continuousAggregates: [] },
+          }),
+        ),
+      ).toMatchObject(refused('refused-step', { steps: ['addRetentionPolicy'] }));
       await applyUp(ds);
 
       // Pause this hypertable's policy background jobs so the MANUAL compress_chunk / drop_chunks

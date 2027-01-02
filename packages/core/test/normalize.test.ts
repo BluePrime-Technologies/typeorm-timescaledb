@@ -8,6 +8,7 @@ import {
   policiesEqual,
   normalizeCaggDefinition,
   caggDefinitionsEqual,
+  isShortening,
 } from '../src/normalize.js';
 
 describe('canonicalizeInterval — matches Postgres interval equality (30-day month, 24-hour day)', () => {
@@ -247,5 +248,80 @@ describe('assertParsableInterval', () => {
     );
     expect(assertParsableInterval('1 hour', 'x', { positive: true })).toBe('1 hour');
     expect(assertParsableInterval('00:30:00', 'x', { positive: true })).toBe('00:30:00');
+  });
+});
+
+describe('isShortening — month thresholds are compared conservatively (#324)', () => {
+  it('day/time-only thresholds compare exactly, as before', () => {
+    expect(isShortening('90 days', '30 days')).toBe(true);
+    expect(isShortening('30 days', '90 days')).toBe(false);
+    expect(isShortening('1 day', '24 hours')).toBe(false);
+    expect(isShortening('24 hours', '1 day')).toBe(false);
+    expect(isShortening('2 hours', '01:59:59')).toBe(true);
+  });
+
+  it('structurally identical thresholds are never shortening', () => {
+    expect(isShortening('1 month', '1 mons')).toBe(false);
+    expect(isShortening('1 year', '12 months')).toBe(false);
+  });
+
+  it('30 days <-> 1 month shortens in BOTH directions (a month is 28 to 31 days)', () => {
+    expect(isShortening('30 days', '1 month')).toBe(true);
+    expect(isShortening('1 month', '30 days')).toBe(true);
+  });
+
+  it('trading months against days is never provably longer, whatever the margin', () => {
+    // A month's elapsed length moves with the session's UTC offset, and PostgreSQL accepts POSIX
+    // zone specs whose offsets differ by days — so no day count is safely "more than a month".
+    expect(isShortening('28 days', '1 month')).toBe(true);
+    expect(isShortening('25 days', '1 month')).toBe(true);
+    expect(isShortening('1 month', '31 days')).toBe(true);
+    expect(isShortening('1 month', '60 days')).toBe(true);
+    expect(isShortening('360 days', '1 year')).toBe(true);
+    expect(isShortening('1 year', '400 days')).toBe(true);
+  });
+
+  it('a year is 365 to 366 days when months move alone', () => {
+    expect(isShortening('1 year', '13 months')).toBe(false);
+    expect(isShortening('13 months', '1 year')).toBe(true);
+  });
+
+  it('whole months compare against each other by their bounds', () => {
+    expect(isShortening('1 month', '2 months')).toBe(false);
+    expect(isShortening('2 months', '1 month 30 days')).toBe(true);
+    expect(isShortening('6 months', '1 year')).toBe(false);
+  });
+
+  it('a difference moving months, days and clock time the same way needs no margin', () => {
+    // PostgreSQL subtracts months, then days, then time; every step is monotonic.
+    expect(isShortening('1 month', '2 months 1 hour')).toBe(false);
+    expect(isShortening('1 month', '1 month 1 day')).toBe(false);
+    expect(isShortening('1 month 1 day', '2 months 2 days')).toBe(false);
+    expect(isShortening('2 months 1 hour', '1 month')).toBe(true);
+    expect(isShortening('1 month 1 day', '1 month')).toBe(true);
+    expect(isShortening('-1 months', '0 days')).toBe(false);
+    expect(isShortening('0 days', '-1 months')).toBe(true);
+  });
+
+  it('months traded against clock time are never provably longer (Codex review)', () => {
+    // 28 days is 672 hours, but one month back across a spring-forward change is 671 elapsed hours;
+    // a custom POSIX zone can move the offset by days.
+    expect(isShortening('672 hours', '1 month')).toBe(true);
+    expect(isShortening('600 hours', '1 month')).toBe(true);
+    expect(isShortening('1 month', '745 hours')).toBe(true);
+    expect(isShortening('1 month', '1000 hours')).toBe(true);
+  });
+
+  it('boundary trades a DST gap can tip are shortening (Codex review)', () => {
+    // New York, 2023-04-12 12:00: 1 mon 24:00:00 back is 11 March 11:00, 32 days back is 12:00.
+    expect(isShortening('1 mon 24:00:00', '32 days')).toBe(true);
+    // New York, 2025-03-10 02:30: 1 year back lands in the 2024 gap and resolves to 03:30.
+    expect(isShortening('366 days', '1 year 1 day')).toBe(true);
+  });
+
+  it('an unparseable threshold is unprovable, never "not shortening"', () => {
+    expect(isShortening('not-an-interval', '30 days')).toBeUndefined();
+    expect(isShortening('30 days', 'every month')).toBeUndefined();
+    expect(isShortening('', '1 day')).toBeUndefined();
   });
 });
