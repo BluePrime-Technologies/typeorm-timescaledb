@@ -123,12 +123,12 @@ describe('expandMatrix (GitHub semantics)', () => {
   it('expands an integration-style matrix (3 axes + 3 non-merging includes) to 11 cells', () => {
     const cells = expandMatrix({
       node: [22, 24],
-      typeorm: ['0.3.20', '1.0.0'],
+      typeorm: ['0.3.31', '1.1.0'],
       timescaledb: ['2.18.0-pg16', '2.29.1-pg17'],
       include: [
-        { node: 22, typeorm: '1.0.0', timescaledb: '2.19.0-pg16' },
-        { node: 22, typeorm: '1.0.0', timescaledb: '2.26.0-pg17' },
-        { node: 22, typeorm: '1.0.0', timescaledb: '2.29.1-pg18' },
+        { node: 22, typeorm: '1.1.0', timescaledb: '2.19.0-pg16' },
+        { node: 22, typeorm: '1.1.0', timescaledb: '2.26.0-pg17' },
+        { node: 22, typeorm: '1.1.0', timescaledb: '2.29.1-pg18' },
       ],
     });
     expect(cells).toHaveLength(11);

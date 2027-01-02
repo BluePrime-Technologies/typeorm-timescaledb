@@ -18,6 +18,11 @@ updates:
         patterns: ['*']
     commit-message:
       prefix: 'chore(ci)'
+    # Wait a week after a release before proposing it. A compromised release is usually found and
+    # pulled within days; a cooldown keeps it out of a PR in that window. Version updates only:
+    # Dependabot SECURITY updates are not delayed by this.
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: npm
     directory: /
@@ -34,6 +39,9 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: 'chore(deps)'
+    # Same one-week cooldown as the actions entry above; security updates are not delayed.
+    cooldown:
+      default-days: 7
     # Only widen a manifest range when the new version does not already satisfy it. The default
     # (`auto`) rewrites the range too, which for a PUBLISHED package silently narrows what
     # consumers may install: #238 took `@blueprime/timescaledb-core`'s `"zod": "^4.0.0"` to

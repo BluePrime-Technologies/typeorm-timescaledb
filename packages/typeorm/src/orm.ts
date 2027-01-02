@@ -11,7 +11,7 @@
  * Scope: this re-exports the surface relevant to a TimescaleDB (Postgres) project. The
  * MongoDB-only decorators (`ObjectIdColumn`, `@Entity` ObjectID flavors) are intentionally
  * excluded — they have no meaning against Postgres. Every name below is verified present in
- * both supported peer ranges (`^0.3.20 || ^1.0.0`).
+ * both supported peer ranges (`^0.3.31 || ^1.1.0`).
  */
 export {
   // entity + columns

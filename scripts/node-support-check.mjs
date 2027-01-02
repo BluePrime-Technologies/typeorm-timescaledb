@@ -181,7 +181,7 @@ await run(
     coreTarball,
     typeormTarball,
     crossStoreTarball,
-    'typeorm@0.3.20',
+    'typeorm@0.3.31',
     'pg@8',
     'reflect-metadata@0.2.2',
     // Peers of the ./nestjs entrypoint, so it is exercised on this runtime too.

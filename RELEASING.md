@@ -8,8 +8,11 @@ workflow then publishes both packages to npm.
 1. Create/confirm the **`@blueprime`** npm org (owns `@blueprime/timescaledb-core`).
 2. Pick an auth method for the `release` workflow:
    - **Automation token (recommended — reliable today):** create a granular npm automation
-     token scoped to both packages and add it as the repo secret **`NPM_TOKEN`**. The
-     workflow still emits npm **provenance** via `id-token: write`.
+     token scoped to both packages and add it as the repo secret **`NPM_TOKEN`**. The `publish`
+     job also has `id-token: write` and passes `--provenance`, which npm documents as working
+     with token auth ([Generating provenance statements][npm-provenance]: npm ≥ 9.5.0, a
+     GitHub-hosted runner, `id-token: write`, and a public `repository` in `package.json` that
+     matches this repository).
    - **Trusted Publishing (tokenless OIDC):** add a trusted publisher for **both** packages
      → GitHub Actions, repo `BluePrime-Technologies/typeorm-timescaledb`, workflow
      `release.yml`, and leave `NPM_TOKEN` unset. Tokenless publishing needs npm ≥ 11.5.1; the
@@ -44,14 +47,43 @@ Do not publish release copy that presents planned features as shipped functional
    git tag v0.1.0        # must equal the package version
    git push origin v0.1.0
    ```
-3. The `release` workflow runs in two jobs. **`build`** (read-only token, no OIDC) verifies the
+3. The `release` workflow runs four jobs. **`build`** (read-only token, no OIDC) verifies the
    tag is on `main` and matches the package versions, runs the malware guard, then the same gates
    CI runs — format, version claims, lint, build, typecheck, unit tests and the package smoke test
    — and packs the two tarballs. **`publish`** (the only job with `id-token: write`) checks out and
    installs nothing: it downloads those tarballs, checks each one's layout and the `name` and
    `version` npm will read from it against the tag (refusing a missing, extra or mismatched tarball before publishing anything),
-   and `npm publish`es **core first**, then **typeorm-timescaledb**, with provenance. Packing
+   and `npm publish`es **core first**, then **typeorm-timescaledb**, with `--provenance`. Packing
    rewrites the `workspace:^` core dependency to `^<core version>`.
+
+   The other two guard that publish:
+
+   - **`rebuild`** (read-only, no cache) builds the same commit again on its own runner — install,
+     build and `pnpm pack` only, no tests, lint or smoke run — and uploads its tarballs. Before
+     publishing anything, `publish` lists every file in each tarball with its SHA-256 and refuses
+     unless the list equals the rebuild's exactly. Each list is read twice, by the workflow's own
+     strict tar reader and by the tar library bundled with npm, and the two must agree, so a
+     tarball cannot show the check one file and npm another. So a step in `build` that changed `dist/` after
+     it was built, or a restored cache, cannot reach npm unseen. (Neither build job restores a
+     dependency cache; both install from the registry.) It does not catch a dependency that
+     tampers with every build identically — the lockfile, the malware guard and dependency review
+     stand there.
+   - **`provenance`** (read-only, no secrets, installs nothing) runs after `publish`. For each
+     package it fetches `https://registry.npmjs.org/-/npm/v1/attestations/<name>@<version>` and the
+     version's registry entry — eight attempts with backoff between them (about five minutes of
+     waiting, more if requests time out) while npm propagates them — and fails
+     the release unless: npm serves the tarball `publish` verified (`dist.integrity`); there is
+     exactly one SLSA provenance attestation; its **signed** statement names that package and
+     version with that tarball's SHA-512, this repository, this tag, this workflow file and this
+     commit, built on a GitHub-hosted runner; and its signature verifies — with the `sigstore`
+     library npm bundles — as a certificate issued to this workflow at this tag
+     (`https://github.com/<repo>/.github/workflows/release.yml@refs/tags/v…`).
+
+   A red `provenance` job means the packages **are already on npm** but their provenance could not
+   be verified — it is missing or wrong, or the registry or Sigstore could not be reached. Do not
+   announce the release until you know which. A transient outage: re-run the failed job. Missing or
+   wrong provenance: a re-run of the tag skips versions already published, so it cannot add
+   provenance to them; fix the cause and cut a patch release.
 
 ## Releasing `@blueprime/cross-store` (independent version line)
 
@@ -66,17 +98,34 @@ git tag cross-store-v0.1.0   # must equal packages/cross-store version
 git push origin cross-store-v0.1.0
 ```
 
-It has the same two-job shape. The `build` job verifies the tag is on `main` and matches the
+It has the same shape (`build`, `rebuild`, `publish`, `provenance`). The `build` job verifies the tag is on `main` and matches the
 cross-store version, runs the same gates, and packs the tarball; packing rewrites its `workspace:^`
 core dependency to `^<the core version in the repo at that commit>` — the REPO's version, not
 necessarily one that is published. So the `publish` job first checks the tarball's packed name and
 version against the tag, then that the range resolves on npm, refusing if it does not (release core
-with its `v*` tag first), and only then publishes with provenance.
+with its `v*` tag first), and only then publishes with `--provenance`; the `rebuild` comparison
+and the `provenance` check work exactly as for the main release.
 Idempotent — re-run the tag if it half-fails.
 
 On 0.x a caret range pins the minor (`^0.8.0` is `>=0.8.0 <0.9.0`), so a cross-store cut against
 core 0.8 and a `typeorm-timescaledb` 0.9 still install two copies of core, and `instanceof
 TimescaleError` does not hold across them. Cut a cross-store release after each core minor.
+
+## Provenance: what the published versions actually have
+
+**No version published so far has an npm provenance attestation** — not `typeorm-timescaledb` or
+`@blueprime/timescaledb-core` up to 0.8.0, and not `@blueprime/cross-store` up to 0.2.2. The
+attestations endpoint returns 404 for every one of them, although the release workflow passed
+`--provenance` on its command line. Earlier revisions of this file said the workflow
+"emits npm provenance"; that was a description of the flag, not of the result, and nothing checked
+it. The cause: those releases ran `pnpm --filter <pkg> publish --provenance`. `--filter` makes
+that a recursive publish, and pnpm 10.12.1's recursive path rebuilds the argument list it hands to
+`npm publish` from `--tag`, `--registry`, `--access`, `--dry-run` and `--otp` only, so
+`--provenance` was dropped before npm saw it (the 0.8.0 log has no "Signed provenance statement"
+notice). The workflow now calls
+`npm publish <tarball> --provenance` directly (npm 11, Node 24), and the `provenance` job turns a
+missing attestation into a failed release instead of a silent gap. The first release cut with this
+workflow is the first one that can be verified; check its npm page shows provenance.
 
 ## If a release half-publishes
 
@@ -115,3 +164,5 @@ ever hit it manually, the fix is the same one-liner, authenticated as the publis
   the CI gates listed above (not the Docker integration matrix). (Adding `publint` and
   `@arethetypeswrong/cli` to catch exports-map regressions the smoke test can miss is a tracked
   follow-up — they are NOT wired yet.)
+
+[npm-provenance]: https://docs.npmjs.com/generating-provenance-statements

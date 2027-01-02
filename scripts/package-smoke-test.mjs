@@ -156,7 +156,7 @@ try {
       coreTarball,
       typeormTarball,
       crossStoreTarball,
-      'typeorm@0.3.20',
+      'typeorm@0.3.31',
       'pg@8',
       'reflect-metadata@0.2.2',
       '@nestjs/common@11',

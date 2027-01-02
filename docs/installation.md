@@ -9,7 +9,7 @@ npm install typeorm-timescaledb typeorm pg reflect-metadata
 ## Requirements
 
 - Node `^20.19.0 || >=22.12.0`. Node 20 is **deprecated** (end of life 2026-04-30) and support is removed in 0.10.0; the CLI warns when it runs on it.
-- TypeORM `^0.3.20 || ^1.0.0`.
+- TypeORM `^0.3.31 || ^1.1.0`.
 - TimescaleDB `>= 2.18`.
 - PostgreSQL driver package such as `pg`.
 - `reflect-metadata` loaded once by the application.

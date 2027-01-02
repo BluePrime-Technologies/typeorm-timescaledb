@@ -96,7 +96,7 @@ introspection, and T-Digest percentiles:
 
 All of the above are covered by unit tests and real-TimescaleDB integration on the CI matrix
 (TimescaleDB 2.18.0 / 2.19.0 / 2.26.0 / 2.29.1 across PostgreSQL 16, 17 and 18; Node 22/24;
-TypeORM 0.3.20/1.0.0).
+TypeORM 0.3.31/1.1.0, the floors of the supported range).
 
 ## Shipped in 0.5.0
 
@@ -194,7 +194,7 @@ The following platform claims are safe to use when they match package metadata
 and CI:
 
 - TimescaleDB `>= 2.18`.
-- TypeORM `^0.3.20 || ^1.0.0`.
+- TypeORM `^0.3.31 || ^1.1.0`.
 - Node `^20.19.0 || >=22.12.0`. Node 20 is **deprecated** (end of life 2026-04-30) and support is removed in 0.10.0; the CLI warns when it runs on it.
 - NestJS peers are optional and support the ranges declared in
   `packages/typeorm/package.json`.

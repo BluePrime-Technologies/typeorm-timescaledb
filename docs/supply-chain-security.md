@@ -18,7 +18,8 @@ The package should be trusted through a combination of:
 - dependency review on pull requests;
 - OpenSSF Scorecard visibility;
 - package smoke tests for published package shape;
-- npm provenance on release publishes;
+- npm provenance on release publishes, verified after publishing (no version published before
+  this check existed has provenance; see `RELEASING.md`);
 - private vulnerability reporting.
 
 No single check is enough on its own. Treat these as overlapping controls.
@@ -57,10 +58,15 @@ When Dependency Review fails:
 
 ## npm provenance
 
-The release workflow publishes packages with npm provenance enabled.
+The release workflows publish with `--provenance`, and a `provenance` job then
+fails the release unless npm serves an attestation for each package that names
+this repository, the release tag, the workflow, and the exact tarball published.
+Versions published before that check existed (up to 0.8.0, and
+`@blueprime/cross-store` up to 0.2.2) have **no** provenance, although their
+workflow passed the flag — see `RELEASING.md`.
 
-For each public release, maintainers should verify that npm displays provenance
-for both published packages:
+For each public release, maintainers should still confirm that npm displays
+provenance for the published packages:
 
 - `typeorm-timescaledb`;
 - `@blueprime/timescaledb-core`.
@@ -70,11 +76,15 @@ The release workflow is designed so releases come from reviewed `main` commits:
 - releases are triggered by `v*` tags;
 - the tag must point to a commit that is on `main`;
 - package versions must match the release tag;
-- packages are published with `--provenance`;
-- the release workflow requests `id-token: write` for trusted publishing/OIDC.
+- the tarballs published are compared file by file with an independent rebuild
+  of the same commit, each read both by a strict parser and by the tar library
+  npm bundles, which must agree;
+- packages are published with `--provenance`, and the attestation is verified
+  after publishing;
+- only the `publish` job requests `id-token: write`.
 
-If npm provenance is missing for a release, treat that release as needing manual
-review before promoting it publicly.
+If npm provenance is missing for a release, the workflow fails; treat that
+release as needing manual review before promoting it publicly.
 
 ## Branch protection confirmation
 
@@ -129,7 +139,7 @@ Before cutting a public release, confirm:
 - package smoke tests passed;
 - no unexpected dependency review findings are open;
 - package versions match the release tag;
-- npm provenance will be emitted by the release workflow;
+- the release workflow's `provenance` job passed (npm provenance verified);
 - the generated package contents are expected;
 - release notes/changelog are accurate;
 - security-sensitive changes were reviewed by a maintainer.

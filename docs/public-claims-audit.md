@@ -312,7 +312,7 @@ Recommended wording:
 
 - Keep the claim.
 
-### TypeORM `^0.3.20 || ^1.0.0` support
+### TypeORM `^0.3.31 || ^1.1.0` support
 
 Status: supported.
 
@@ -321,7 +321,7 @@ Evidence:
 - `README.md` states the supported peer range.
 - `packages/typeorm/package.json` declares the same TypeORM peer dependency.
 - `.github/workflows/ci.yml` runs the integration matrix against TypeORM
-  `0.3.20` and `1.0.0`.
+  `0.3.31` and `1.1.0`, the floors of each supported line.
 
 Recommended wording:
 
@@ -388,8 +388,11 @@ Status: supported as workflow capability.
 
 Evidence:
 
-- `.github/workflows/release.yml` grants `id-token: write` for npm provenance
-  and publishes with `--provenance`.
+- `.github/workflows/release.yml` grants `id-token: write` for npm provenance,
+  publishes with `--provenance`, and its `provenance` job fails the release if
+  the attestation is missing or does not match the workflow and tarball.
+- No version published before that job existed has provenance (up to 0.8.0;
+  `@blueprime/cross-store` up to 0.2.2).
 - `RELEASING.md` documents npm provenance, trusted publishing, tag validation,
   sequential package publishing, and idempotent re-runs.
 
