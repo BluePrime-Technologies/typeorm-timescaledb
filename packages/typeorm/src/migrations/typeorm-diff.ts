@@ -77,13 +77,13 @@ export async function readTypeormDiff(dataSource: DataSource): Promise<TypeormDi
   }
 
   // Guard the boundary rather than let a bare TypeError escape. Every driver in the supported peer
-  // range (`^0.3.20 || ^1.0.0`) has this, so reaching here means an unsupported driver, and saying
+  // range (`^0.3.31 || ^1.1.0`) has this, so reaching here means an unsupported driver, and saying
   // so beats "createSchemaBuilder is not a function" from inside a library the user did not call.
   if (typeof dataSource.driver?.createSchemaBuilder !== 'function') {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
       `The configured driver exposes no createSchemaBuilder(), so TypeORM's schema diff cannot be ` +
-        `read. This package supports typeorm ^0.3.20 || ^1.0.0 on postgres.`,
+        `read. This package supports typeorm ^0.3.31 || ^1.1.0 on postgres.`,
       { driver: dataSource.options?.type },
     );
   }

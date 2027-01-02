@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { DataSource } from 'typeorm';
 import { TimescaleError, TimescaleErrorCode } from '@blueprime/timescaledb-core';
@@ -150,6 +151,13 @@ describe('readTypeormDiff', () => {
       () => readTypeormDiff(stubDs([], [], { driver: false })),
       { driver: 'postgres' },
     );
-    expect(err.message).toMatch(/\^0\.3\.20 \|\| \^1\.0\.0/);
+    // The range the message names is the peer range this package declares, not a copy that drifts.
+    const manifest = JSON.parse(
+      readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+    ) as { peerDependencies: { typeorm: string } };
+    expect(manifest.peerDependencies.typeorm).toBe('^0.3.31 || ^1.1.0');
+    expect(err.message).toContain(
+      `supports typeorm ${manifest.peerDependencies.typeorm} on postgres`,
+    );
   });
 });

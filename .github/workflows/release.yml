@@ -39,7 +39,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          cache: pnpm
+          # No dependency cache in a job whose output is published. A tag run can restore caches
+          # saved by runs on the default branch, so anything that could write one there (CI,
+          # a compromised dependency in it) could change what gets packed. A release installs
+          # from the registry, every time.
+          package-manager-cache: false
 
       # Only publish tags that point at a commit on main (releases come from reviewed main).
       - name: Verify tag is on main
@@ -105,11 +109,50 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # An INDEPENDENT rebuild of the same commit, compared file for file with the tarballs `build`
+  # uploads before anything is published. It shares nothing with `build` except the commit and the
+  # lockfile: its own runner, no dependency cache, and only install + build + pack — no tests, lint
+  # or smoke run, so a test-time dependency that rewrote dist/ in `build` would make the two differ.
+  # It does not defend against a dependency that tampers with every build the same way; the
+  # lockfile, the malware guard and dependency review are what stand there.
+  rebuild:
+    name: independent rebuild (no cache, no tests)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: sh scripts/malware-guard.sh .
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      # The same `pnpm pack` the package smoke test runs, so the two are comparable.
+      - name: Pack the rebuild
+        run: |
+          mkdir -p rebuild-tarballs
+          pnpm --dir packages/core pack --pack-destination "$PWD/rebuild-tarballs"
+          pnpm --dir packages/typeorm pack --pack-destination "$PWD/rebuild-tarballs"
+          ls -l rebuild-tarballs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rebuild-tarballs
+          path: rebuild-tarballs/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
   # Publishes the tarballs the build job verified. It checks out nothing and installs nothing, so
   # no repository or dependency code runs while the publish credentials exist.
   publish:
     name: publish to npm
-    needs: build
+    needs: [build, rebuild]
+    outputs:
+      version: ${{ steps.verified.outputs.version }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -123,6 +166,7 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+          package-manager-cache: false
       - name: Require an npm that supports trusted publishing
         run: |
           V=$(npm --version)
@@ -134,6 +178,10 @@ jobs:
         with:
           name: release-tarballs
           path: release-tarballs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rebuild-tarballs
+          path: rebuild-tarballs
 
       # The build job checked the tag against the REPOSITORY's package.json files, before install and
       # build ran. A compromised build dependency could still rewrite a manifest after that check, and
@@ -144,22 +192,9 @@ jobs:
         id: verified
         run: |
           TAG="${GITHUB_REF_NAME#v}"
-          verify() { # <expected package name> <output key> <matching files...>
-            NAME=$1; KEY=$2; shift 2
-            if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
-              echo "::error::expected exactly one $NAME tarball, found: $*"; exit 1
-            fi
-            # Layout first, as an ALLOW-list. npm extracts with the first path component STRIPPED,
-            # whatever it is, then normalises the rest — so `other/package.json`, `./package/x` vs
-            # `package/package/x`, and `package//x` vs `package/x` each made a second entry land on
-            # an already-checked file (all reproduced with npm's own pacote/tar). Rather than
-            # recognise bad shapes one at a time, accept only one: `package/` + segments joined by
-            # single `/`, each non-empty, not `.` or `..`, no backslash or NUL; a single trailing `/`
-            # only on a directory; only regular files and directories; every remainder unique.
-            # The headers are read HERE, raw — name, ustar prefix, pax/GNU long names and typeflag
-            # — because a host `tar -t` listing tidies names and reinterprets types, which is
-            # exactly what this check must not do. Anything it does not understand is refused.
-            if ! node -e '
+          # The layout check (used in verify below) — it also writes a content manifest to
+          # argv[2]: `<hex path> <sha256>` per regular file, sorted, for the rebuild comparison.
+          LAYOUT='
               const buf = require("zlib").gunzipSync(require("fs").readFileSync(process.argv[1]));
               const refuse = (why, what) => {
                 console.error(why + ": " + JSON.stringify(what));
@@ -182,6 +217,14 @@ jobs:
               const field = (b) => {
                 const z = b.indexOf(0);
                 return b.subarray(0, z < 0 ? b.length : z);
+              };
+              // A fixed-width NAME field: anything after a NUL must be NUL padding (a field filled
+              // to the last byte has no NUL, which POSIX allows). The tar npm uses
+              // can keep bytes after the first NUL, so a name x NUL LF was x here and x LF to npm.
+              const nameField = (b, what) => {
+                const z = b.indexOf(0);
+                if (z >= 0 && !b.subarray(z).every((x) => x === 0)) refuse("bytes after NUL in " + what, b.toString("hex"));
+                return field(b);
               };
               // Numeric header fields, byte by byte: optional leading ASCII spaces, ASCII octal
               // digits, then only ASCII space or NUL. Nothing is trimmed or decoded first —
@@ -206,26 +249,55 @@ jobs:
               };
               const PAX_KEYS = new Set(["path", "mtime", "atime", "ctime", "uid", "gid", "uname", "gname"]);
               const seen = new Set();
+              const files = [];
               let off = 0;
               let longName;
               for (;;) {
                 if (off + 512 > buf.length) refuse("truncated archive", off);
                 const h = buf.subarray(off, off + 512);
-                if (h.every((b) => b === 0)) break;
+                // End of archive is TWO zero blocks, then nothing but zero padding. The tar npm uses
+                // reads on past a single zero block, so stopping at one would leave later
+                // entries unchecked (and out of the content manifest) yet extracted (Codex, #327).
+                if (h.every((b) => b === 0)) {
+                  const next = buf.subarray(off + 512, off + 1024);
+                  if (next.length !== 512 || !next.every((b) => b === 0)) refuse("lone zero block", off);
+                  if (!buf.subarray(off + 1024).every((b) => b === 0)) refuse("data after end of archive", off);
+                  break;
+                }
                 let sum = 0;
                 for (let k = 0; k < 512; k++) sum += k >= 148 && k < 156 ? 32 : h[k];
                 if (sum !== octal(h.subarray(148, 156), "checksum")) refuse("bad checksum", off);
+                // Only POSIX ustar headers, magic AND version ("ustar" NUL "00"), as every
+                // packer of these packages writes them. The tar npm uses ignores the name prefix of
+                // any other header, so accepting one let this parser and npm disagree about a path.
+                if (h.subarray(257, 265).toString("latin1") !== "ustar\u000000") {
+                  refuse("not a POSIX ustar header", h.subarray(257, 265).toString("hex"));
+                }
                 const type = h[156] === 0 ? "0" : String.fromCharCode(h[156]);
+                // Every other numeric field npm decodes: one it cannot decode makes it skip the entry.
+                for (const [a, b, w] of [[100, 108, "mode"], [108, 116, "uid"], [116, 124, "gid"], [136, 148, "mtime"]]) {
+                  octal(h.subarray(a, b), w);
+                }
                 const size = octal(h.subarray(124, 136), "size");
+                // Shapes npm reads differently from this parser, refused (Codex, #327): npm treats a
+                // directory as size 0 whatever it declares, so a declared size would hide the next
+                // entries from this check; npm ignores metadata records over 1 MiB, so a large
+                // long-name record would name a file differently here; and a link name has no
+                // business on a regular file, a directory or a name record.
+                if (type === "5" && size !== 0) refuse("directory with a nonzero size", off);
+                if (type === "x" && size > 65536) refuse("oversized extended header", off);
+                // GNU long names are refused outright: the packers of these packages write PAX for
+                // long paths, and the tar npm uses reads a malformed GNU record differently.
+                if (type === "L") refuse("GNU long-name header", off);
+                // Every header names something; npm rejects a nameless one and then reads its
+                // body as more headers, which this parser would have consumed as metadata.
+                if (nameField(h.subarray(0, 100), "name").length === 0) refuse("header with no name", off);
+                if (!h.subarray(157, 257).every((b) => b === 0)) refuse("unexpected link name", off);
                 if (off + 512 + size > buf.length) refuse("truncated entry", off);
                 const data = buf.subarray(off + 512, off + 512 + size);
                 off += 512 + Math.ceil(size / 512) * 512;
-                if (type === "x" || type === "L") {
+                if (type === "x") {
                   if (longName !== undefined) refuse("stacked extended headers", off);
-                  if (type === "L") {
-                    longName = field(data);
-                    continue;
-                  }
                   // PAX records are "<len> <key>=<value>\n" where <len> counts BYTES of the
                   // whole record, so they are walked on the Buffer and each value decoded alone —
                   // slicing a decoded string by that length broke on any multibyte path.
@@ -238,6 +310,9 @@ jobs:
                     const end = p + len;
                     if (end > data.length || data[end - 1] !== 0x0a) refuse("bad pax record", p);
                     const rec = data.subarray(sp + 1, end - 1);
+                    // The tar npm uses splits PAX data on newlines, so a newline inside a value would be
+                    // a second record to npm and part of a value here (Codex, #327).
+                    if (rec.includes(0x0a)) refuse("newline inside a pax record", p);
                     const eq = rec.indexOf(0x3d);
                     if (eq < 1) refuse("bad pax record", p);
                     const key = decode(rec.subarray(0, eq), "pax key");
@@ -248,9 +323,8 @@ jobs:
                   if (longName === undefined) longName = null;
                   continue;
                 }
-                const ustar = field(h.subarray(257, 263)).toString("latin1") === "ustar";
-                const prefix = ustar ? field(h.subarray(345, 500)) : Buffer.alloc(0);
-                const name = field(h.subarray(0, 100));
+                const prefix = nameField(h.subarray(345, 500), "prefix");
+                const name = nameField(h.subarray(0, 100), "name");
                 const base = prefix.length ? Buffer.concat([prefix, Buffer.from("/"), name]) : name;
                 const bytes = Buffer.isBuffer(longName) ? longName : base;
                 longName = undefined;
@@ -269,10 +343,81 @@ jobs:
                 const key = restBytes.toString("hex");
                 if (seen.has(key)) refuse("duplicate path", raw);
                 seen.add(key);
+                // The content manifest: one line per regular file, keyed on the same raw bytes.
+                if (type === "0") files.push(key + " " + require("crypto").createHash("sha256").update(data).digest("hex"));
               }
               if (longName !== undefined) refuse("extended header with no entry", off);
-            ' "$1"; then
-              echo "::error::$1 has an entry that is not a unique canonical package/ file or directory"; exit 1
+              require("fs").writeFileSync(process.argv[2], files.sort().join("\n") + "\n");
+            '
+          # The same manifest, read by the tar library npm itself bundles (strict, any warning fatal).
+          # The check above must agree with it entry for entry: every difference between the two
+          # readers found in review was a way to show this check one file and npm another.
+          NPMTAR='
+              const [tarDir, file, out] = process.argv.slice(1);
+              const tar = require(tarDir);
+              const crypto = require("crypto");
+              const files = [];
+              const fail = (m) => {
+                console.error("npm tar: " + m);
+                process.exit(1);
+              };
+              tar.t({
+                file,
+                sync: true,
+                strict: true,
+                onwarn: (code, msg) => fail(code + " " + msg),
+                onentry: (e) => {
+                  if (e.type !== "File" && e.type !== "Directory") fail("unexpected " + e.type + " " + e.path);
+                  if (!e.path.startsWith("package/")) fail("outside package/ " + e.path);
+                  if (e.type === "File") {
+                    const h = crypto.createHash("sha256");
+                    e.on("data", (d) => h.update(d));
+                    e.on("end", () => files.push(Buffer.from(e.path.slice(8), "utf8").toString("hex") + " " + h.digest("hex")));
+                  }
+                  e.resume();
+                },
+              });
+              require("fs").writeFileSync(out, files.sort().join("\n") + "\n");
+            '
+          verify() { # <expected package name> <output key> <matching files...>
+            NAME=$1; KEY=$2; shift 2
+            if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+              echo "::error::expected exactly one $NAME tarball, found: $*"; exit 1
+            fi
+            # Layout first, as an ALLOW-list. npm extracts with the first path component STRIPPED,
+            # whatever it is, then normalises the rest — so `other/package.json`, `./package/x` vs
+            # `package/package/x`, and `package//x` vs `package/x` each made a second entry land on
+            # an already-checked file (all reproduced with npm's own pacote/tar). Rather than
+            # recognise bad shapes one at a time, accept only one: `package/` + segments joined by
+            # single `/`, each non-empty, not `.` or `..`, no backslash or NUL; a single trailing `/`
+            # only on a directory; only regular files and directories; every remainder unique.
+            # The headers are read HERE, raw — name, ustar prefix, pax path records and typeflag
+            # — because a host `tar -t` listing tidies names and reinterprets types, which is
+            # exactly what this check must not do. Anything it does not understand is refused.
+            REBUILT="rebuild-tarballs/${1#release-tarballs/}"
+            if [ ! -f "$REBUILT" ]; then
+              echo "::error::the independent rebuild produced no ${1#release-tarballs/}"; exit 1
+            fi
+            mkdir -p manifests
+            TARLIB="$(dirname "$(dirname "$(realpath "$(command -v npm)")")")/node_modules/tar"
+            for T in "$1" "$REBUILT"; do
+              M="manifests/$KEY.${T%%/*}"
+              if ! node -e "$LAYOUT" "$T" "$M"; then
+                echo "::error::$T has an entry that is not a unique canonical package/ file or directory"; exit 1
+              fi
+              if ! node -e "$NPMTAR" "$TARLIB" "$T" "$M.npm" || ! cmp -s "$M" "$M.npm"; then
+                echo "::error::$T does not read the same with the tar npm uses as with this check"
+                [ -f "$M.npm" ] && { diff "$M" "$M.npm" || true; }
+                exit 1
+              fi
+            done
+            # Contents, not just shape: every file path and its SHA-256 must equal the rebuild's.
+            # The rebuild ran on its own runner with no cache and no tests, lint or smoke run, so a
+            # build-job step that altered dist/ after building, or a poisoned cache, shows up here.
+            if ! cmp -s "manifests/$KEY.release-tarballs" "manifests/$KEY.rebuild-tarballs"; then
+              echo "::error::$1 does not match the independent rebuild, file for file (paths are hex):"
+              diff "manifests/$KEY.release-tarballs" "manifests/$KEY.rebuild-tarballs" || true
+              exit 1
             fi
             # Then the manifest npm itself will publish, read with npm's bundled pacote: the code npm
             # runs when it publishes a tarball, not a second opinion of what is inside.
@@ -289,6 +434,10 @@ jobs:
           set -- release-tarballs/*
           if [ "$#" -ne 2 ]; then
             echo "::error::expected 2 tarball(s) in the artifact, found $#: $*"; exit 1
+          fi
+          set -- rebuild-tarballs/*
+          if [ "$#" -ne 2 ]; then
+            echo "::error::expected 2 tarball(s) from the independent rebuild, found $#: $*"; exit 1
           fi
           verify @blueprime/timescaledb-core core release-tarballs/blueprime-timescaledb-core-*.tgz
           verify typeorm-timescaledb typeorm release-tarballs/typeorm-timescaledb-*.tgz
@@ -335,3 +484,111 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           TGZ: ${{ steps.verified.outputs.typeorm_tgz }}
           V: ${{ steps.verified.outputs.version }}
+
+  # Fails the release if what npm now serves has no provenance, or provenance that does not tie it
+  # to THIS workflow run's repository, tag and tarballs. Passing `--provenance` proved nothing:
+  # every version published so far came from a workflow that passed it, and none of them has an
+  # attestation. Runs in its own job with a read-only token and no secrets, after publish exits.
+  provenance:
+    name: verify npm provenance
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-tarballs
+          path: release-tarballs
+      - name: Require a verified provenance attestation for each published tarball
+        env:
+          V: ${{ needs.publish.outputs.version }}
+          WORKFLOW_PATH: .github/workflows/release.yml
+        run: |
+          # The statement checks, then the signature over that same statement, verified with the
+          # sigstore library npm itself bundles (as the publish job uses npm's pacote) against the
+          # certificate identity this workflow run signs with. Exit 3 = "not there yet": retried.
+          SIGSTORE="$(dirname "$(dirname "$(realpath "$(command -v npm)")")")/node_modules/sigstore"
+          CHECK='
+            const fs = require("fs");
+            const [att, doc, name, version, tgz, repo, ref, sha, path, sigstore] = process.argv.slice(1);
+            const fail = (why, code = 1) => {
+              console.error((code === 3 ? "" : "::error::") + name + "@" + version + ": " + why);
+              process.exit(code);
+            };
+            const want = require("crypto").createHash("sha512").update(fs.readFileSync(tgz)).digest("hex");
+            const served = JSON.parse(fs.readFileSync(doc, "utf8")).dist?.integrity;
+            if (served !== "sha512-" + Buffer.from(want, "hex").toString("base64")) {
+              fail("npm serves " + served + ", which is not the tarball this workflow verified");
+            }
+            const SLSA = "https://slsa.dev/provenance/v1";
+            const slsa = (JSON.parse(fs.readFileSync(att, "utf8")).attestations ?? []).filter(
+              (a) => a.predicateType === SLSA,
+            );
+            if (slsa.length === 0) fail("no SLSA provenance attestation yet", 3);
+            if (slsa.length !== 1) fail("expected one SLSA provenance attestation, found " + slsa.length);
+            const bundle = slsa[0].bundle;
+            const env = bundle?.dsseEnvelope;
+            if (env?.payloadType !== "application/vnd.in-toto+json") fail("not an in-toto statement");
+            // Everything below reads the SIGNED payload, never the unsigned wrapper around it.
+            const st = JSON.parse(Buffer.from(env.payload, "base64").toString("utf8"));
+            if (st._type !== "https://in-toto.io/Statement/v1" || st.predicateType !== SLSA) {
+              fail("signed statement is " + st._type + " / " + st.predicateType);
+            }
+            const purl = "pkg:npm/" + name.replace(/^@/, "%40") + "@" + version;
+            const subject = st.subject ?? [];
+            if (subject.length !== 1 || subject[0].name !== purl || subject[0].digest?.sha512 !== want) {
+              fail("provenance subject " + JSON.stringify(subject) + " is not " + purl + " sha512:" + want);
+            }
+            const def = st.predicate?.buildDefinition ?? {};
+            const wf = def.externalParameters?.workflow ?? {};
+            const expected = { repository: "https://github.com/" + repo, ref, path };
+            for (const [k, v] of Object.entries(expected)) {
+              if (wf[k] !== v) fail("provenance workflow." + k + " is " + JSON.stringify(wf[k]) + ", expected " + JSON.stringify(v));
+            }
+            const source = (def.resolvedDependencies ?? []).filter((d) => d.digest?.gitCommit !== undefined);
+            if (source.length !== 1 || source[0].digest.gitCommit !== sha) {
+              fail("provenance source commit " + JSON.stringify(source.map((d) => d.digest.gitCommit)) + " is not " + sha);
+            }
+            const builder = st.predicate?.runDetails?.builder?.id;
+            if (builder !== "https://github.com/actions/runner/github-hosted") fail("built by " + builder);
+            const identity = "https://github.com/" + repo + "/" + path + "@" + ref;
+            // sigstore matches this option as a REGULAR EXPRESSION against the certificate SAN, so
+            // it is escaped and anchored: unanchored, a tag v0.9.0 also matched v0.9.0-rc.1.
+            const exact = "^" + identity.replace(/[.*+?^\x24{}()|[\]\\]/g, (c) => "\\" + c) + "$";
+            require(sigstore)
+              .verify(bundle, {
+                certificateIdentityURI: exact,
+                certificateIssuer: "https://token.actions.githubusercontent.com",
+              })
+              .then(
+                () => console.log(name + "@" + version + ": provenance verified, signed by " + identity + " at " + sha),
+                (e) => fail("provenance signature does not verify as " + identity + ": " + e.message),
+              );
+          '
+          # Bounded wait for npm to serve the version and its provenance; anything contradictory
+          # fails at once. No sleep after the last attempt.
+          check() { # <package name> <tarball it was published from>
+            ESCAPED=$(printf '%s' "$1" | sed 's|/|%2f|')
+            for i in 1 2 3 4 5 6 7 8; do
+              STATUS=3
+              if curl -fsS -m 30 -o attestations.json "https://registry.npmjs.org/-/npm/v1/attestations/$ESCAPED@$V" &&
+                curl -fsS -m 30 -o packument.json "https://registry.npmjs.org/$ESCAPED/$V"; then
+                STATUS=0
+                node -e "$CHECK" attestations.json packument.json "$1" "$V" "$2" \
+                  "$GITHUB_REPOSITORY" "$GITHUB_REF" "$GITHUB_SHA" "$WORKFLOW_PATH" "$SIGSTORE" || STATUS=$?
+              fi
+              [ "$STATUS" -eq 0 ] && return 0
+              [ "$STATUS" -ne 3 ] && exit "$STATUS"
+              [ "$i" -eq 8 ] && break
+              echo "attempt $i: provenance for $1@$V not served yet; retrying in $((i * 10))s"
+              sleep $((i * 10))
+            done
+            echo "::error::$1@$V has no provenance attestation on npm"; exit 1
+          }
+          check @blueprime/timescaledb-core release-tarballs/blueprime-timescaledb-core-*.tgz
+          check typeorm-timescaledb release-tarballs/typeorm-timescaledb-*.tgz

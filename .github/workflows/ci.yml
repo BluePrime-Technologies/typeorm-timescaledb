@@ -18,6 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -46,6 +48,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -76,6 +80,8 @@ jobs:
         node: [20, 22]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       # Build on a current Node: the BUILD toolchain requires it, the published artifact does not.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -99,7 +105,7 @@ jobs:
       fail-fast: false
       matrix:
         node: [22, 24]
-        typeorm: ['0.3.20', '1.0.0']
+        typeorm: ['0.3.31', '1.1.0']
         # BOTH ends pinned, deliberately.
         #
         # 2.18 is the floor: the columnstore DDL we emit (enable_columnstore /
@@ -120,21 +126,23 @@ jobs:
           # pinned to the releases where the catalog actually MOVED, plus the second PG major.
           # Every tag here was confirmed to resolve on Docker Hub before being added.
           - node: 22
-            typeorm: '1.0.0'
+            typeorm: '1.1.0'
             # compression_settings.relid re-keys from the compressed twin to the user-facing chunk:
             # the boundary that flips the recompression planner between its LEGACY and MODERN queries.
             timescaledb: '2.19.0-pg16'
           - node: 22
-            typeorm: '1.0.0'
+            typeorm: '1.1.0'
             # _timescaledb_catalog.chunk.dropped removed.
             timescaledb: '2.26.0-pg17'
           - node: 22
-            typeorm: '1.0.0'
+            typeorm: '1.1.0'
             # PostgreSQL 18. Previously unreachable, because `latest-pg17` pinned the PG axis to 17
             # by accident while the README claimed no PG ceiling at all.
             timescaledb: '2.29.1-pg18'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -143,9 +151,9 @@ jobs:
       - run: sh scripts/malware-guard.sh . # before install — see lint-unit
       - run: pnpm install --frozen-lockfile
       # Override the version on every package that imports typeorm (not the root), so the matrix
-      # actually exercises 0.3.20 — a root -w add leaves each package's own devDep. @blueprime/
+      # actually exercises the 0.3.x floor — a root -w add leaves each package's own devDep. @blueprime/
       # cross-store's ./typeorm subpath (DataSourceAdapter) needs this too, or its peer claim
-      # "^0.3.20 || ^1.0.0" would go untested on the 0.3.20 leg (it would resolve its own ^1.0.0).
+      # "^0.3.31 || ^1.1.0" would go untested on the 0.3.x leg (it would resolve its own 1.x devDependency).
       - run: pnpm --filter typeorm-timescaledb --filter @blueprime/cross-store add -D typeorm@${{ matrix.typeorm }}
       # Fail loud if the wrong version resolved (guards the matrix from silently no-op'ing).
       - name: Verify resolved TypeORM version
@@ -185,6 +193,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -225,6 +235,8 @@ jobs:
         timescaledb: ['latest-pg17', 'latest-pg18']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
