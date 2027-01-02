@@ -101,6 +101,18 @@ describe('unified schema DSL (facade)', () => {
     expect(pkg.formatLintFindings([])).toBe('No lint findings.');
   });
 
+  it('re-exports the fragment guard under its accurate name, with the old name as an alias (#326)', () => {
+    // `assertSafeFragment` overstated what it checks, so it was renamed. The old name must keep
+    // resolving (it is public API) and must be the SAME function, from both packages, so a consumer
+    // on either name gets identical behaviour and there is no second implementation to drift.
+    expect(typeof pkg.assertSingleStatementFragment).toBe('function');
+    expect(pkg.assertSingleStatementFragment).toBe(core.assertSingleStatementFragment);
+    expect(pkg.assertSafeFragment).toBe(pkg.assertSingleStatementFragment);
+    expect(core.assertSafeFragment).toBe(core.assertSingleStatementFragment);
+    expect(pkg.assertSingleStatementFragment('price', 'aggExpr')).toBe('price');
+    expect(() => pkg.assertSingleStatementFragment('1; DROP TABLE trades', 'aggExpr')).toThrow();
+  });
+
   it('re-exports the REST of the plan/lint surface from the installed package (#228)', () => {
     // #222 fixed three symbols by name; the same defect applied to the rest of the surface. These
     // must resolve from `typeorm-timescaledb` and be the SAME references as core (no dual instance).

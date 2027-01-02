@@ -198,12 +198,14 @@ export type {
 // Static plan linter + the pass-through fragment guard. All three landed in the core in 0.7.0 and
 // were listed under "Added" in the 0.7.0 changelog, but they were only ever reachable from
 // `@blueprime/timescaledb-core` — a transitive dependency consumers do not declare. Re-exported here
-// so they resolve from the package you actually install (see #222). `assertSafeFragment` especially
-// is a security helper (it guards hand-built aggregate fragments), so reaching it only via an
-// undeclared dependency was the least acceptable gap.
+// so they resolve from the package you actually install (see #222). The fragment guard especially
+// is a safety helper (it refuses statement stacking in hand-built aggregate fragments), so reaching
+// it only via an undeclared dependency was the least acceptable gap. `assertSafeFragment` is its
+// deprecated former name, kept as an alias of the same function until 1.0.
 export {
   lintPlan,
   formatLintFindings,
+  assertSingleStatementFragment,
   assertSafeFragment,
   // `ANALYZERS` completes the linter surface (#228). It was left behind by the first pass, which
   // split `docs/migration-guide.md`'s single import across two packages — `lintPlan` and

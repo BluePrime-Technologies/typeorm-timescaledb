@@ -90,7 +90,14 @@ export interface ContinuousAggregateState {
   readonly hierarchical: boolean;
   readonly materializedOnly: boolean;
   /** The aggregate's SELECT definition — compared via parse-tree/`view_definition`, NEVER text
-   * (Postgres re-expands aliases + implicit casts; see normalize.ts `normalizeCaggDefinition`). */
+   * (Postgres re-expands aliases + implicit casts; see normalize.ts `normalizeCaggDefinition`).
+   *
+   * Trusted raw SQL: a plan that creates or recreates this aggregate emits it as given, after
+   * trimming whitespace and one trailing `;`. Only an empty body, any remaining top-level `;`, an
+   * unterminated literal/identifier/block comment/dollar quote and a lone UTF-16 surrogate are
+   * refused; the content is not validated. It is filled
+   * from `introspect()` or rendered from a declared spec; if you build this state by hand, never put
+   * user input in it. */
   readonly definition: string;
   /** The refresh policy, if one is declared. */
   readonly refresh?: PolicyState;

@@ -1,4 +1,5 @@
 export {
+  assertSingleStatementFragment,
   assertSafeFragment,
   assertSafeIdentifier,
   quoteIdent,

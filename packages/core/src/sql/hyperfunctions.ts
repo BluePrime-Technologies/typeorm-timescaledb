@@ -1,4 +1,4 @@
-import { assertSafeFragment, safeIdent } from '../identifier.js';
+import { assertSingleStatementFragment, safeIdent } from '../identifier.js';
 import { quoteLiteral } from '../literal.js';
 import { assertInterval } from '../interval.js';
 import { numericLiteral } from './numeric.js';
@@ -210,20 +210,30 @@ export function timeBucketGapfillExpr(input: TimeBucketGapfillExprInput): string
 /**
  * `locf(expr)` — last-observation-carried-forward over the gaps created by
  * `time_bucket_gapfill`. **Only valid inside a gapfill query.** `aggregateExpr`
- * must be an already-safe SQL fragment (e.g. built from an allow-listed aggregate
- * over a {@link safeIdent}-quoted column) — it is wrapped verbatim.
+ * is trusted raw SQL (e.g. built from an allow-listed aggregate over a
+ * {@link safeIdent}-quoted column) — it is wrapped verbatim.
+ * @param aggregateExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   an aggregate built from allow-listed functions over {@link safeIdent}-quoted columns, never
+ *   text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function locfExpr(aggregateExpr: string): string {
-  assertSafeFragment(aggregateExpr, 'aggregateExpr');
+  assertSingleStatementFragment(aggregateExpr, 'aggregateExpr');
   return `locf(${aggregateExpr})`;
 }
 
 /**
  * `interpolate(expr)` — linear interpolation across gapfill gaps. **Only valid
- * inside a gapfill query.** `aggregateExpr` must be an already-safe SQL fragment.
+ * inside a gapfill query.** `aggregateExpr` is trusted raw SQL, wrapped verbatim.
+ * @param aggregateExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   an aggregate built from allow-listed functions over {@link safeIdent}-quoted columns, never
+ *   text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function interpolateExpr(aggregateExpr: string): string {
-  assertSafeFragment(aggregateExpr, 'aggregateExpr');
+  assertSingleStatementFragment(aggregateExpr, 'aggregateExpr');
   return `interpolate(${aggregateExpr})`;
 }
 

@@ -5,7 +5,7 @@ import * as core from '../src/index.js';
 
 // Every toolkit helper that wraps a caller-supplied aggregate fragment (#300). Eleven of them used
 // to interpolate `aggExpr` verbatim, trusting the JSDoc's "must already be safe" — while their
-// siblings ran it through assertSafeFragment. A helper is only as safe as its weakest caller.
+// siblings ran it through assertSingleStatementFragment. A helper is only as safe as its weakest caller.
 const WRAPPERS: ReadonlyArray<readonly [string, (frag: string) => string]> = [
   ['candlestickAccessorExpr', (f) => core.candlestickAccessorExpr('open', f)],
   ['distinctCountExpr', (f) => core.distinctCountExpr(f)],
@@ -57,7 +57,7 @@ describe('toolkit helpers refuse an unsafe aggregate fragment (#300)', () => {
       fileURLToPath(new URL('../src/sql/toolkit.ts', import.meta.url)),
       'utf8',
     );
-    // Every `export function name(...aggExpr: string...)` must call assertSafeFragment in its body.
+    // Every `export function name(...aggExpr: string...)` must call assertSingleStatementFragment in its body.
     const fn = /export function (\w+)\(([^)]*)\)[^{]*\{([\s\S]*?)\n\}/g;
     const unguarded: string[] = [];
     const takesAgg: string[] = [];
@@ -68,7 +68,7 @@ describe('toolkit helpers refuse an unsafe aggregate fragment (#300)', () => {
       }
       if (!/\baggExpr\s*:\s*string/.test(params)) continue;
       takesAgg.push(name);
-      if (!/assertSafeFragment\(aggExpr\b/.test(body)) unguarded.push(name);
+      if (!/assertSingleStatementFragment\(aggExpr\b/.test(body)) unguarded.push(name);
     }
     expect(unguarded).toEqual([]);
     // Both directions, so the scan cannot pass vacuously: if it ever found NOTHING (a regex
