@@ -26,6 +26,12 @@ import {
  *   `SET LOCAL intervalstyle = 'postgres'`, because the Slice-1 interval canonicalizer only
  *   understands Postgres's default interval rendering (`1 day 02:00:00`). `SET LOCAL` keeps the change
  *   scoped to this transaction — no global/session mutation leaks to other users of the DataSource.
+ * - **search_path pinned.** The same transaction runs `SET LOCAL search_path = pg_catalog, pg_temp`,
+ *   so continuous-aggregate definitions come back with every relation and function outside
+ *   pg_catalog schema-qualified (`FROM metrics.readings`, `public.time_bucket(...)`) instead of
+ *   relative to the caller's path. pg_catalog built-ins (`avg`, `::interval`) stay bare, which is
+ *   unambiguous: pg_catalog is searched first unless a session deliberately lists it later.
+ *   `pull` replays that text, so it must not depend on the search_path of whoever runs the migration.
  * - **Version-recording + version-robust.** The TimescaleDB version is read from `pg_extension` and
  *   recorded on the IR (`timescaledbVersion`) — it is *recorded*, not gated on: there is no runtime
  *   range check. Robustness across the supported 2.18 → 2.28 range comes instead from the query
@@ -274,7 +280,8 @@ function toColumnstore(row: ColumnstoreRow): ColumnstoreState {
  *
  * Reads run inside a single read-only transaction (rolled back at the end — no side effects) that
  * first sets `intervalstyle = 'postgres'`, so all interval text is in the one form the Slice-1
- * canonicalizer understands.
+ * canonicalizer understands, and pins `search_path = pg_catalog, pg_temp`, so definitions name
+ * everything outside pg_catalog schema-qualified.
  */
 export async function introspect(
   dataSource: DataSource,
@@ -295,9 +302,26 @@ export async function introspect(
     try {
       // Slice-1 precondition — scoped to this transaction only (no global/session mutation).
       await runner.query("SET LOCAL intervalstyle = 'postgres'");
+      // Pin the search_path so `view_definition` (a `pg_get_viewdef` deparse) schema-qualifies every
+      // relation and function outside pg_catalog that it names. The deparser omits a schema exactly
+      // when the object is visible on the CURRENT search_path, so under the caller's path an aggregate
+      // over
+      // `metrics.readings` came back as `FROM readings` — and `pull` embeds that text verbatim in the
+      // reproduced migration, where it binds to whatever `readings` the MIGRATING session's path finds
+      // first. A same-named table in an earlier schema silently becomes the aggregate's source.
+      //
+      // `pg_temp` is listed explicitly and LAST: left implicit it is searched FIRST for relations,
+      // so a temp table could shadow the catalog objects the reads below name. Every read in this
+      // transaction is schema-qualified or resolves in pg_catalog, so none depended on the old path.
+      // Objects that live in pg_catalog itself (built-in aggregates such as `avg`, casts like
+      // `::interval`) are still rendered bare — that is unambiguous, since pg_catalog is always
+      // searched first unless a session deliberately lists it later.
+      await runner.query('SET LOCAL search_path = pg_catalog, pg_temp');
 
-      const versionRows: Array<{ extversion: unknown }> = await runner.query(
-        "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'",
+      const versionRows: Array<{ extversion: unknown; extschema: unknown }> = await runner.query(
+        `SELECT e.extversion, n.nspname AS extschema
+           FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+          WHERE e.extname = 'timescaledb'`,
       );
       // Fail fast with a typed, actionable error instead of letting the four catalog queries below
       // hit a plain-PostgreSQL (or not-yet-`CREATE EXTENSION`'d) database and surface a raw
@@ -318,6 +342,10 @@ export async function introspect(
       }
       const timescaledbVersion =
         versionRows[0]?.extversion != null ? String(versionRows[0].extversion) : undefined;
+      // Recorded so the diff can recognise TimescaleDB's own `time_bucket` in a definition that the
+      // pinned search_path now renders qualified (`public.time_bucket(…)`).
+      const timescaledbSchema =
+        versionRows[0]?.extschema != null ? String(versionRows[0].extschema) : undefined;
 
       // Sequential — a single connection (this queryRunner) cannot execute concurrent queries;
       // issuing them in parallel would serialize under a deprecated node-pg path (removed in pg@9).
@@ -466,6 +494,7 @@ export async function introspect(
         hypertables,
         continuousAggregates,
         ...(timescaledbVersion !== undefined ? { timescaledbVersion } : {}),
+        ...(timescaledbSchema !== undefined ? { timescaledbSchema } : {}),
       };
     } finally {
       // Read-only — nothing to persist; roll back so the SET LOCAL and the txn leave no trace.

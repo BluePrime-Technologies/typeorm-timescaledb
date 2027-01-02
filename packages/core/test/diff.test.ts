@@ -1415,6 +1415,73 @@ describe('diffSchemaState — CAGG definitions are now compared structurally', (
     expect(plan.advisories?.[0]?.detail).toContain('group keys');
   });
 
+  // #325: introspect() pins search_path, so the stored side names the extension's bucket qualified.
+  describe('with a schema-qualified stored definition (#325)', () => {
+    const PINNED = ` SELECT public.time_bucket('01:00:00'::interval, "time") AS bucket,\n    sensor_id,\n    avg(value) AS avg_value\n   FROM public.sensor_reading\n  GROUP BY (public.time_bucket('01:00:00'::interval, "time")), sensor_id;`;
+    const DECLARED_QUALIFIED = DECLARED.replace(
+      'FROM sensor_reading',
+      'FROM "public"."sensor_reading"',
+    );
+    const live = (definition: string, timescaledbSchema?: string) => ({
+      ...ir(definition),
+      ...(timescaledbSchema === undefined ? {} : { timescaledbSchema }),
+    });
+
+    it("raises NO advisory when the qualifier is the timescaledb extension's schema", () => {
+      expect(diffSchemaState(live(PINNED, 'public'), ir(DECLARED)).advisories ?? []).toEqual([]);
+      expect(
+        diffSchemaState(live(PINNED, 'public'), ir(DECLARED_QUALIFIED)).advisories ?? [],
+      ).toEqual([]);
+    });
+
+    it('reports a same-named time_bucket from ANOTHER schema as blocking drift', () => {
+      const impostor = PINNED.replace(/public\.time_bucket/g, 'shadow.time_bucket');
+      const advisories = diffSchemaState(live(impostor, 'public'), ir(DECLARED)).advisories ?? [];
+      expect(advisories).toHaveLength(1);
+      expect(advisories[0]?.kind).toBe('not-expressible');
+      expect(advisories[0]?.detail).toContain('bucket function shadow.time_bucket');
+      expect(advisories[0]?.detail).toContain('public.time_bucket declared');
+    });
+
+    it('reports a same-named aggregate from another schema as blocking drift', () => {
+      const impostor = PINNED.replace('avg(value)', 'shadow.avg(value)');
+      const advisories = diffSchemaState(live(impostor, 'public'), ir(DECLARED)).advisories ?? [];
+      expect(advisories[0]?.kind).toBe('not-expressible');
+      expect(advisories[0]?.detail).toContain('shadow.avg(value)');
+    });
+
+    it('honours a non-public extension schema', () => {
+      const elsewhere = PINNED.replace(/public\.time_bucket/g, 'tsdb.time_bucket');
+      expect(diffSchemaState(live(elsewhere, 'tsdb'), ir(DECLARED)).advisories ?? []).toEqual([]);
+      // ...and then `public.time_bucket` is the impostor.
+      expect(diffSchemaState(live(PINNED, 'tsdb'), ir(DECLARED)).advisories?.[0]?.kind).toBe(
+        'not-expressible',
+      );
+    });
+
+    it('matches an extension schema whose quoted name contains whitespace exactly', () => {
+      const spaced = PINNED.replace(/public\.time_bucket/g, '"My  Ext".time_bucket');
+      expect(diffSchemaState(live(spaced, 'My  Ext'), ir(DECLARED)).advisories ?? []).toEqual([]);
+      expect(diffSchemaState(live(spaced, 'My Ext'), ir(DECLARED)).advisories?.[0]?.kind).toBe(
+        'not-expressible',
+      );
+    });
+
+    it('falls back to not-compared when no extension schema was recorded', () => {
+      const advisories = diffSchemaState(live(PINNED), ir(DECLARED)).advisories ?? [];
+      expect(advisories).toHaveLength(1);
+      expect(advisories[0]?.kind).toBe('not-compared');
+    });
+
+    it('still reports a changed bucket width through the qualified rendering', () => {
+      const widened = DECLARED.replace("INTERVAL '1 hour'", "INTERVAL '1 day'");
+      const advisories = diffSchemaState(live(PINNED, 'public'), ir(widened)).advisories ?? [];
+      expect(advisories[0]?.kind).toBe('not-expressible');
+      expect(advisories[0]?.detail).toContain('bucket width');
+      expect(advisories[0]?.detail).not.toContain('bucket function');
+    });
+  });
+
   it('falls back to not-compared — never a guess — when a definition will not parse', () => {
     const exotic =
       'SELECT time_bucket(INTERVAL \'1 hour\', "time") AS "b", avg(value * 2) AS "v" FROM r GROUP BY 1';

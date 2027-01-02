@@ -345,3 +345,137 @@ describe('extractCaggFacets — non-public schema on the search_path', () => {
     expect(caggFacetsEqual(a, b)).toBe(false);
   });
 });
+
+/**
+ * #325: `introspect()` pins `search_path = pg_catalog, pg_temp`, so the server now renders every
+ * relation AND every function outside pg_catalog schema-qualified. This fixture is what PostgreSQL
+ * 17 / TimescaleDB 2.29.1 returned for `DECLARED`'s aggregate under that pin (captured 2027-01-02).
+ */
+const SERVER_PINNED = ` SELECT public.time_bucket('01:00:00'::interval, "time") AS bucket,
+    sensor_id,
+    avg(value) AS avg_value
+   FROM public.sensor_reading
+  GROUP BY (public.time_bucket('01:00:00'::interval, "time")), sensor_id;`;
+
+describe('extractCaggFacets — schema-qualified function names (#325)', () => {
+  it('reads the pinned server rendering, recording the qualifier instead of discarding it', () => {
+    const server = extractCaggFacets(SERVER_PINNED);
+    expect(server).toBeDefined();
+    if (server === undefined) return;
+    expect(server.bucketWidth).toBe('us:3600000000');
+    expect(server.timeColumn).toBe('time');
+    expect(server.bucketFunctionSchema).toBe('public');
+    expect(server.source).toBe('public.sensor_reading');
+    expect(server.sourceSchemaExplicit).toBe(true);
+    // Bare `time_bucket` in the declaration has no qualifier; reconciling it with the extension's
+    // schema is the diff's job (it alone knows that schema), so at this level the two differ.
+    expect(extractCaggFacets(DECLARED)?.bucketFunctionSchema).toBeUndefined();
+    expect(caggFacetsEqual(server, extractCaggFacets(DECLARED)!)).toBe(false);
+    // Same qualifier on both sides: everything else matches.
+    const declaredQualified = extractCaggFacets(
+      DECLARED.replace('time_bucket(', 'public.time_bucket(').replace(
+        'FROM sensor_reading',
+        'FROM "public"."sensor_reading"',
+      ),
+    )!;
+    expect(caggFacetsEqual(server, declaredQualified)).toBe(true);
+  });
+
+  it('keeps a qualified aggregate distinct from the pg_catalog built-in of the same name', () => {
+    const shape = (fn: string): string =>
+      `SELECT time_bucket('01:00:00'::interval, ts) AS bucket, ${fn}(value) AS a FROM r GROUP BY 1`;
+    const builtin = extractCaggFacets(shape('avg'))!;
+    const impostor = extractCaggFacets(shape('other.avg'))!;
+    const quoted = extractCaggFacets(shape('"Other".avg'))!;
+    expect(builtin.aggregates).toEqual([{ fn: 'avg', column: 'value', as: 'a' }]);
+    expect(impostor.aggregates).toEqual([{ fn: 'other.avg', column: 'value', as: 'a' }]);
+    expect(quoted.aggregates).toEqual([{ fn: 'Other.avg', column: 'value', as: 'a' }]);
+    expect(caggFacetsEqual(builtin, impostor)).toBe(false);
+    expect(caggFacetsEqual(impostor, extractCaggFacets(shape('OTHER.AVG'))!)).toBe(true);
+  });
+
+  it('accepts a quoted qualifier on time_bucket', () => {
+    const f = extractCaggFacets(
+      `SELECT "My Ext".time_bucket('01:00:00'::interval, ts) AS bucket, avg(v) AS a
+         FROM "MyData".r GROUP BY ("My Ext".time_bucket('01:00:00'::interval, ts))`,
+    );
+    expect(f?.bucketWidth).toBe('us:3600000000');
+    expect(f?.bucketFunctionSchema).toBe('My Ext');
+    expect(f?.source).toBe('MyData.r');
+  });
+
+  it('still detects drift through the qualified rendering', () => {
+    const base = extractCaggFacets(SERVER_PINNED)!;
+    const wider = extractCaggFacets(SERVER_PINNED.replace(/01:00:00/g, '02:00:00'))!;
+    expect(caggFacetsEqual(base, wider)).toBe(false);
+    const moved = extractCaggFacets(
+      SERVER_PINNED.replace(/public\.sensor_reading/, 'archive.sensor_reading'),
+    )!;
+    expect(caggFacetsEqual(base, moved)).toBe(false);
+    const otherBucket = extractCaggFacets(
+      SERVER_PINNED.replace(/public\.time_bucket/g, 'x.time_bucket'),
+    )!;
+    expect(caggFacetsEqual(base, otherBucket)).toBe(false);
+  });
+
+  it('refuses more than one qualifier rather than guessing', () => {
+    expect(
+      extractCaggFacets(
+        `SELECT db.public.time_bucket('01:00:00'::interval, ts) AS bucket, avg(v) AS a
+           FROM r GROUP BY 1`,
+      ),
+    ).toBeUndefined();
+    expect(
+      extractCaggFacets(
+        `SELECT public.time_bucket('01:00:00'::interval, ts) AS bucket, db.public.avg(v) AS a
+           FROM r GROUP BY 1`,
+      ),
+    ).toBeUndefined();
+  });
+
+  it('refuses a bucket-shaped GROUP BY key that is not THE bucket — an extra key changes the grain', () => {
+    const withKey = (key: string): string =>
+      `SELECT public.time_bucket('01:00:00'::interval, ts) AS bucket, avg(v) AS a FROM r
+         GROUP BY (public.time_bucket('01:00:00'::interval, ts)), ${key}`;
+    // The bucket repeated is harmless.
+    expect(
+      extractCaggFacets(withKey("(public.time_bucket('01:00:00'::interval, ts))")),
+    ).toBeDefined();
+    // Another schema's function, another column, another width: each an unaccounted-for key.
+    expect(
+      extractCaggFacets(withKey("(shadow.time_bucket('01:00:00'::interval, ts))")),
+    ).toBeUndefined();
+    expect(
+      extractCaggFacets(withKey("(public.time_bucket('01:00:00'::interval, received_at))")),
+    ).toBeUndefined();
+    expect(
+      extractCaggFacets(withKey("(public.time_bucket('00:05:00'::interval, ts))")),
+    ).toBeUndefined();
+    expect(extractCaggFacets(withKey("(time_bucket('01:00:00'::interval, ts))"))).toBeUndefined();
+  });
+
+  it('keeps whitespace inside a quoted schema name — it is part of the identifier', () => {
+    const f = extractCaggFacets(
+      `SELECT "My  Ext".time_bucket('01:00:00'::interval, ts) AS bucket, avg(v) AS a
+         FROM r GROUP BY ("My  Ext".time_bucket('01:00:00'::interval, ts))`,
+    );
+    expect(f?.bucketFunctionSchema).toBe('My  Ext');
+  });
+
+  it('refuses a definition that ends inside an unterminated quote', () => {
+    expect(
+      extractCaggFacets(
+        `SELECT time_bucket('01:00:00'::interval, ts) AS bucket, avg(v) AS a FROM "r GROUP BY 1`,
+      ),
+    ).toBeUndefined();
+  });
+
+  it('refuses a qualified function that is not time_bucket in the bucket position', () => {
+    expect(
+      extractCaggFacets(
+        `SELECT public.time_bucket_gapfill('01:00:00'::interval, ts) AS bucket, avg(v) AS a
+           FROM r GROUP BY 1`,
+      ),
+    ).toBeUndefined();
+  });
+});
