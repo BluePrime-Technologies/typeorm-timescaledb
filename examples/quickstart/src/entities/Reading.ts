@@ -15,7 +15,6 @@ import {
     orderBy: [{ column: 'time', direction: 'DESC' }],
     compressAfter: '7 days',
   },
-  retention: { dropAfter: '90 days' },
 })
 export class Reading {
   @PrimaryColumn({ type: 'timestamptz' })

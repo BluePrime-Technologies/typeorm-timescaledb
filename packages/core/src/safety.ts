@@ -6,13 +6,17 @@ import { intervalsIdentical, isShortening } from './normalize.js';
  * consumer (the `check`/`generate` verbs) how risky an operation is to apply, so a plan can be emitted,
  * gated, or refused accordingly. A single dominant class per operation:
  *
- * This classifies the **migration OPERATION** (applying/reverting the schema change) — NOT the runtime
- * behavior of a background job it may install. A retention policy is `online-safe` to add/remove even
- * though the installed policy later drops old chunks on its schedule (its declared purpose); that
- * ongoing effect is surfaced in the operation's own description, not by the safety class.
+ * This classifies the **migration OPERATION** (applying/reverting the schema change) — and, where the
+ * operation changes how much data a background job KEEPS, that effect too. Retention is the case: no
+ * retention policy means every chunk is kept forever, so ADDING a policy shortens retention from
+ * infinite to its `drop_after`, exactly as shortening an existing policy does. Both are
+ * `refuse-by-default` (#324): the apply deletes nothing, but the next scheduler tick drops chunks that
+ * were previously retained, and `down()` cannot bring them back. Removing a policy keeps more data and
+ * stays `online-safe`.
  *
  * - **`online-safe`** — the DDL operation applies without rewriting data or a notable lock and is
- *   cleanly reversible (add ⇄ remove). (Background policy add/remove/alter.)
+ *   cleanly reversible (add ⇄ remove). (Background policy add/remove/alter, except retention changes
+ *   that keep less data.)
  * - **`needs-recompress`** — not data-losing, but applying requires decompressing/recompressing existing
  *   chunks (costly). (Changing segmentby/orderby on a populated columnstore.)
  * - **`one-way`** — safe to apply but NOT cleanly reversible: the generated `down()` cannot restore the
@@ -21,12 +25,12 @@ import { intervalsIdentical, isShortening } from './normalize.js';
  * - **`refuse-by-default`** — destructive / data-losing; never emitted without an explicit opt-in.
  *   (Dropping a hypertable, disabling the columnstore, dropping a column.)
  *
- * NOTE: `alterColumnstoreConfig` is `needs-recompress`. Two variants really do return
- * `refuse-by-default` — `alterRetentionPolicy` when it SHORTENS `drop_after`, and
- * `recreateContinuousAggregate` — plus the unknown-kind fallback below. (This note previously claimed
- * none did, which was stale and actively misleading: it invites the conclusion that reusing the
- * `allowRefuseByDefault` gate is free, when in fact a user already passes it to shorten a retention
- * window.)
+ * NOTE: `alterColumnstoreConfig` is `needs-recompress`. Three variants really do return
+ * `refuse-by-default` — `addRetentionPolicy` (infinite retention becomes finite), `alterRetentionPolicy`
+ * when it SHORTENS (or may shorten) `drop_after`, and `recreateContinuousAggregate` — plus the
+ * unknown-kind fallback below. (This note once claimed none did, which was stale and actively
+ * misleading: it invites the conclusion that reusing the `allowRefuseByDefault` gate is free, when in
+ * fact a user already passes it to add or shorten a retention window.)
  */
 export type SafetyClass = 'online-safe' | 'needs-recompress' | 'refuse-by-default' | 'one-way';
 
@@ -56,10 +60,16 @@ export function classifyOperation(operation: Operation): OperationSafety {
           'enabling the columnstore is a one-way conversion — down() leaves the columnstore enabled (removing at most the compression policy)',
       };
     case 'addRetentionPolicy':
+      // No policy means infinite retention, so adding one is the largest possible shortening — and
+      // classifying it `online-safe` let "remove the policy, then add a shorter one" walk around the
+      // shortening gate in two runs (#324). Same class, same opt-in as shortening an existing policy.
       return {
-        safety: 'online-safe',
+        safety: 'refuse-by-default',
         reason:
-          'adding a retention policy rewrites no data and is cleanly removed on down() (add ⇄ remove); note the installed policy drops chunks past its threshold on its schedule — its declared purpose — and removing it does not restore already-dropped data',
+          `adds a retention policy where there is none — without one every chunk is kept, so this ` +
+          `shortens retention from infinite to drop_after ${operation.dropAfter}. The apply deletes ` +
+          'nothing, but the next retention run drops every chunk older than that and down() (which ' +
+          'removes the policy) cannot restore them; opt in explicitly to accept the data loss',
       };
     case 'createContinuousAggregate':
       return {
@@ -144,12 +154,20 @@ export function classifyOperation(operation: Operation): OperationSafety {
         };
       }
       if (shortening === true) {
+        // A pair that trades months against days or clock time, like `30 days` / `1 month`, cannot be
+        // proven not to shorten in EITHER direction (see isShortening). Say "may" for those rather
+        // than claim a certainty.
+        const ambiguous = isShortening(operation.to, operation.from) === true;
         return {
           safety: 'refuse-by-default',
           reason:
-            `shortens drop_after (${operation.from} → ${operation.to}) — the apply deletes nothing, but the next ` +
-            'retention run drops chunks that were previously retained and down() cannot restore them; ' +
-            'opt in explicitly to accept the data loss',
+            `${ambiguous ? 'may shorten' : 'shortens'} drop_after (${operation.from} → ${operation.to})` +
+            (ambiguous
+              ? ' — it trades months against days or clock time, and a month spans 28 to 31 days and moves with time-zone offsets, so a shorter new threshold on some dates cannot be ruled out'
+              : '') +
+            ' — the apply deletes nothing, but the next ' +
+            `retention run ${ambiguous ? 'may drop' : 'drops'} chunks that were previously retained ` +
+            'and down() cannot restore them; opt in explicitly to accept the data loss',
         };
       }
       // LENGTHENING is safe to APPLY but its rollback is not, and the two must not be conflated.

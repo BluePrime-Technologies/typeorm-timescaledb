@@ -349,6 +349,60 @@ describe('pushSchema — the two safety gates are actually forwarded', () => {
     expect(queries.some((q) => /add_retention_policy/i.test(q))).toBe(false); // nothing ran
   });
 
+  // #324: a policy ADDED where there was none shortens retention from infinite — the
+  // remove-then-add two-step that used to walk around the shortening gate. Same gate, same flag.
+  it('pushSchema refuses ADDING a retention policy unless allowRefused is passed (#324)', async () => {
+    // The live table has no retention policy; Shrinking declares 30 days.
+    const queries: string[] = [];
+    const runner = {
+      connect: async () => {},
+      startTransaction: async () => {},
+      commitTransaction: async () => {},
+      rollbackTransaction: async () => {},
+      release: async () => {},
+      get isTransactionActive() {
+        return false;
+      },
+      query: async (sql: string) => {
+        queries.push(sql);
+        if (sql.includes('pg_extension')) return [{ extversion: '2.18.0' }];
+        if (sql.includes('timescaledb_information.hypertables'))
+          return [{ hypertable_schema: 'public', hypertable_name: 'shrinking' }];
+        if (sql.includes('timescaledb_information.dimensions'))
+          return [
+            {
+              hypertable_schema: 'public',
+              hypertable_name: 'shrinking',
+              dimension_number: 1,
+              column_name: 'ts',
+              dimension_type: 'Time',
+              time_interval: '1 day',
+              integer_interval: null,
+              num_partitions: null,
+            },
+          ];
+        return [];
+      },
+    };
+    const ds = {
+      isInitialized: true,
+      options: {},
+      entityMetadatas: [{ target: Shrinking, tableName: 'shrinking', columns: [] }],
+      createQueryRunner: () => runner,
+    } as unknown as DataSource;
+
+    const preview = await pushSchema(ds);
+    expect(preview.plan.steps.map((s) => [s.operation.kind, s.safety])).toEqual([
+      ['addRetentionPolicy', 'refuse-by-default'],
+    ]);
+    await expect(pushSchema(ds, { apply: true })).rejects.toThrow(/addRetentionPolicy/);
+    expect(queries.some((q) => /add_retention_policy/i.test(q))).toBe(false); // nothing ran
+
+    const granted = await pushSchema(ds, { apply: true, allowRefused: true });
+    expect(granted.applied).toBe(true);
+    expect(queries.some((q) => /add_retention_policy/i.test(q))).toBe(true);
+  });
+
   it('pushSchema GRANTS it when allowRefused is passed', async () => {
     const { ds, queries } = dsShrinking();
     const result = await pushSchema(ds, { apply: true, allowRefused: true });

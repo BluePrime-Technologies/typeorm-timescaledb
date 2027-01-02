@@ -154,7 +154,6 @@ import {
     orderBy: [{ column: 'time', direction: 'DESC' }],
     compressAfter: '7 days',
   },
-  retention: { dropAfter: '90 days' },
 })
 export class Reading {
   @PrimaryColumn({ type: 'timestamptz' })
@@ -256,7 +255,9 @@ similar to:
 
 Open it: it is a standard TypeORM `MigrationInterface` containing the concrete
 TimescaleDB statements for the `reading` hypertable metadata, such as hypertable
-creation, columnstore policy setup, and retention policy setup. Treat it as a
+creation and columnstore policy setup. (A retention policy is not generated: adding
+one deletes data, so it needs an explicit opt-in — see
+[Adding or shortening a retention policy](migration-guide.md#adding-or-shortening-a-retention-policy).) Treat it as a
 generated artifact you review and commit; regenerate rather than hand-editing.
 
 Generated TimescaleDB migration files are TypeScript source files. Keep the

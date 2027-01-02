@@ -621,7 +621,8 @@ function classifyOperation(operation: Operation): OperationSafety; // typeorm-ti
   non-destructive notice rather than a true undo (hypertable conversion,
   enabling the columnstore, creating a continuous aggregate).
 - **`refuse-by-default`** — destructive or data-losing; never applied without
-  an explicit opt-in (e.g. shortening a retention threshold).
+  an explicit opt-in (e.g. adding a retention policy, or shortening a retention
+  threshold).
 
 ### Applying: `applyDirect`
 

@@ -19,7 +19,8 @@ const CASES: ReadonlyArray<{ operation: Operation; safety: SafetyClass }> = [
   },
   {
     operation: { kind: 'addRetentionPolicy', table: 'public.m', dropAfter: '90 days' },
-    safety: 'online-safe', // background job, cleanly reversible
+    // #324: no policy = infinite retention, so adding one is a shortening (was 'online-safe').
+    safety: 'refuse-by-default',
   },
   {
     operation: {
@@ -116,6 +117,78 @@ describe('classifyOperation', () => {
     const result = classifyOperation(bogus);
     expect(result.safety).toBe('refuse-by-default');
     expect(result.reason).toContain('dropEverything');
+  });
+});
+
+describe('classifyOperation — adding a retention policy is a shortening (#324)', () => {
+  it('refuses adding a retention policy, naming the threshold and the opt-in', () => {
+    const result = classifyOperation({
+      kind: 'addRetentionPolicy',
+      table: 'public.m',
+      dropAfter: '10 years',
+    });
+    // However long the threshold, infinite → finite retention drops every chunk older than it.
+    expect(result.safety).toBe('refuse-by-default');
+    expect(result.reason).toContain('shortens retention from infinite to drop_after 10 years');
+    expect(result.reason).toMatch(/opt in explicitly/);
+  });
+
+  it('removing a policy keeps more data and stays online-safe', () => {
+    expect(
+      classifyOperation({
+        kind: 'removeRetentionPolicy',
+        table: 'public.m',
+        restoreAfter: '7 days',
+      }).safety,
+    ).toBe('online-safe');
+  });
+});
+
+describe('classifyOperation — month thresholds compare conservatively (#324)', () => {
+  const alter = (from: string, to: string) =>
+    classifyOperation({ kind: 'alterRetentionPolicy', table: 'public.m', from, to });
+
+  it('refuses 30 days -> 1 month: a month can be 28 days', () => {
+    const result = alter('30 days', '1 month');
+    expect(result.safety).toBe('refuse-by-default');
+    expect(result.reason).toMatch(/^may shorten drop_after \(30 days → 1 month\)/);
+    expect(result.reason).toMatch(/a month spans 28 to 31 days/);
+    expect(result.reason).toMatch(/cannot be ruled out/);
+  });
+
+  it('refuses 1 month -> 30 days: a month can be 31 days', () => {
+    expect(alter('1 month', '30 days').safety).toBe('refuse-by-default');
+  });
+
+  it('refuses 1 month -> 31 days: on a timestamptz a 31-day month can span an extra DST hour', () => {
+    const result = alter('1 month', '31 days');
+    expect(result.safety).toBe('refuse-by-default');
+    expect(result.reason).toMatch(/^may shorten drop_after/);
+  });
+
+  it('treats 1 month -> 2 months as lengthening (months moving alone are bounded)', () => {
+    const result = alter('1 month', '2 months');
+    expect(result.safety).toBe('one-way');
+    expect(result.reason).toMatch(/lengthens drop_after/);
+  });
+
+  it('refuses 360 days -> 1 year: a trade of months against days is never provably longer', () => {
+    expect(alter('360 days', '1 year').safety).toBe('refuse-by-default');
+  });
+
+  it('refuses 1 year -> 6 months, and keeps the certain wording when only one direction shortens', () => {
+    const result = alter('1 year', '6 months');
+    expect(result.safety).toBe('refuse-by-default');
+    expect(result.reason).toMatch(/^shortens drop_after/);
+  });
+
+  it('1 year -> 12 months is the same threshold (schedule-only, online-safe)', () => {
+    expect(alter('1 year', '12 months').safety).toBe('online-safe');
+  });
+
+  it('day-only thresholds compare exactly, as before', () => {
+    expect(alter('90 days', '30 days').reason).toMatch(/^shortens drop_after/);
+    expect(alter('30 days', '90 days').safety).toBe('one-way');
   });
 });
 

@@ -406,7 +406,7 @@ them, `push` converges them (preview by default, `--apply` to run), and
 changed chunk interval, a changed declared (non-empty) columnstore
 segment-by/order-by (existing compressed chunks then need `planRecompression`;
 clearing a setting is not reconciled), changed retention/compression thresholds
-(shortening retention needs `--allow-refused`), and — with `--allow-drops` on
+(adding or shortening retention needs `--allow-refused`), and — with `--allow-drops` on
 `push`, which `check` does not show — a retention or compression policy removed
 from metadata. A changed refresh policy on a kept continuous aggregate is
 reported but must be reconciled by hand.

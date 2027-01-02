@@ -457,6 +457,32 @@ function refusePausedJob(t: ParsedTable, proc: PolicyProc): string {
   );
 }
 /**
+ * Refuse to replace a retention policy whose LIVE `drop_after` is not the threshold this change was
+ * classified against (#324). The shortening check compares the declared old and new thresholds when
+ * the migration is generated (or when `push` reads the database); a committed migration can later run
+ * against a database whose policy differs, and `push` has a window between its read and its apply.
+ * Without this, the remove-then-add below would install `to` over whatever is live — shortening
+ * retention in a way nobody classified or opted into. Runs as a statement of the migration itself, so
+ * it executes inside the applying transaction, immediately before the remove.
+ *
+ * Compared STRUCTURALLY (`interval::text`, months/days/time kept apart): PostgreSQL's `=` calls
+ * `1 month` and `30 days` equal, and they are different thresholds. A missing policy, an integer
+ * (integer-time) threshold or a `drop_created_before` policy has no matching `drop_after` and raises.
+ */
+function refuseStaleRetention(t: ParsedTable, expected: string): string {
+  return doBlock(
+    `DECLARE live text; BEGIN ` +
+      `SELECT CASE WHEN jsonb_typeof(config->'drop_after') = 'string' THEN config->>'drop_after' END INTO live ` +
+      `FROM timescaledb_information.jobs WHERE ${jobFilter(t, 'policy_retention')}; ` +
+      `IF live IS NULL OR live::interval::text IS DISTINCT FROM (INTERVAL ${quoteLiteral(expected)})::text THEN ` +
+      `RAISE EXCEPTION ${quoteLiteral('timescaledb: the retention policy on % has drop_after %, but this change was planned against %; the database changed after the migration was generated (or while push was running). Nothing was altered. Re-run check/generate against this database')}, ` +
+      `${quoteLiteral(t.ident)}, COALESCE(live, '(no retention policy)'), ${quoteLiteral(expected)}; ` +
+      `END IF; END`,
+    t.ident,
+  );
+}
+
+/**
  * Render the optional `schedule_interval` argument.
  *
  * Validated like every other interval in this module. It used to go through `quoteLiteral` alone —
@@ -750,8 +776,11 @@ export function alterCompressionPolicySQL(input: AlterPolicyInput): MigrationSta
 
 /**
  * Change a retention policy's `drop_after` threshold, as a **remove-then-add** (see
- * {@link alterCompressionPolicySQL}). Non-destructive: it only re-schedules future drops; `down`
- * restores the prior threshold. It never deletes existing data.
+ * {@link alterCompressionPolicySQL}). The apply deletes nothing itself; a SHORTER threshold makes the
+ * next retention run drop chunks that were retained, which is why the classifier refuses that by
+ * default. Both directions first check that the live threshold is the one the change was planned
+ * against (see refuseStaleRetention), so a migration generated against one database cannot shorten
+ * retention on another whose policy differs.
  */
 export function alterRetentionPolicySQL(input: AlterPolicyInput): MigrationStatement {
   const t = parseTable(input.table);
@@ -763,16 +792,19 @@ export function alterRetentionPolicySQL(input: AlterPolicyInput): MigrationState
     `SELECT job_id, proc_name, schedule_interval, config FROM timescaledb_information.jobs ` +
     `WHERE proc_name = 'policy_retention' AND hypertable_schema = ${quoteLiteral(t.schema)} AND hypertable_name = ${quoteLiteral(t.name)};`;
   // Assert fresh (`if_not_exists => FALSE`) after the remove — a duplicate means the remove failed;
-  // fail loudly rather than silently leave the old threshold. remove precedes add → block idempotent.
+  // fail loudly rather than silently leave the old threshold. remove precedes add, so a re-run
+  // cannot trip the duplicate check — but it is not a no-op either: the live-threshold guard
+  // (refuseStaleRetention) raises once the threshold already moved, so re-running a committed up
+  // fails loudly rather than reinstalling.
   // `down()` may only restore the previous threshold when doing so LENGTHENS retention. Restoring a
   // SHORTER threshold is a data-loss event on the next scheduler tick — rolling back a 30d → 365d
   // change would re-install 30d on a hypertable that has been retaining a year, and ~11 months of
   // chunks become eligible for dropping. `down()` never destroys data, so it declines instead.
   //
-  // isShortening(from, to) describes the UP direction. down goes to → from, so:
-  //   true      up shortened   → down lengthens  → safe to restore
-  //   false     up lengthened  → down shortens   → refuse, emit a notice
-  //   undefined not comparable → cannot prove it is safe → refuse, emit a notice (fail closed)
+  // isShortening(from, to) describes the UP direction, isShortening(to, from) the DOWN direction.
+  // down restores only when the down direction is PROVABLY not shortening; a month-bearing pair can
+  // count as shortening both ways (see downIsSafe below), and an undefined (not comparable) result
+  // cannot prove anything — both decline with a notice (fail closed).
   //
   // An UNCHANGED threshold (a schedule-only alter) is safe to restore: down re-installs the same
   // drop_after, so nothing becomes newly eligible for dropping — only the cadence goes back.
@@ -792,17 +824,23 @@ export function alterRetentionPolicySQL(input: AlterPolicyInput): MigrationState
       inspect,
     };
   }
+  // `down` restores only when doing so PROVABLY does not shorten. Without months the two directions
+  // are exclusive, so this is the same as `upShortens === true`; a month pair like `30 days` /
+  // `1 month` can shorten in both directions (see isShortening), and then down declines too.
   const upShortens = isShortening(from, to);
-  const downIsSafe = upShortens === true || intervalsIdentical(from, to);
+  const downIsSafe =
+    (upShortens === true && isShortening(to, from) === false) || intervalsIdentical(from, to);
   return {
     up: [
       refusePausedJob(t, 'policy_retention'),
+      refuseStaleRetention(t, from),
       removeRetentionPolicyCall(t),
       addRetentionPolicyCall(t, to, false, input.scheduleInterval),
     ],
     down: downIsSafe
       ? [
           refusePausedJob(t, 'policy_retention'),
+          refuseStaleRetention(t, to),
           removeRetentionPolicyCall(t),
           addRetentionPolicyCall(
             t,

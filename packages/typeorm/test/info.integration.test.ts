@@ -14,8 +14,7 @@ import {
   BucketColumn,
   AggregateColumn,
   createTimescale,
-  createTimescaleMigration,
-  generateTimescaleMigration,
+  pushSchema,
   TimescaleErrorCode,
 } from '../src/index.js';
 
@@ -75,17 +74,9 @@ async function boot(image: string): Promise<{ container: StartedTestContainer; d
   await ds.initialize();
   await ds.query('DROP TABLE IF EXISTS "metric" CASCADE');
   await ds.synchronize();
-  const qr = ds.createQueryRunner();
-  try {
-    await createTimescaleMigration(
-      generateTimescaleMigration(ds, {
-        timestamp: 1700000000000,
-        continuousAggregates: [MetricDaily],
-      }),
-    ).up(qr);
-  } finally {
-    await qr.release();
-  }
+  // Converged with push and its opt-in: since #324 adding a retention policy is refuse-by-default
+  // (no policy = infinite retention), and `generateTimescaleMigration` refuses to write it.
+  await pushSchema(ds, { apply: true, allowRefused: true, continuousAggregates: [MetricDaily] });
   // Three days of hourly data → at least 3 daily chunks.
   await ds.query(
     `INSERT INTO "metric"("ts","value")

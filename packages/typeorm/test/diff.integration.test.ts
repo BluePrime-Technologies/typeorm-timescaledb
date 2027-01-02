@@ -12,7 +12,6 @@ import {
   HypertablePrimaryKey,
   compileDesiredState,
   collectRenames,
-  generateTimescaleMigration,
   planToMigration,
   createTimescaleMigration,
   introspect,
@@ -81,10 +80,14 @@ describe.skipIf(!IMAGE)('M4.2 diffSchemaState — live-DB additive diff + conver
     // Apply the generated migration EXCEPT the retention policy — so the live DB has the hypertable +
     // columnstore + compression but is MISSING the retention the decorators declare. This sets up a
     // real, single-facet drift for the additive diff to detect.
-    const gen = generateTimescaleMigration(ds);
+    // Built from the drift plan rather than `generateTimescaleMigration`, which refuses to write the
+    // retention add at all since #324 (adding a retention policy is refuse-by-default).
+    const initial = diffSchemaState(await introspect(ds), compileDesiredState(ds));
     await runAll(
       ds,
-      gen.up.filter((s) => !s.includes('add_retention_policy')),
+      compileOperations(
+        initial.steps.map((st) => st.operation).filter((op) => op.kind !== 'addRetentionPolicy'),
+      ).flatMap((st) => st.up),
     );
   }, 240_000);
 

@@ -61,7 +61,7 @@ describe('TimescaleSchemaBuilder', () => {
   it('toPlan() classifies each op with a safety class + non-empty reason', () => {
     const plan = new TimescaleSchemaBuilder()
       .createHypertable({ table: 'public.m', timeColumn: 'ts' }) // one-way
-      .addRetentionPolicy({ table: 'public.m', dropAfter: '90 days' }) // online-safe
+      .addRetentionPolicy({ table: 'public.m', dropAfter: '90 days' }) // refuse-by-default (#324)
       .toPlan();
 
     expect(plan.steps.map((s) => s.operation.kind)).toEqual([
@@ -69,7 +69,9 @@ describe('TimescaleSchemaBuilder', () => {
       'addRetentionPolicy',
     ]);
     expect(plan.steps[0]!.safety).toBe('one-way');
-    expect(plan.steps[1]!.safety).toBe('online-safe');
+    // Adding a retention policy shortens retention from infinite (#324), so a toPlan() handed to
+    // applyDirect needs allowRefuseByDefault for it — the same opt-in as shortening one.
+    expect(plan.steps[1]!.safety).toBe('refuse-by-default');
     for (const step of plan.steps) expect(step.reason.length).toBeGreaterThan(0);
   });
 

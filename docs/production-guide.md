@@ -181,7 +181,10 @@ migration) to converge them — and every step carries a safety class:
   `applyRecompression`. Clearing or omitting one leaves the existing setting
   unmanaged — it is never reset;
 - a changed retention or compression threshold → an alter step (shortening a
-  retention window is `refuse-by-default` and needs `--allow-refused`);
+  retention window is `refuse-by-default` and needs `--allow-refused`; the step
+  re-checks the live threshold when it runs);
+- a declared retention policy the table does not have → `addRetentionPolicy`,
+  also `refuse-by-default` (no policy means infinite retention);
 - a retention or compression policy removed from metadata → emitted only with
   `--allow-drops` / `allowDrops` (reversible: `down` re-adds it). `check` never
   shows these; preview them with `push --allow-drops` (without `--apply`). A

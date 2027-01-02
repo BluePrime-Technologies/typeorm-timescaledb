@@ -10,7 +10,7 @@
 
 It is **not** a complete TimescaleDB abstraction yet. Experimental (non-stable) toolkit aggregates are planned but not shipped. (Continuous aggregates and stable Toolkit aggregates including T-Digest shipped in 0.4.0; the migration engine shipped in 0.6.0; the `push`/`pull`/`mix` verbs plus additive CAGG diffing in 0.7.0; structural detection of a drifted CAGG definition, with an opt-in recreate, in 0.8.0 — see below.)
 
-**What the engine does and does not change for you:** it auto-diffs compression/retention thresholds, the chunk interval, a declared columnstore segment-by/order-by configuration (clearing one is not reconciled), and renames — and, only when you opt in, removes a retention or compression policy (reversibly). It never drops a hypertable or disables a columnstore — those are always yours to write by hand — and a space-dimension divergence is reported as an error rather than silently ignored. The one destructive step it can emit is recreating a continuous aggregate whose definition drifted (DROP + CREATE, which discards its materialized rows), and only when asked (`--cagg-recreate apply`); `push` then still refuses to run it without `--allow-refused`, while a migration generated from that plan (`planToMigration`) contains the DROP and must be reviewed. The base `CREATE TABLE` remains TypeORM's responsibility; this package adds the TimescaleDB layer on top.
+**What the engine does and does not change for you:** it auto-diffs compression/retention thresholds, the chunk interval, a declared columnstore segment-by/order-by configuration (clearing one is not reconciled), and renames — and, only when you opt in, removes a retention or compression policy (reversibly). It never drops a hypertable or disables a columnstore — those are always yours to write by hand — and a space-dimension divergence is reported as an error rather than silently ignored. Adding a retention policy or shortening one is refused unless you opt in (`--allow-refused`), because the next retention run drops data that was being kept; a retention threshold change also re-checks the live policy when it runs. The one schema-destructive step it can emit is recreating a continuous aggregate whose definition drifted (DROP + CREATE, which discards its materialized rows), and only when asked (`--cagg-recreate apply`); `push` then still refuses to run it without `--allow-refused`, while a migration generated from that plan (`planToMigration`) contains the DROP and must be reviewed. The base `CREATE TABLE` remains TypeORM's responsibility; this package adds the TimescaleDB layer on top.
 
 ## Why this exists
 
@@ -51,7 +51,6 @@ import {
     orderBy: [{ column: 'time', direction: 'DESC' }],
     compressAfter: '7 days',
   },
-  retention: { dropAfter: '90 days' },
 })
 export class Reading {
   @PrimaryColumn({ type: 'timestamptz' })
@@ -66,6 +65,11 @@ export class Reading {
   value!: number;
 }
 ```
+
+A retention policy (`retention: { dropAfter: '90 days' }`) is declared the same way, but adding one
+deletes data — with no policy every chunk is kept — so `generate` (with or without `--with-typeorm`)
+refuses to write it into a migration, and it needs an explicit opt-in (`push --apply --allow-refused`, or a hand-written migration). See
+[Adding or shortening a retention policy](docs/migration-guide.md#adding-or-shortening-a-retention-policy).
 
 Generate and run a migration with the CLI (point `-d` at your DataSource module):
 

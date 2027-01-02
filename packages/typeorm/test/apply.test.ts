@@ -15,6 +15,14 @@ const planOf = (...ops: Operation[]): Plan => ({
 });
 
 const CREATE: Operation = { kind: 'createHypertable', table: 'public.m', timeColumn: 'ts' };
+// A second, online-safe step for the lifecycle tests. These used a retention policy until #324:
+// adding one is now refuse-by-default (no policy = infinite retention), which the gate tests below
+// cover directly — the lifecycle tests need a step that passes the gate.
+const POLICY: Operation = {
+  kind: 'addCompressionPolicy',
+  table: 'public.m',
+  after: '7 days',
+};
 const RETENTION: Operation = {
   kind: 'addRetentionPolicy',
   table: 'public.m',
@@ -78,7 +86,7 @@ function stub(opts: { failOn?: string; failConnect?: boolean; failRelease?: bool
 
 describe('applyDirect', () => {
   it('runs up in a transaction: connect → start → query×N → commit → release', async () => {
-    const plan = planOf(CREATE, RETENTION);
+    const plan = planOf(CREATE, POLICY);
     const { ds, events, queries } = stub();
     const result = await applyDirect(ds, plan);
 
@@ -95,19 +103,19 @@ describe('applyDirect', () => {
   });
 
   it('runs down (reverse order) when direction is down', async () => {
-    const plan = planOf(CREATE, RETENTION);
+    const plan = planOf(CREATE, POLICY);
     const { ds, queries } = stub();
     const result = await applyDirect(ds, plan, { direction: 'down' });
 
     const expectedDown = compilePlan(plan).down;
     expect(queries).toEqual([...expectedDown]);
     expect(result.direction).toBe('down');
-    // Retention (added last) is removed first in down.
-    expect(queries[0]).toMatch(/remove_retention_policy/);
+    // The policy (added last) is removed first in down.
+    expect(queries[0]).toMatch(/remove_columnstore_policy/);
   });
 
   it('skips the transaction when transaction:false', async () => {
-    const plan = planOf(RETENTION);
+    const plan = planOf(POLICY);
     const { ds, events } = stub();
     await applyDirect(ds, plan, { transaction: false });
     expect(events).toEqual(['connect', 'query', 'release']);
@@ -146,9 +154,28 @@ describe('applyDirect', () => {
     expect(created()).toBe(0); // compile throws before any runner is created
   });
 
-  it('rolls back and rethrows when a statement fails mid-batch', async () => {
+  // #324: no retention policy means infinite retention, so ADDING one is a shortening and needs the
+  // same opt-in as shortening an existing policy.
+  it('refuses adding a retention policy without allowRefuseByDefault, before touching the DB', async () => {
+    const { ds, events, created } = stub();
+    await expect(applyDirect(ds, planOf(CREATE, RETENTION))).rejects.toThrow(
+      /refused 1 operation\(s\) classified refuse-by-default \(addRetentionPolicy\)/,
+    );
+    expect(created()).toBe(0);
+    expect(events).toEqual([]);
+  });
+
+  it('applies adding a retention policy when allowRefuseByDefault is set', async () => {
     const plan = planOf(CREATE, RETENTION);
-    const { ds, events } = stub({ failOn: 'add_retention_policy' }); // fail on the retention statement
+    const { ds, queries } = stub();
+    await applyDirect(ds, plan, { allowRefuseByDefault: true });
+    expect(queries).toEqual([...compilePlan(plan).up]);
+    expect(queries.some((q) => /add_retention_policy/.test(q))).toBe(true);
+  });
+
+  it('rolls back and rethrows when a statement fails mid-batch', async () => {
+    const plan = planOf(CREATE, POLICY);
+    const { ds, events } = stub({ failOn: 'add_columnstore_policy' }); // fail on the policy statement
 
     await expect(applyDirect(ds, plan)).rejects.toThrow('boom');
     expect(events).toContain('rollback');
@@ -166,7 +193,7 @@ describe('applyDirect', () => {
   });
 
   it('releases the connection even when connect() fails', async () => {
-    const plan = planOf(RETENTION);
+    const plan = planOf(POLICY);
     const { ds, events } = stub({ failConnect: true });
     await expect(applyDirect(ds, plan)).rejects.toThrow('connect failed');
     // No transaction started, but the runner was created → must be released.
@@ -176,8 +203,8 @@ describe('applyDirect', () => {
   });
 
   it('with transaction:false, a mid-batch failure rethrows without rollback but still releases', async () => {
-    const plan = planOf(CREATE, RETENTION);
-    const { ds, events } = stub({ failOn: 'add_retention_policy' });
+    const plan = planOf(CREATE, POLICY);
+    const { ds, events } = stub({ failOn: 'add_columnstore_policy' });
     await expect(applyDirect(ds, plan, { transaction: false })).rejects.toThrow('boom');
     expect(events).not.toContain('rollback'); // no transaction to roll back
     expect(events).not.toContain('commit');
@@ -185,14 +212,14 @@ describe('applyDirect', () => {
   });
 
   it('a release() failure does NOT mask the primary error (query error wins)', async () => {
-    const plan = planOf(CREATE, RETENTION);
-    const { ds } = stub({ failOn: 'add_retention_policy', failRelease: true });
+    const plan = planOf(CREATE, POLICY);
+    const { ds } = stub({ failOn: 'add_columnstore_policy', failRelease: true });
     // Both query and release throw — the caller must still see the real cause ('boom'), not 'release failed'.
     await expect(applyDirect(ds, plan)).rejects.toThrow('boom');
   });
 
   it('surfaces a release() failure when the work itself succeeded', async () => {
-    const plan = planOf(RETENTION);
+    const plan = planOf(POLICY);
     const { ds } = stub({ failRelease: true });
     await expect(applyDirect(ds, plan)).rejects.toThrow('release failed');
   });

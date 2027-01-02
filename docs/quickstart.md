@@ -26,7 +26,6 @@ import {
     orderBy: [{ column: 'time', direction: 'DESC' }],
     compressAfter: '7 days',
   },
-  retention: { dropAfter: '90 days' },
 })
 export class Reading {
   @PrimaryColumn({ type: 'timestamptz' })
@@ -84,6 +83,10 @@ npx tsx node_modules/typeorm-timescaledb/dist/cli/main.js generate -d src/data-s
 
 A `.ts` DataSource path without a loader fails because the CLI loads the
 DataSource with native dynamic `import()`.
+
+`generate` refuses to write a retention policy: adding one deletes data (with no
+policy every chunk is kept), so it needs an explicit opt-in — see
+[Adding or shortening a retention policy](migration-guide.md#adding-or-shortening-a-retention-policy).
 
 This step assumes the plain table already exists. To have one migration create
 the table AND convert it, add `--with-typeorm` (see the

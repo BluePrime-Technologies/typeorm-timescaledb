@@ -259,10 +259,11 @@ describe('diffSchemaState — additive (create-only) plan', () => {
   it('tags each step with its safety class + reason', () => {
     const plan = diffSchemaState(ir(), ir(metric()));
     const byKind = new Map(plan.steps.map((s) => [s.operation.kind, s]));
-    // hypertable conversion + columnstore enable are one-way; a retention policy is online-safe.
+    // hypertable conversion + columnstore enable are one-way; adding a retention policy shortens
+    // retention from infinite, so it is refuse-by-default (#324, was online-safe).
     expect(byKind.get('createHypertable')?.safety).toBe('one-way');
     expect(byKind.get('addColumnstorePolicy')?.safety).toBe('one-way');
-    expect(byKind.get('addRetentionPolicy')?.safety).toBe('online-safe');
+    expect(byKind.get('addRetentionPolicy')?.safety).toBe('refuse-by-default');
     for (const step of plan.steps) expect(step.reason.length).toBeGreaterThan(0);
   });
 });

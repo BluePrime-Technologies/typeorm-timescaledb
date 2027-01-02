@@ -165,6 +165,14 @@ describe('lintPlan — analyzer set', () => {
     expect(found.map((f) => f.code)).toContain('TSDB001');
   });
 
+  it('TSDB001 fires on adding a retention policy — infinite retention becomes finite (#324)', () => {
+    const found = lintPlan(
+      plan({ kind: 'addRetentionPolicy', table: 'public.m', dropAfter: '90 days' }),
+    );
+    const tsdb001 = found.find((f) => f.code === 'TSDB001');
+    expect(tsdb001?.detail).toContain('shortens retention from infinite');
+  });
+
   it('does not fire on a plain, unremarkable plan', () => {
     // A linter that flags everything gets ignored, which is the same as not having one.
     const quiet = plan({

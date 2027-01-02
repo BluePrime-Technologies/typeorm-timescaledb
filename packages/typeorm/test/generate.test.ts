@@ -47,6 +47,22 @@ Hypertable({
 TimeColumn()(Trade.prototype, 'time');
 HypertablePrimaryKey()(Trade.prototype, 'time');
 
+// Trade without a retention policy. Adding a retention policy is refuse-by-default since #324 (no
+// policy = infinite retention, so adding one is a shortening), and `generate` refuses to write a
+// migration containing it. Tests about ordering, ownership and the assembled output use this
+// fixture; the refusal itself is tested on Trade.
+class CompressedTrade {}
+Hypertable({
+  chunkInterval: '1 day',
+  columnstore: {
+    segmentBy: ['symbol'],
+    orderBy: [{ column: 'time', direction: 'DESC' }],
+    compressAfter: '7 days',
+  },
+})(CompressedTrade);
+TimeColumn()(CompressedTrade.prototype, 'time');
+HypertablePrimaryKey()(CompressedTrade.prototype, 'time');
+
 class Event {}
 Hypertable({ chunkInterval: '1 hour' })(Event);
 TimeColumn()(Event.prototype, 'ts');
@@ -79,8 +95,8 @@ function stubDataSource(entities: StubEntity[]): DataSource {
 }
 
 describe('generateTimescaleMigration', () => {
-  it('emits hypertable → columnstore → retention in up, and the reverse in down', () => {
-    const ds = stubDataSource([{ target: Trade, tableName: 'trades' }]);
+  it('emits hypertable → columnstore in up, and the reverse in down', () => {
+    const ds = stubDataSource([{ target: CompressedTrade, tableName: 'trades' }]);
     const gen = generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: TS });
 
     expect(gen.name).toBe(`Timescale${TS}`);
@@ -89,16 +105,63 @@ describe('generateTimescaleMigration', () => {
       `SELECT create_hypertable('"public"."trades"', by_range('time', INTERVAL '1 day'), if_not_exists => TRUE, migrate_data => FALSE);`,
       `ALTER TABLE "public"."trades" SET (timescaledb.enable_columnstore = true, timescaledb.segmentby = '"symbol"', timescaledb.orderby = '"time" DESC');`,
       `CALL add_columnstore_policy('"public"."trades"', after => INTERVAL '7 days', if_not_exists => FALSE);`,
-      `SELECT add_retention_policy('"public"."trades"', drop_after => INTERVAL '90 days', if_not_exists => FALSE);`,
     ]);
     expect(gen.down[0]).toBe(
-      `SELECT remove_retention_policy('"public"."trades"', if_exists => TRUE);`,
-    );
-    expect(gen.down[1]).toBe(
       `CALL remove_columnstore_policy('"public"."trades"', if_exists => TRUE);`,
     );
-    expect(gen.down[2]).toContain('RAISE NOTICE');
-    expect(gen.down).toHaveLength(3);
+    expect(gen.down[1]).toContain('RAISE NOTICE');
+    expect(gen.down).toHaveLength(2);
+  });
+
+  // #324: no retention policy means every chunk is kept, so adding one shortens retention from
+  // infinite — the same data loss as shortening an existing policy, and the same opt-in. A
+  // committed migration cannot carry that opt-in, so `generate` refuses, as `--with-typeorm` does.
+  it('refuses to write a migration that adds a retention policy (refuse-by-default, #324)', () => {
+    const ds = stubDataSource([{ target: Trade, tableName: 'trades' }]);
+    for (const existing of [NOTHING_YET, undefined]) {
+      const error = thrownBy(() =>
+        generateTimescaleMigration(ds, {
+          timestamp: TS,
+          ...(existing !== undefined && { existing }),
+        }),
+      );
+      expect(error).toMatchObject(refused('refused-step', { steps: ['addRetentionPolicy'] }));
+    }
+  });
+
+  it('lists every retention policy it refuses, across hypertables, in one refusal', () => {
+    class Quote {}
+    Hypertable({ retention: { dropAfter: '30 days' } })(Quote);
+    TimeColumn()(Quote.prototype, 'time');
+    HypertablePrimaryKey()(Quote.prototype, 'time');
+    const ds = stubDataSource([
+      { target: Trade, tableName: 'trades' },
+      { target: Quote, tableName: 'quotes' },
+    ]);
+    const error = thrownBy(() =>
+      generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: TS }),
+    );
+    expect(error).toMatchObject(
+      refused('refused-step', { steps: ['addRetentionPolicy', 'addRetentionPolicy'] }),
+    );
+  });
+
+  it('does not refuse when the declared retention policy already exists (nothing is added)', () => {
+    const ds = stubDataSource([{ target: Trade, tableName: 'trades' }]);
+    const gen = generateTimescaleMigration(ds, {
+      timestamp: TS,
+      existing: {
+        hypertables: [
+          {
+            table: 'public.trades',
+            dimensions: [{ column: 'time', kind: 'time' }],
+            retentionPolicy: { kind: 'retention', after: '90 days' },
+          },
+        ],
+        continuousAggregates: [],
+      },
+    });
+    expect(gen.up.join('\n')).not.toMatch(/retention/);
   });
 
   it('maps entity property names to physical column names (@Column({ name }))', () => {
@@ -133,7 +196,7 @@ describe('generateTimescaleMigration', () => {
 
   it('processes entities deterministically (sorted by table name)', () => {
     const ds = stubDataSource([
-      { target: Trade, tableName: 'trades' },
+      { target: CompressedTrade, tableName: 'trades' },
       { target: Event, tableName: 'events' },
     ]);
     const gen = generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: TS });
@@ -514,13 +577,17 @@ describe('generateTimescaleMigration — rollback ownership (#298)', () => {
   });
 
   it('without the live schema, hypertable policies are left in place too', () => {
-    const offline = generateTimescaleMigration(tradesDs(), { timestamp: TS });
-    expect(offline.down.filter((s) => REMOVES.test(s))).toEqual([]);
-    expect(offline.down).toHaveLength(3);
-    expect(offline.down[0]).toContain(
-      `not removing the retention policy on % — up leaves an existing one in place, so down cannot prove`,
+    // CompressedTrade: a retention add is refused outright since #324 (see the refusal tests); the
+    // ownership notice is the same builder for every policy kind.
+    const offline = generateTimescaleMigration(
+      stubDataSource([{ target: CompressedTrade, tableName: 'trades' }]),
+      { timestamp: TS },
     );
-    expect(offline.down[1]).toContain(`not removing the columnstore policy on %`);
+    expect(offline.down.filter((s) => REMOVES.test(s))).toEqual([]);
+    expect(offline.down).toHaveLength(2);
+    expect(offline.down[0]).toContain(
+      `not removing the columnstore policy on % — up leaves an existing one in place, so down cannot prove`,
+    );
     expect(offline.down[0]).toContain(`', 'public.trades'; END`);
   });
 
@@ -852,10 +919,13 @@ describe('generateTimescaleMigration — rollback ownership (#298)', () => {
 
   it('accepts a complete aggregate entry (the validator is not over-strict)', () => {
     expect(() =>
-      generateTimescaleMigration(tradesDs(), {
-        timestamp: TS,
-        existing: { hypertables: [], continuousAggregates: [validAggregate] },
-      }),
+      generateTimescaleMigration(
+        stubDataSource([{ target: CompressedTrade, tableName: 'trades' }]),
+        {
+          timestamp: TS,
+          existing: { hypertables: [], continuousAggregates: [validAggregate] },
+        },
+      ),
     ).not.toThrow();
   });
 
@@ -918,7 +988,7 @@ describe('generateTimescaleMigration — rollback ownership (#298)', () => {
 
 describe('createTimescaleMigration', () => {
   it('runs each statement in order against a query runner', async () => {
-    const ds = stubDataSource([{ target: Trade, tableName: 'trades' }]);
+    const ds = stubDataSource([{ target: CompressedTrade, tableName: 'trades' }]);
     const gen = generateTimescaleMigration(ds, { existing: NOTHING_YET, timestamp: TS });
     const migration = createTimescaleMigration(gen);
 
@@ -1505,12 +1575,14 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
 
   // M4.1 S2 — byte-identical golden lock. generateTimescaleMigration now routes every statement
   // through the core Operation IR + compileOperation(s) choke point instead of calling the builders
-  // directly. This pins the COMPLETE assembled up/down (hypertable → columnstore → retention, then
-  // CAGG + refresh policy; reversed on down) so the IR routing is provably output-preserving.
+  // directly. This pins the COMPLETE assembled up/down (hypertable → columnstore, then CAGG + refresh
+  // policy; reversed on down) so the IR routing is provably output-preserving. The retention lines
+  // left this golden in #324 — `generate` now refuses to add a retention policy — and every other
+  // statement is unchanged byte for byte.
   it('produces byte-identical full up/down through the operation IR (golden)', () => {
     const ds = stubDataSource([
       {
-        target: Trade,
+        target: CompressedTrade,
         tableName: 'trades',
         columns: [
           { propertyName: 'time', databaseName: 'time' },
@@ -1539,7 +1611,6 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
       `SELECT create_hypertable('"public"."trades"', by_range('time', INTERVAL '1 day'), if_not_exists => TRUE, migrate_data => FALSE);`,
       `ALTER TABLE "public"."trades" SET (timescaledb.enable_columnstore = true, timescaledb.segmentby = '"symbol"', timescaledb.orderby = '"time" DESC');`,
       `CALL add_columnstore_policy('"public"."trades"', after => INTERVAL '7 days', if_not_exists => FALSE);`,
-      `SELECT add_retention_policy('"public"."trades"', drop_after => INTERVAL '90 days', if_not_exists => FALSE);`,
       // CAGGs after the hypertables: CREATE then add-policy.
       'CREATE MATERIALIZED VIEW "public"."reading_hourly_refreshed" ' +
         'WITH (timescaledb.continuous, timescaledb.materialized_only = FALSE) AS ' +
@@ -1561,12 +1632,11 @@ describe('generateTimescaleMigration — continuous aggregates', () => {
       // Then the hypertable downs in ENTITY order (reading before trades); each entity's own
       // statements are reversed. reading has only its non-destructive hypertable notice.
       htNotice('"public"."reading"'),
-      // trades' statements reversed: retention, then columnstore, then its hypertable notice.
-      `SELECT remove_retention_policy('"public"."trades"', if_exists => TRUE);`,
+      // trades' statements reversed: columnstore, then its hypertable notice.
       `CALL remove_columnstore_policy('"public"."trades"', if_exists => TRUE);`,
       htNotice('"public"."trades"'),
     ]);
-    expect(gen.down).toHaveLength(6);
+    expect(gen.down).toHaveLength(5);
   });
 });
 

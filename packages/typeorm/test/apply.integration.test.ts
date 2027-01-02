@@ -76,14 +76,20 @@ describe.skipIf(!IMAGE)('M4.3c applyDirect — live direct sync', () => {
       { kind: 'addRetentionPolicy', table: 'public.sample', dropAfter: '90 days' },
     );
 
-    const up = await applyDirect(ds, plan);
+    // #324: adding a retention policy is refuse-by-default (no policy = infinite retention), so the
+    // gate refuses it — before anything runs — until the caller opts in.
+    await expect(applyDirect(ds, plan)).rejects.toThrow(/refuse-by-default \(addRetentionPolicy\)/);
+    expect(await isHypertable(ds)).toBe(false);
+
+    const up = await applyDirect(ds, plan, { allowRefuseByDefault: true });
     expect(up.direction).toBe('up');
     expect(up.stepCount).toBe(2);
     expect(await isHypertable(ds)).toBe(true);
     expect(await policyProcNames(ds)).toContain('policy_retention');
 
-    // down removes the retention policy (non-destructive) — the hypertable/table remain.
-    await applyDirect(ds, plan, { direction: 'down' });
+    // down removes the retention policy (non-destructive) — the hypertable/table remain. The gate
+    // classifies the plan's operations whatever the direction, so the revert carries the opt-in too.
+    await applyDirect(ds, plan, { direction: 'down', allowRefuseByDefault: true });
     expect(await policyProcNames(ds)).not.toContain('policy_retention');
     expect(await isHypertable(ds)).toBe(true);
   });
@@ -102,9 +108,10 @@ describe.skipIf(!IMAGE)('M4.3c applyDirect — live direct sync', () => {
       { kind: 'addRetentionPolicy', table: 'public.does_not_exist', dropAfter: '30 days' },
     );
 
+    // Opted in (#324), so what fails is the second statement, not the gate.
     let threw = false;
     try {
-      await applyDirect(ds, plan);
+      await applyDirect(ds, plan, { allowRefuseByDefault: true });
     } catch {
       threw = true;
     }

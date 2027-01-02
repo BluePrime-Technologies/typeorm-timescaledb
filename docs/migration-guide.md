@@ -506,7 +506,8 @@ export class AddRetention1700000000000 implements MigrationInterface {
 
 `diffSchemaState` detects and converges, on an existing hypertable:
 
-- A missing columnstore or retention policy (additive).
+- A missing columnstore policy (additive), and a missing retention policy (refused
+  unless you opt in — see below).
 - A changed compression or retention **threshold**.
 - A changed **chunk interval**.
 - A changed columnstore **segment-by / order-by** configuration.
@@ -544,14 +545,58 @@ One operation is never auto-generated at all, by design:
 - **Destructive drops** — dropping a hypertable or disabling a columnstore is
   always a hand-written migration.
 
-And one is generated but refused unless you opt in:
+And two are generated but refused unless you opt in — see
+[Adding or shortening a retention policy](#adding-or-shortening-a-retention-policy):
 
-- **Shortening a retention threshold** — the diff emits it as an
-  `alterRetentionPolicy` step (which `check` previews and `planToMigration`
-  compiles into SQL), but it is classified `refuse-by-default`:
-  the apply itself deletes nothing, yet the next scheduler tick drops chunks that
-  were previously retained and `down()` cannot restore them. `applyDirect` and
-  `push` refuse it unless `allowRefuseByDefault` / `--allow-refused` is passed.
+- **Adding a retention policy** where there is none (`addRetentionPolicy`).
+- **Shortening a retention threshold** (`alterRetentionPolicy`).
+
+### Adding or shortening a retention policy
+
+No retention policy means every chunk is kept, so **adding** one shortens
+retention from infinite to its `drop_after` — exactly like **shortening** an
+existing policy. Both are classified `refuse-by-default`: the apply itself
+deletes nothing, but the next retention run drops chunks that were being kept,
+and `down()` cannot bring them back. Because a policy can be removed and then
+re-added, treating the add as safe would let a shortening through in two steps.
+
+- `applyDirect` and `push` refuse such a plan as a whole unless
+  `allowRefuseByDefault` / `--allow-refused` is passed.
+- `generate` and `generate --with-typeorm` refuse to write one into a migration
+  (`MIGRATION_REFUSED`, guard `refused-step`): a committed migration would run
+  it without anyone passing the opt-in.
+- `check` and `lint` show it (`[refuse-by-default]`, `TSDB001`).
+
+To adopt a retention policy deliberately, either run
+`push --apply --allow-refused`, or write the migration by hand with
+`TimescaleSchemaBuilder.addRetentionPolicy(...)` and review it. `planToMigration`
+compiles whatever plan it is given, including these steps, so review its output.
+
+Thresholds are compared conservatively. A month is 28 to 31 days, and on a
+`timestamptz` its elapsed length also moves with the session's UTC offset
+(daylight saving, or a custom time-zone spec). So an `alterRetentionPolicy` that
+trades months against days or hours (`30 days -> 1 month`, `1 month -> 30 days`,
+even `360 days -> 1 year`) is never provably a lengthening and is classified as
+possibly shortening. Changes where months, days and hours all move the same way
+(`1 month -> 2 months`, `6 months -> 1 year 1 day`) compare exactly. Drift detection is a separate
+question: `check` and `push` compare the live threshold with PostgreSQL's own
+interval equality, which treats `30 days` and `1 month` as equal, so changing a
+declaration between the two reports no drift and emits no step.
+
+**A threshold change re-checks the live policy when it runs.** The emitted
+`up` raises, before it removes anything, unless the live `drop_after` is exactly
+the threshold the change was planned against (and `down` checks for the
+threshold `up` installed). A migration generated against one database therefore
+cannot shorten retention on another whose policy differs, and a policy changed
+between `push` reading the database and applying is not overwritten. The check
+is structural — `1 month` and `30 days` are different thresholds here — and it
+runs inside the migration's own transaction. Regenerate against the database
+you are migrating if it raises.
+
+The check is a read, not a lock: it does not serialize against another session
+changing the same policy at the same moment, between the check and the
+replacement a few statements later. Do not run policy changes for one table
+from two places at once.
 
 For any of the above, write an explicit TypeORM migration (optionally using
 `TimescaleSchemaBuilder` for the DDL you already have covered) and review the

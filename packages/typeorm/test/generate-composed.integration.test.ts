@@ -35,6 +35,7 @@ import {
   TimescaleErrorCode,
   generateComposedMigration,
   generateTimescaleMigration,
+  pushSchema,
   renderComposedMigration,
   renderComposedMigrationSql,
   type ComposedMigration,
@@ -54,6 +55,11 @@ interface ReadingOptions {
   readonly evolved?: boolean;
   /** Declare `@Index(name, ['value'])`. */
   readonly valueIndex?: string;
+  /**
+   * Declare a retention policy. Off by default since #324: adding a retention policy is
+   * refuse-by-default (no policy = infinite retention), so a composed migration refuses it, and
+   * these tests are about the TypeORM/TimescaleDB composition, not retention.
+   */
   readonly dropAfter?: string;
   /** Explicit entity schema. */
   readonly schema?: string;
@@ -137,7 +143,7 @@ function readingEntity(options: ReadingOptions = {}): Ctor {
     ...(options.noColumnstore !== true && {
       columnstore: { segmentBy: ['sensorId'], compressAfter: '7 days' },
     }),
-    retention: { dropAfter: options.dropAfter ?? '3650 days' },
+    ...(options.dropAfter !== undefined && { retention: { dropAfter: options.dropAfter } }),
     ...(options.renamedFrom !== undefined && { renamedFrom: options.renamedFrom }),
   })(Reading);
   TimeColumn()(p, 'time');
@@ -1517,10 +1523,19 @@ describe.skipIf(!IMAGE)('generateComposedMigration — live (#288, #286)', () =>
   it('refuses a refuse-by-default step rather than commit it', async () => {
     const db = await freshDatabase();
     await deploy(db, [readingEntity()]);
+    // #324: ADDING a retention policy shortens retention from infinite — refused like any shortening.
+    const adding = await connect(db, [readingEntity({ dropAfter: '3650 days' })]);
+    await expect(generate(adding, { continuousAggregates: [] })).rejects.toMatchObject(
+      refused('refused-step', { steps: ['addRetentionPolicy'] }),
+    );
+    // Installed through the explicit opt-in, the same declaration then generates nothing for it.
+    await pushSchema(adding, { apply: true, allowRefused: true, continuousAggregates: [] });
+    const again = await generate(adding, { continuousAggregates: [] });
+    expect(again.up.map((st) => st.sql).join('\n')).not.toMatch(/retention_policy/);
     // Shortening retention would delete data that is still inside the old window.
     const shorter = await connect(db, [readingEntity({ dropAfter: '30 days' })]);
     await expect(generate(shorter, { continuousAggregates: [] })).rejects.toMatchObject(
-      refused('refused-step'),
+      refused('refused-step', { steps: ['alterRetentionPolicy'] }),
     );
   }, 180_000);
 

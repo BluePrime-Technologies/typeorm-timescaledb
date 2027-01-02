@@ -74,15 +74,33 @@ function intervalKey(value: IntervalOrInt, structural: boolean): string {
   }
   if (typeof value !== 'string') return `raw:${String(value)}`;
   const text = value.trim();
-  const raw = (): string => `raw:${text.toLowerCase().replace(/\s+/g, ' ')}`;
+  const parts = intervalParts(text);
+  if (parts === undefined) return `raw:${text.toLowerCase().replace(/\s+/g, ' ')}`;
+  const { months, days, micros } = parts;
+  if (structural) return `iv:${months.toString()}:${days.toString()}:${micros.toString()}`;
+  const total = months * USECS_PER_MONTH + days * USECS_PER_DAY + micros;
+  return `us:${total.toString()}`;
+}
 
+/** An interval's three PostgreSQL fields, kept apart: months, days, microseconds. */
+interface IntervalParts {
+  readonly months: bigint;
+  readonly days: bigint;
+  readonly micros: bigint;
+}
+
+/**
+ * Parse an `intervalstyle=postgres` interval string into its months/days/microseconds fields, or
+ * `undefined` when any token is unrecognized (the caller quarantines it to `raw:`).
+ */
+function intervalParts(text: string): IntervalParts | undefined {
   // Tokenize on whitespace (linear) and recognize either a standalone `HH:MM:SS` time token or a
   // `<number> <unit>` pair. ANY unrecognized token quarantines the whole value to `raw:` rather than
   // risk a confident partial mis-parse (e.g. a non-`postgres` IntervalStyle, or junk like
   // "every 5 minutes"). Applying the anchored regexes per-token avoids the polynomial backtracking a
   // global scan would allow.
   const parts = text.split(/\s+/).filter((p) => p.length > 0);
-  if (parts.length === 0) return raw();
+  if (parts.length === 0) return undefined;
 
   let months = 0n;
   let days = 0n;
@@ -111,19 +129,16 @@ function intervalKey(value: IntervalOrInt, structural: boolean): string {
     }
     // Otherwise expect a `<number> <unit>` pair.
     const unitTok = parts[i + 1];
-    if (!NUM_TOKEN_RE.test(tok) || unitTok === undefined) return raw();
+    if (!NUM_TOKEN_RE.test(tok) || unitTok === undefined) return undefined;
     const n = BigInt(tok);
     const unit = singular(unitTok.toLowerCase());
     if (unit in UNIT_MICROS) micros += n * UNIT_MICROS[unit]!;
     else if (unit in UNIT_DAYS) days += n * BigInt(UNIT_DAYS[unit]!);
     else if (unit in UNIT_MONTHS) months += n * BigInt(UNIT_MONTHS[unit]!);
-    else return raw(); // unrecognized unit word
+    else return undefined; // unrecognized unit word
     i += 2;
   }
-
-  if (structural) return `iv:${months.toString()}:${days.toString()}:${micros.toString()}`;
-  const total = months * USECS_PER_MONTH + days * USECS_PER_DAY + micros;
-  return `us:${total.toString()}`;
+  return { months, days, micros };
 }
 
 /**
@@ -353,23 +368,63 @@ export function caggComparable(c: ContinuousAggregateState): {
  * threshold has no duration to compare. Callers must treat `undefined` as "not proven safe", never
  * as "safe" — an unprovable comparison guarding a data-loss decision has to fail closed.
  *
+ * Month-based thresholds are compared CONSERVATIVELY. A month is not a fixed duration: `now() -
+ * INTERVAL '1 month'` reaches back 28 to 31 days depending on the date, so `30 days -> 1 month` is a
+ * shortening on any date whose previous month has fewer than 30 days. PostgreSQL's `=` (a 30-day
+ * month) calls the two equal, which classified that change as not shortening (#324). So the
+ * DIFFERENCE `to - from` is widened to the range of durations it can span (both thresholds are
+ * measured back from the same instant, so shared months cancel), and the change counts as
+ * shortening when that difference CAN be negative on some date or in some time zone — a month
+ * traded against days or clock time always can (see shortestSpan). Both directions of a pair like
+ * `30 days` / `1 month` are then "shortening" — correct, since each drops data on some date.
+ * Thresholds with no month component have a single duration and compare exactly, as before.
+ *
+ * Structurally identical thresholds (`1 month` and `1 mons`) are never shortening.
+ *
  * Lives here rather than in safety.ts because both the classifier and the SQL builder need it: the
  * builder has to know whether `down()` would shorten before deciding what `down()` may emit.
  */
 export function isShortening(from: string, to: string): boolean | undefined {
-  const a = canonicalizeInterval(from);
-  const b = canonicalizeInterval(to);
-  if (a.startsWith('raw:') || b.startsWith('raw:')) return undefined;
-  // BigInt, not Number. `canonicalizeInterval` computes the microsecond total in BigInt; narrowing
-  // it here lost precision past Number.MAX_SAFE_INTEGER (~285 years in µs), where two distinct
-  // thresholds could compare EQUAL and a shortening would be classified reversible. Unreachable for
-  // realistic retention windows, but the producer already uses BigInt so matching it costs nothing.
-  const us = (v: string): bigint | undefined => {
-    const digits = /^us:(-?\d+)$/.exec(v)?.[1];
-    return digits === undefined ? undefined : BigInt(digits);
-  };
-  const x = us(a);
-  const y = us(b);
-  if (x === undefined || y === undefined) return undefined;
-  return y < x;
+  if (typeof from !== 'string' || typeof to !== 'string') return undefined;
+  const a = intervalParts(from.trim());
+  const b = intervalParts(to.trim());
+  if (a === undefined || b === undefined) return undefined;
+  if (a.months === b.months && a.days === b.days && a.micros === b.micros) return false;
+  // BigInt throughout: the microsecond totals pass Number.MAX_SAFE_INTEGER (~285 years in µs), where
+  // two distinct thresholds could compare EQUAL and a shortening would be classified reversible.
+  const delta = { months: b.months - a.months, days: b.days - a.days, micros: b.micros - a.micros };
+  return shortestSpan(delta) < 0n;
+}
+
+/**
+ * A lower bound on the microseconds a threshold DIFFERENCE can span, over every date and time zone
+ * it is measured in; `isShortening` calls a difference shortening when this is negative.
+ *
+ * Without months this is the pre-existing rule: days are 24 hours, as PostgreSQL compares them.
+ *
+ * With months, only the SIGN of the result is meaningful, not its size. PostgreSQL subtracts months,
+ * then days, in local time, then clock time; converting local time back to an instant can move it
+ * by the zone's UTC-offset change (PostgreSQL accepts offsets up to 167 hours, so two offsets differ
+ * by less than 14 days). A difference whose days and clock time are zero or share the months' sign
+ * separates the two cutoffs by at least one whole month — 28 local days, whatever the month-end
+ * clamping — on top of non-negative days and time, which no offset change can close; so its sign is
+ * the sign of the months, which the calendar bound below reports. (`n` whole months span at least
+ * `365 * (n / 12)` days plus `28 + 30 * (r - 1)` for the remaining `r` months, which include at most
+ * one February; at most `366` per year plus `31` per remaining month.) A difference that trades
+ * months against days or clock time has no such separation: its elapsed length moves with the
+ * session's UTC offset by as much as the offsets differ. Such a difference is always treated as
+ * possibly negative.
+ */
+function shortestSpan(p: IntervalParts): bigint {
+  if (p.months === 0n) return p.days * USECS_PER_DAY + p.micros;
+  const against = (n: bigint): boolean => n !== 0n && n > 0n !== p.months > 0n;
+  if (against(p.days) || against(p.micros)) return -1n;
+  const magnitude = p.months < 0n ? -p.months : p.months;
+  const years = magnitude / 12n;
+  const rest = magnitude % 12n;
+  const monthDays =
+    p.months < 0n
+      ? -(years * 366n + rest * 31n)
+      : years * 365n + (rest > 0n ? 28n + 30n * (rest - 1n) : 0n);
+  return (monthDays + p.days) * USECS_PER_DAY + p.micros;
 }
