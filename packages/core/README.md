@@ -30,9 +30,14 @@ targets **TimescaleDB ≥ 2.18**.
 - **The normalization layer** — `canonicalizeInterval` / `intervalsEqual` and the engine-default
   reconciliation that stop Postgres's interval reformatting and auto-filled defaults from reading
   as schema drift.
-- **Identifier and literal safety** — `assertSafeIdentifier`, `quoteIdent`, `quoteLiteral`,
-  `assertInterval`. Every identifier that reaches SQL passes an allow-list; values in literal
-  position are quoted, never concatenated.
+- **Identifier and literal safety** — `assertSafeIdentifier`, `safeIdent`, `quoteIdent`,
+  `quoteLiteral`, `assertInterval`. Identifiers passed to the builders are allow-listed and quoted
+  (`quoteIdent` alone only quotes); values in literal position are quoted, never concatenated.
+  The `aggExpr` / `aggregateExpr` argument of the accessor and gap-fill helpers is the exception:
+  it is **trusted raw SQL**, emitted verbatim. `assertSingleStatementFragment` only stops it from
+  ending the statement or commenting out the rest; it does not sanitize it. The same holds for a
+  continuous-aggregate `definition` you build by hand. See
+  [SECURITY.md](https://github.com/BluePrime-Technologies/typeorm-timescaledb/blob/main/SECURITY.md).
 
 ```ts
 import { diffSchemaState, compilePlan, isEmptyPlan } from '@blueprime/timescaledb-core';

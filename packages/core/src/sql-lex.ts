@@ -5,8 +5,8 @@
  * `classifyDefinitionBody` had a carefully-built scanner — single-quoted literals with `''`
  * escapes, double-quoted identifiers with `""` escapes, both comment forms, dollar quotes with the
  * correct unquoted-identifier tag rule — arrived at by fixing three separate smuggling bugs. Then
- * `assertSafeFragment` was added later and tested the raw text with a bare three-alternative regex
- * over semicolon and both comment openers — the naive form whose wrongness the other scanner's own
+ * `assertSafeFragment` (now `assertSingleStatementFragment`) was added later and tested the raw
+ * text with a bare three-alternative regex over semicolon and both comment openers — the naive form whose wrongness the other scanner's own
  * docstring already spells out: `string_agg(x, ';')` and
  * `string_agg(message, '--')` are legal SQL, and rejecting them refuses valid input while claiming
  * a reason that is false.

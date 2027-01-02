@@ -75,6 +75,8 @@ Compare public wording with `docs/feature-status.md`.
 - [ ] Identifier-safety claims are limited to package-managed dynamic
       identifiers.
 - [ ] Public copy does not imply arbitrary raw SQL written by users becomes safe.
+- [ ] Raw-fragment arguments (`aggExpr`, `aggregateExpr`) are described as trusted raw
+      SQL, not as validated; `assertSingleStatementFragment` is not described as a sanitizer.
 
 ## 8. Verify test coverage claims
 

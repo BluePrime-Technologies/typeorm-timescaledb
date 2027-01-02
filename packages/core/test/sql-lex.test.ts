@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   findUnquotedToken,
-  assertSafeFragment,
+  assertSingleStatementFragment,
   TimescaleErrorCode,
   type TimescaleError,
 } from '../src/index.js';
@@ -11,8 +11,8 @@ import { classifyDefinitionBody } from '../src/sql/continuous-aggregate.js';
 
 /**
  * One lexer, two callers. These cases are the ones that made a second, naive implementation wrong:
- * a dangerous token INSIDE a literal is not dangerous, and the first version of
- * `assertSafeFragment` rejected exactly these legal expressions.
+ * a dangerous token INSIDE a literal is not dangerous, and the first version of the fragment guard
+ * (then `assertSafeFragment`) rejected exactly these legal expressions.
  */
 describe('findUnquotedToken', () => {
   const FRAGMENT_TOKENS = [';', '--', '/*'];
@@ -98,7 +98,7 @@ describe('findUnquotedToken', () => {
 
     it('finds the separator the mixed reading exposes', () => {
       expect(findUnquotedToken(payload, [';'])).toMatchObject({ kind: 'found', token: ';' });
-      expect(() => assertSafeFragment(payload, 'aggExpr')).toThrow();
+      expect(() => assertSingleStatementFragment(payload, 'aggExpr')).toThrow();
     });
 
     it.each([
@@ -134,7 +134,9 @@ describe('findUnquotedToken', () => {
         token: ';',
         index: "SELECT $é$'$é$".length,
       });
-      expect(() => assertSafeFragment("$é$'$é$); DROP TABLE x; --", 'aggExpr')).toThrow();
+      expect(() =>
+        assertSingleStatementFragment("$é$'$é$); DROP TABLE x; --", 'aggExpr'),
+      ).toThrow();
     });
 
     it('treats a separator inside a non-ASCII dollar quote as inert', () => {
@@ -160,14 +162,14 @@ describe('findUnquotedToken', () => {
       expect(findUnquotedToken(payload, FRAGMENT_TOKENS).kind).not.toBe('clean');
     });
 
-    it.each(payloads)('assertSafeFragment refuses %j', (payload) => {
-      expect(() => assertSafeFragment(payload, 'aggExpr')).toThrow();
+    it.each(payloads)('assertSingleStatementFragment refuses %j', (payload) => {
+      expect(() => assertSingleStatementFragment(payload, 'aggExpr')).toThrow();
     });
 
     it('still accepts the same text without a backslash before a quote', () => {
       expect(findUnquotedToken("f('a''b', ';')", FRAGMENT_TOKENS)).toEqual({ kind: 'clean' });
       expect(findUnquotedToken("f('a\\b')", FRAGMENT_TOKENS)).toEqual({ kind: 'clean' });
-      expect(() => assertSafeFragment("string_agg(x, ';')", 'aggExpr')).not.toThrow();
+      expect(() => assertSingleStatementFragment("string_agg(x, ';')", 'aggExpr')).not.toThrow();
     });
 
     it('reports the EARLIEST token either reading finds', () => {
@@ -319,7 +321,7 @@ describe('findUnquotedToken', () => {
   });
 });
 
-describe('assertSafeFragment accepts legal SQL that the naive guard refused', () => {
+describe('assertSingleStatementFragment accepts legal SQL that the naive guard refused', () => {
   it.each([
     "string_agg(message, '--')",
     "count(*) FILTER (WHERE tag <> 'a;b')",
@@ -327,7 +329,7 @@ describe('assertSafeFragment accepts legal SQL that the naive guard refused', ()
     "avg(v) FILTER (WHERE note <> '/* not a comment */')",
     `avg("odd;name")`,
   ])('accepts %s', (fragment) => {
-    expect(() => assertSafeFragment(fragment, 'aggExpr')).not.toThrow();
+    expect(() => assertSingleStatementFragment(fragment, 'aggExpr')).not.toThrow();
   });
 
   it.each([
@@ -335,12 +337,12 @@ describe('assertSafeFragment accepts legal SQL that the naive guard refused', ()
     ['avg(v) -- swallow the rest', '--'],
     ['avg(v) /* swallow', '/*'],
   ])('still refuses %s', (fragment) => {
-    expect(() => assertSafeFragment(fragment, 'aggExpr')).toThrow();
+    expect(() => assertSingleStatementFragment(fragment, 'aggExpr')).toThrow();
   });
 
   it('reports UNSAFE_FRAGMENT, not UNSAFE_IDENTIFIER — a fragment is composed SQL, not a name', () => {
     try {
-      assertSafeFragment('avg(v); DROP TABLE t', 'aggExpr');
+      assertSingleStatementFragment('avg(v); DROP TABLE t', 'aggExpr');
       throw new Error('expected throw');
     } catch (error) {
       expect((error as TimescaleError).code).toBe(TimescaleErrorCode.UNSAFE_FRAGMENT);
@@ -349,7 +351,7 @@ describe('assertSafeFragment accepts legal SQL that the naive guard refused', ()
 
   it('refuses a fragment ending inside an unterminated literal', () => {
     // Whatever is composed after this lands inside the literal.
-    expect(() => assertSafeFragment("f('unclosed", 'aggExpr')).toThrow(/unterminated/);
+    expect(() => assertSingleStatementFragment("f('unclosed", 'aggExpr')).toThrow(/unterminated/);
   });
 });
 
@@ -396,11 +398,11 @@ describe('lone UTF-16 surrogates are refused before scanning (Codex review, #300
 
   it('reports the published bypass as malformed, never clean', () => {
     expect(findUnquotedToken(BYPASS, TOKENS)).toEqual({ kind: 'malformed', index: 5 });
-    expect(() => assertSafeFragment(BYPASS, 'aggExpr')).toThrow(
+    expect(() => assertSingleStatementFragment(BYPASS, 'aggExpr')).toThrow(
       /lone UTF-16 surrogate at offset 5/,
     );
     try {
-      assertSafeFragment(BYPASS, 'aggExpr');
+      assertSingleStatementFragment(BYPASS, 'aggExpr');
     } catch (e) {
       expect((e as TimescaleError).code).toBe(TimescaleErrorCode.UNSAFE_FRAGMENT);
     }
@@ -425,7 +427,7 @@ describe('lone UTF-16 surrogates are refused before scanning (Codex review, #300
       kind: 'found',
       token: ';',
     });
-    expect(assertSafeFragment("string_agg(x, '\u{1F600}')", 'aggExpr')).toBe(
+    expect(assertSingleStatementFragment("string_agg(x, '\u{1F600}')", 'aggExpr')).toBe(
       "string_agg(x, '\u{1F600}')",
     );
   });

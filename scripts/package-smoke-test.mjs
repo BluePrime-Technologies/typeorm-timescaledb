@@ -180,6 +180,8 @@ try {
       if (typeof pkg.toNumber !== 'function') throw new Error('missing query result helper export');
       if (typeof pkg.lintPlan !== 'function') throw new Error('missing lintPlan re-export (#222)');
       if (typeof pkg.assertSafeFragment !== 'function') throw new Error('missing assertSafeFragment re-export (#222)');
+      if (typeof pkg.assertSingleStatementFragment !== 'function') throw new Error('missing assertSingleStatementFragment re-export (#326)');
+      if (pkg.assertSafeFragment !== pkg.assertSingleStatementFragment) throw new Error('assertSafeFragment must alias assertSingleStatementFragment (#326)');
       if (typeof pkg.formatLintFindings !== 'function') throw new Error('missing formatLintFindings re-export (#222)');
       if (typeof pkg.isEmptyPlan !== 'function') throw new Error('missing isEmptyPlan re-export (#228)');
       if (!Array.isArray(pkg.ANALYZERS)) throw new Error('missing ANALYZERS re-export (#228)');
@@ -217,6 +219,8 @@ try {
       if (typeof pkg.toNumber !== 'function') throw new Error('missing query result helper export');
       if (typeof pkg.lintPlan !== 'function') throw new Error('missing lintPlan re-export (#222)');
       if (typeof pkg.assertSafeFragment !== 'function') throw new Error('missing assertSafeFragment re-export (#222)');
+      if (typeof pkg.assertSingleStatementFragment !== 'function') throw new Error('missing assertSingleStatementFragment re-export (#326)');
+      if (pkg.assertSafeFragment !== pkg.assertSingleStatementFragment) throw new Error('assertSafeFragment must alias assertSingleStatementFragment (#326)');
       if (typeof pkg.formatLintFindings !== 'function') throw new Error('missing formatLintFindings re-export (#222)');
       if (typeof pkg.isEmptyPlan !== 'function') throw new Error('missing isEmptyPlan re-export (#228)');
       if (!Array.isArray(pkg.ANALYZERS)) throw new Error('missing ANALYZERS re-export (#228)');

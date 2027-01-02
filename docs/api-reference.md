@@ -726,16 +726,29 @@ Promise<RecompressionResult>` — decompresses and recompresses each listed
   A failed chunk is recorded in `failed` and the run continues.
 - `formatRecompressionPlan(plan): string` — the human-readable plan.
 
-### `assertSafeFragment(fragment, role)`
+### `assertSingleStatementFragment(fragment, role)`
 
-The guard for hand-built SQL expression fragments passed to the toolkit
-builders. It refuses a statement separator (`;`) or comment introducer (`--`,
-`/*`) at top level — outside string literals and quoted identifiers — and an
-empty fragment, and one that ends inside an unterminated string literal, quoted
-identifier, block comment or dollar-quoted block (which would swallow whatever
-is composed after it), throwing `TimescaleError` (`UNSAFE_FRAGMENT` /
-`INVALID_ARGUMENT`); otherwise it returns the fragment. It is not a SQL parser:
-it narrows what an untrusted fragment can do, it does not make one trustworthy.
+The statement-stacking guard applied to the trusted raw SQL fragments that the
+toolkit and gap-fill helpers wrap verbatim (their `aggExpr` / `aggregateExpr`
+argument). It refuses a statement separator (`;`) or comment introducer (`--`,
+`/*`) at top level — outside string literals, quoted identifiers, comments and
+dollar-quoted blocks — an empty fragment, a fragment that ends inside an
+unterminated string literal, quoted identifier, block comment or dollar-quoted
+block (which would swallow whatever is composed after it), and a lone UTF-16
+surrogate, throwing `TimescaleError` (`UNSAFE_FRAGMENT` / `INVALID_ARGUMENT`);
+otherwise it returns the fragment unchanged.
+
+It is **not a sanitizer**. Any other expression passes, including a subquery
+over another table or a call to an arbitrary function: it stops a fragment from
+ending the statement or commenting out the rest of it, and nothing more. A
+fragment that passes is still trusted raw SQL and the caller's responsibility.
+Build fragments with the aggregate helpers (`candlestickAggExpr`,
+`statsAgg1DExpr`, …), never from user input. See [SECURITY.md](../SECURITY.md)
+for which inputs the library validates and which it trusts.
+
+`assertSafeFragment` is the deprecated former name of the same function
+(`assertSafeFragment === assertSingleStatementFragment`). It is still exported
+from both packages and will be removed in 1.0.
 
 ## Migration generation
 

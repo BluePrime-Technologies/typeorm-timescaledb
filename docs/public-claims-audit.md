@@ -372,13 +372,20 @@ Evidence:
   package.
 - `packages/core/src/identifier.ts` implements conservative identifier
   validation, quoting, qualified quoting, and safe-by-default `safeIdent`.
-- `SECURITY.md` explains that dynamic table/column identifiers should be
-  allow-listed and quoted, and that values are bound parameters.
+- `SECURITY.md` lists which inputs are validated (identifiers allow-listed and
+  quoted; values bound, or shape-validated/escaped where SQL needs them inline)
+  and which are trusted raw SQL (the `aggExpr` / `aggregateExpr` fragments of
+  the core expression helpers, a hand-built continuous-aggregate `definition`).
 
 Recommended wording:
 
 - Keep the claim, but keep it precise: dynamic identifiers accepted by package
-  APIs are validated and quoted; values are bound parameters.
+  APIs are validated and quoted; runtime values are bound parameters, and inline
+  values are validated and, where they are text, escaped.
+- Do not call raw-fragment arguments or hand-built continuous-aggregate
+  definitions validated or safe. `assertSingleStatementFragment` (formerly
+  `assertSafeFragment`) only stops a fragment from ending the statement or
+  commenting out the rest; it is not a sanitizer.
 - Avoid wording that implies the library can make arbitrary user-written raw SQL
   safe.
 

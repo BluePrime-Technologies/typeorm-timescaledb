@@ -342,7 +342,10 @@ export interface CreateContinuousAggregateRawInput {
    * The CAGG's `SELECT` body, verbatim from
    * `timescaledb_information.continuous_aggregates.view_definition`.
    *
-   * **This is passed through to the emitted SQL unparsed** — see the trust note on
+   * **Trusted raw SQL, passed through to the emitted SQL unparsed; the caller is responsible for
+   * it.** After trimming whitespace and one trailing `;`, only an empty body, any remaining
+   * top-level `;`, an unterminated literal/identifier/block comment/dollar quote and a lone UTF-16
+   * surrogate are refused. Never build it from user input — see the trust note on
    * {@link createContinuousAggregateRawSQL}.
    */
   readonly definition: string;
@@ -389,6 +392,11 @@ export interface CreateContinuousAggregateRawInput {
  * `definition` has the same provenance. (This note previously claimed a single caller; the
  * desired-state path was added later and the claim was left stale — the kind of invariant a reader
  * relies on, so it is spelled out rather than trimmed.)
+ * Both provenances hold only for this package's own callers. The `Operation` union and
+ * `ContinuousAggregateState` are public, so a consumer can hand-build a
+ * `createContinuousAggregateRaw` / `recreateContinuousAggregate` operation for `compileOperation`,
+ * or a desired state for `diffSchemaState`: for them `definition` is trusted raw SQL they are
+ * responsible for.
  * The one structural guard applied is single-statement-ness: a
  * definition that still contains a `;` after its trailing terminator is stripped is rejected, so
  * a catalog value can never smuggle extra statements into the migration. The view NAME is
@@ -435,8 +443,8 @@ const SEPARATOR_ONLY = [';'] as const;
 
 export function classifyDefinitionBody(body: string): DefinitionVerdict {
   if (body.length === 0) return 'empty';
-  // The walk itself lives in `sql-lex.ts`, shared with `assertSafeFragment`. It used to live here,
-  // and a second, naive copy appeared in that other guard — see that module's header.
+  // The walk itself lives in `sql-lex.ts`, shared with `assertSingleStatementFragment`. It used to
+  // live here, and a second, naive copy appeared in that other guard — see that module's header.
   //
   // Comment openers are NOT passed as tokens: a view body may legally contain comments, so they are
   // regions to skip. Only a top-level `;` makes this a second statement.

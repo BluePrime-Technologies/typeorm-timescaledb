@@ -122,25 +122,36 @@ export function safeIdent(identifier: string, role = 'identifier'): string {
 const DANGEROUS_FRAGMENT_TOKENS = [';', '--', '/*'] as const;
 
 /**
- * Defence-in-depth for the COMPOSED-FRAGMENT surface: ~25 public expression helpers take an
- * already-built SQL fragment (`locf(expr)`, `candlestickAccessorExpr(agg)`, …) and wrap it verbatim.
+ * Refuses an expression fragment that could break out of the single statement it is composed into.
+ * It is a statement-stacking and comment-swallowing guard, NOT a sanitizer: a fragment that passes
+ * is still trusted raw SQL, and the caller remains responsible for where it came from.
  *
- * The contract is coherent — the intended producers (`candlestickAggExpr`, `statsAgg1DExpr`, …) all
- * run their columns through {@link safeIdent}, and no internal caller feeds unvalidated text in. But
- * it is the largest raw-string surface in a public library and, until now, the contract lived only in
- * prose. This does not replace that contract; it refuses the shapes that could only be an injection
- * or a mistake, so a caller who violates the contract gets an error here instead of a surprise in
- * their database.
+ * What it rejects, and nothing else:
+ * - an empty or non-string fragment (`TSDB_INVALID_ARGUMENT`);
+ * - a top-level `;`, `--` or `/*` — outside string literals, quoted identifiers, comments and
+ *   dollar-quoted blocks — which would end the statement or comment out the rest of it;
+ * - a fragment ending inside an unterminated literal, quoted identifier, block comment or
+ *   dollar-quoted block, which would swallow whatever is composed after it;
+ * - a lone UTF-16 surrogate, which the scan cannot vouch for once the text is encoded for the wire.
  *
- * Deliberately NOT a SQL parser. It rejects statement separators and comment introducers — the
- * constructs that let a fragment stop being an expression — and nothing else, so every legitimate
- * expression (function calls, casts, string literals, arithmetic) still passes.
+ * What it passes through unchanged: ANY other text, including an arbitrary single expression such
+ * as a subquery over another table, a function call with side effects, or an unbalanced
+ * parenthesis. It does not parse SQL, check identifiers, or restrict which functions or tables a
+ * fragment references. Never build a fragment from user input; build it with the aggregate helpers
+ * (`candlestickAggExpr`, `statsAgg1DExpr`, …), which run every column through {@link safeIdent}.
  *
- * The compile-time version of this is a branded `SafeSqlFragment` returned by the agg builders and
- * required by the accessors. That is a breaking change to ~25 signatures, so it belongs to 1.0, not
- * to a minor.
+ * Used by the ~25 public expression helpers that wrap an already-built fragment verbatim
+ * (`locfExpr(expr)`, `candlestickAccessorExpr(accessor, agg)`, …), so a caller who passes stacked
+ * statements or a trailing comment gets an error instead of a surprise in their database. The
+ * compile-time version of this is a branded `SafeSqlFragment` returned by the agg builders and
+ * required by the accessors; that is a breaking change to ~25 signatures, so it belongs to 1.0.
+ *
+ * @param fragment Trusted raw SQL expression text.
+ * @param role Name of the argument, used in error messages.
+ * @returns `fragment`, unchanged.
+ * @throws {TimescaleError} `TSDB_UNSAFE_FRAGMENT` or `TSDB_INVALID_ARGUMENT` as listed above.
  */
-export function assertSafeFragment(fragment: string, role: string): string {
+export function assertSingleStatementFragment(fragment: string, role: string): string {
   if (typeof fragment !== 'string' || fragment.length === 0) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -186,3 +197,12 @@ export function assertSafeFragment(fragment: string, role: string): string {
   }
   return fragment;
 }
+
+/**
+ * @deprecated Since 0.9.0. Use {@link assertSingleStatementFragment}, the same function under a name
+ * that says what it checks (see that function for the exact list of what it refuses). "Safe"
+ * overstated it: it only stops a fragment from escaping its statement, and a fragment that passes
+ * is still trusted raw SQL. This alias will be removed in 1.0.
+ */
+export const assertSafeFragment: typeof assertSingleStatementFragment =
+  assertSingleStatementFragment;

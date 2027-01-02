@@ -1,4 +1,4 @@
-import { assertSafeFragment, safeIdent } from '../identifier.js';
+import { assertSingleStatementFragment, safeIdent } from '../identifier.js';
 import { quoteLiteral } from '../literal.js';
 import { numericLiteral } from './numeric.js';
 import { TimescaleError, TimescaleErrorCode } from '../errors.js';
@@ -61,10 +61,14 @@ const CANDLESTICK_ACCESSORS: ReadonlySet<string> = new Set([
 /**
  * Wrap a candlestick aggregate fragment in an accessor, e.g.
  * `open(candlestick_agg("t","p","v"))`. The accessor name is allow-listed; the
- * aggregate fragment must already be safe (built via {@link candlestickAggExpr}).
+ * aggregate fragment is trusted raw SQL (built via {@link candlestickAggExpr}).
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function candlestickAccessorExpr(accessor: CandlestickAccessor, aggExpr: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   if (!CANDLESTICK_ACCESSORS.has(accessor)) {
     // Defensive: TS already constrains the union, but guard the SQL boundary too.
     throw new TimescaleError(
@@ -84,10 +88,14 @@ export function approxCountDistinctAggExpr(column: string): string {
 /**
  * `distinct_count(<hyperloglog>)` — the accessor that turns an
  * {@link approxCountDistinctAggExpr} intermediate into a `bigint` estimate.
- * `aggExpr` must already be safe.
+ * `aggExpr` is trusted raw SQL.
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function distinctCountExpr(aggExpr: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   return `distinct_count(${aggExpr})`;
 }
 
@@ -159,16 +167,20 @@ const STATS_1D_METHOD_ACCESSORS: ReadonlySet<string> = new Set([
 
 /**
  * Wrap a 1D `stats_agg` intermediate in a scalar accessor, e.g.
- * `stddev(stats_agg("v"), 'sample')`. The accessor is allow-listed; `aggExpr` must
- * already be safe (built via {@link statsAgg1DExpr}). `method` is only emitted for the
+ * `stddev(stats_agg("v"), 'sample')`. The accessor is allow-listed; `aggExpr` is
+ * trusted raw SQL (built via {@link statsAgg1DExpr}). `method` is only emitted for the
  * moment accessors (`stddev`/`variance`/`skewness`/`kurtosis`).
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function statsAccessor1DExpr(
   accessor: Stats1DAccessor,
   aggExpr: string,
   method?: StatsMethod,
 ): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   if (!STATS_1D_ACCESSORS.has(accessor)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -242,15 +254,19 @@ const STATS_2D_METHOD_ACCESSORS: ReadonlySet<string> = new Set([
 /**
  * Wrap a 2D `stats_agg` intermediate in a scalar accessor, e.g.
  * `slope(stats_agg("y","x"))` or `covariance(stats_agg("y","x"), 'population')`.
- * The accessor is allow-listed; `aggExpr` must already be safe (built via
+ * The accessor is allow-listed; `aggExpr` is trusted raw SQL (built via
  * {@link statsAgg2DExpr}). `method` is only emitted for the moment/covariance accessors.
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function statsAccessor2DExpr(
   accessor: Stats2DAccessor,
   aggExpr: string,
   method?: StatsMethod,
 ): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   if (!STATS_2D_ACCESSORS.has(accessor)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -276,10 +292,14 @@ export function percentileAggExpr(valueColumn: string): string {
 
 /**
  * `approx_percentile(p, <sketch>)` — estimate the value at percentile `p` (0..1).
- * `aggExpr` must already be safe (built via {@link percentileAggExpr}).
+ * `aggExpr` is trusted raw SQL (built via {@link percentileAggExpr}).
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function approxPercentileExpr(percentile: number, aggExpr: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   if (
     typeof percentile !== 'number' ||
     !Number.isFinite(percentile) ||
@@ -297,10 +317,14 @@ export function approxPercentileExpr(percentile: number, aggExpr: string): strin
 
 /**
  * `approx_percentile_rank(value, <sketch>)` — estimate the percentile rank (0..1) of
- * `value`. `aggExpr` must already be safe (built via {@link percentileAggExpr}).
+ * `value`. `aggExpr` is trusted raw SQL (built via {@link percentileAggExpr}).
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function approxPercentileRankExpr(value: number, aggExpr: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   return `approx_percentile_rank(${numericLiteral(value, 'percentile rank value')}, ${aggExpr})`;
 }
 
@@ -311,14 +335,18 @@ const PERCENTILE_SKETCH_ACCESSORS: ReadonlySet<string> = new Set(['mean', 'error
 
 /**
  * Wrap a `percentile_agg` sketch in a scalar accessor (`mean`/`error`/`num_vals`),
- * e.g. `mean(percentile_agg("v"))`. The accessor is allow-listed; `aggExpr` must
- * already be safe.
+ * e.g. `mean(percentile_agg("v"))`. The accessor is allow-listed; `aggExpr` is
+ * trusted raw SQL.
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function percentileSketchAccessorExpr(
   accessor: PercentileSketchAccessor,
   aggExpr: string,
 ): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   if (!PERCENTILE_SKETCH_ACCESSORS.has(accessor)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -350,10 +378,14 @@ const TDIGEST_ACCESSORS: ReadonlySet<string> = new Set(['mean', 'min_val', 'max_
 
 /**
  * Wrap a `tdigest` sketch in a scalar accessor (`mean`/`min_val`/`max_val`/`num_vals`),
- * e.g. `mean(tdigest(100,"v"))`. The accessor is allow-listed; `aggExpr` must already be safe.
+ * e.g. `mean(tdigest(100,"v"))`. The accessor is allow-listed; `aggExpr` is trusted raw SQL.
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function tdigestAccessorExpr(accessor: TDigestAccessor, aggExpr: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   if (!TDIGEST_ACCESSORS.has(accessor)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -424,12 +456,16 @@ const COUNTER_ACCESSORS: ReadonlySet<string> = new Set([
 
 /**
  * Wrap a `counter_agg` summary in an allow-listed scalar accessor, e.g.
- * `rate(counter_agg("ts","v"))`. `aggExpr` must already be safe (built via
+ * `rate(counter_agg("ts","v"))`. `aggExpr` is trusted raw SQL (built via
  * {@link counterAggExpr}). Note `extrapolated_delta`/`extrapolated_rate` are NOT here:
  * they require the bounded `counter_agg(ts, value, bounds)` form and a method argument.
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function counterAccessorExpr(accessor: CounterAccessor, aggExpr: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   if (!COUNTER_ACCESSORS.has(accessor)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -490,10 +526,14 @@ const TIME_WEIGHT_ACCESSORS: ReadonlySet<string> = new Set([
 
 /**
  * Wrap a `time_weight` summary in an allow-listed scalar accessor, e.g.
- * `average(time_weight('Linear',"ts","v"))`. `aggExpr` must already be safe.
+ * `average(time_weight('Linear',"ts","v"))`. `aggExpr` is trusted raw SQL.
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function timeWeightAccessorExpr(accessor: TimeWeightAccessor, aggExpr: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   if (!TIME_WEIGHT_ACCESSORS.has(accessor)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -520,11 +560,15 @@ const INTEGRAL_UNITS: ReadonlySet<string> = new Set([
 
 /**
  * `integral(<summary>, unit)` — the time-weighted integral (area under the curve) in
- * the given `unit` (default `'second'`). `aggExpr` must already be safe (built via
+ * the given `unit` (default `'second'`). `aggExpr` is trusted raw SQL (built via
  * {@link timeWeightAggExpr}).
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function timeWeightIntegralExpr(aggExpr: string, unit: IntegralUnit = 'second'): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   if (!INTEGRAL_UNITS.has(unit)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -568,34 +612,52 @@ export function stateAggExpr(timeColumn: string, valueColumn: string): string {
 /**
  * `into_values(<agg>)` — table function returning `(state text, duration interval)`,
  * one row per distinct state. Used in a FROM-clause lateral, not a scalar SELECT.
- * `aggExpr` must already be safe (built via {@link stateAggExpr}).
+ * `aggExpr` is trusted raw SQL (built via {@link stateAggExpr}).
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function stateIntoValuesExpr(aggExpr: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   return `into_values(${aggExpr})`;
 }
 
-/** `state_timeline(<agg>)` — table function returning `(state, start_time, end_time)`. */
+/**
+ * `state_timeline(<agg>)` — table function returning `(state, start_time, end_time)`.
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
+ */
 export function stateTimelineExpr(aggExpr: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   return `state_timeline(${aggExpr})`;
 }
 
 /**
  * `state_periods(<agg>, <state>)` — table function returning `(start_time, end_time)`
  * for one state. `stateToken` must be a positional parameter placeholder (`$N`).
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function statePeriodsExpr(aggExpr: string, stateToken: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   return `state_periods(${aggExpr}, ${assertParamPlaceholder(stateToken, 'state')})`;
 }
 
 /**
  * `state_at(<agg>, <point>)` — scalar: the state in effect at `point`. `pointToken`
- * must be a positional parameter placeholder (`$N`). `aggExpr` must already be safe.
+ * must be a positional parameter placeholder (`$N`). `aggExpr` is trusted raw SQL.
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function stateAtExpr(aggExpr: string, pointToken: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   return `state_at(${aggExpr}, ${assertParamPlaceholder(pointToken, 'point')})`;
 }
 
@@ -637,34 +699,52 @@ export function mcvAggExpr(count: number, valueColumn: string): string {
 /**
  * `into_values(<agg>)` — table function returning `(value, min_freq, max_freq)`, one row
  * per tracked value (frequency-descending). Used in a FROM-clause lateral. `aggExpr`
- * must already be safe (built via {@link mcvAggExpr}).
+ * is trusted raw SQL (built via {@link mcvAggExpr}).
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function mcvIntoValuesExpr(aggExpr: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   return `into_values(${aggExpr})`;
 }
 
-/** `topn(<agg>, <n>)` — set-returning: the top `n` values (frequency-descending). */
+/**
+ * `topn(<agg>, <n>)` — set-returning: the top `n` values (frequency-descending).
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
+ */
 export function mcvTopNExpr(aggExpr: string, n: number): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   return `topn(${aggExpr}, ${positiveIntLiteral(n, 'topn n')})`;
 }
 
 /**
  * `max_frequency(<agg>, <value>)` — scalar upper bound on a value's frequency.
  * `valueToken` must be a positional parameter placeholder (`$N`).
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function mcvMaxFrequencyExpr(aggExpr: string, valueToken: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   return `max_frequency(${aggExpr}, ${assertParamPlaceholder(valueToken, 'value')})`;
 }
 
 /**
  * `min_frequency(<agg>, <value>)` — scalar lower bound on a value's frequency.
  * `valueToken` must be a positional parameter placeholder (`$N`).
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
  */
 export function mcvMinFrequencyExpr(aggExpr: string, valueToken: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   return `min_frequency(${aggExpr}, ${assertParamPlaceholder(valueToken, 'value')})`;
 }
 
@@ -693,7 +773,8 @@ function assertBindToken(token: string, role: string): string {
  * `heartbeat_agg(heartbeat, agg_start, agg_duration, heartbeat_liveness)` — the liveness
  * summary over the window `[agg_start, agg_start + agg_duration)`, where each heartbeat
  * keeps the system live for `heartbeat_liveness`. The three config args are bind tokens
- * (bound + cast to `timestamptz`/`interval`); `aggExpr` consumers must already be safe.
+ * (bound + cast to `timestamptz`/`interval`). The accessors that consume the result take it
+ * as trusted raw SQL.
  */
 export function heartbeatAggExpr(
   timeColumn: string,
@@ -720,9 +801,15 @@ const HEARTBEAT_ACCESSORS: ReadonlySet<string> = new Set([
   'num_live_ranges',
 ]);
 
-/** Wrap a `heartbeat_agg` summary in an allow-listed scalar accessor. `aggExpr` must be safe. */
+/**
+ * Wrap a `heartbeat_agg` summary in an allow-listed scalar accessor. `aggExpr` is trusted raw SQL.
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
+ */
 export function heartbeatAccessorExpr(accessor: HeartbeatAccessor, aggExpr: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   if (!HEARTBEAT_ACCESSORS.has(accessor)) {
     throw new TimescaleError(
       TimescaleErrorCode.INVALID_ARGUMENT,
@@ -733,21 +820,39 @@ export function heartbeatAccessorExpr(accessor: HeartbeatAccessor, aggExpr: stri
   return `${accessor}(${aggExpr})`;
 }
 
-/** `live_at(<agg>, <point>)` — boolean: was the system live at `point`. `pointToken` is a bind token. */
+/**
+ * `live_at(<agg>, <point>)` — boolean: was the system live at `point`. `pointToken` is a bind token.
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
+ */
 export function heartbeatLiveAtExpr(aggExpr: string, pointToken: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   return `live_at(${aggExpr}, ${assertBindToken(pointToken, 'point')})`;
 }
 
-/** `live_ranges(<agg>)` — table function returning the live `(start, end)` intervals. */
+/**
+ * `live_ranges(<agg>)` — table function returning the live `(start, end)` intervals.
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
+ */
 export function heartbeatLiveRangesExpr(aggExpr: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   return `live_ranges(${aggExpr})`;
 }
 
-/** `dead_ranges(<agg>)` — table function returning the dead `(start, end)` intervals. */
+/**
+ * `dead_ranges(<agg>)` — table function returning the dead `(start, end)` intervals.
+ * @param aggExpr Trusted raw SQL, emitted verbatim — the caller is responsible for it. Pass
+ *   the output of the matching aggregate builder, never text built from user input.
+ *   {@link assertSingleStatementFragment} only stops it from ending the statement or commenting
+ *   out the rest (see that function for the exact list); it does not sanitize the fragment.
+ */
 export function heartbeatDeadRangesExpr(aggExpr: string): string {
-  assertSafeFragment(aggExpr, 'aggExpr');
+  assertSingleStatementFragment(aggExpr, 'aggExpr');
   return `dead_ranges(${aggExpr})`;
 }
 
